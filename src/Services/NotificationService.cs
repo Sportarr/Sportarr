@@ -795,7 +795,7 @@ public class NotificationService : INotificationService
         {
             chat_id = chatId,
             text = $"*{EscapeMarkdown(title)}*\n\n{EscapeMarkdown(message)}",
-            parse_mode = "Markdown"
+            parse_mode = "MarkdownV2"
         };
 
         var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
