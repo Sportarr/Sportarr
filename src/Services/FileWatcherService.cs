@@ -19,6 +19,107 @@ public class FileWatcherService : BackgroundService
     private readonly ILogger<FileWatcherService> _logger;
     private readonly List<FileSystemWatcher> _watchers = new();
     private readonly ConcurrentDictionary<string, System.Threading.Timer> _debounceTimers = new();
+
+    // Root and watch folders that have no working watcher. While one is
+    // missing, the refresh runs sooner, so a folder that comes back is
+    // watched again soon. The retries back off while it stays missing.
+    private int _unwatchedFolders;
+    private int _retryStep;
+    private static readonly TimeSpan[] RetryDelays =
+    {
+        TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(15), TimeSpan.FromMinutes(30),
+    };
+    private static readonly TimeSpan RefreshInterval = TimeSpan.FromMinutes(30);
+
+    // Released by a watcher error, so the refresh loop wakes at once.
+    private readonly SemaphoreSlim _wake = new(0, 1);
+
+    // Guards adds to and removes from _watchers against the error handler,
+    // which runs on its own thread.
+    private readonly object _watchersGate = new();
+
+    // Watchers that the error handler restarts now. The refresh leaves them
+    // alone and counts them as working.
+    private readonly HashSet<FileSystemWatcher> _restarting = new();
+
+    /// <summary>Runs after a refresh reads the watchers. Tests set it.</summary>
+    internal Action? AfterRefreshSnapshot { get; set; }
+
+    /// <summary>Runs when the error handler starts a restart. Tests set it.</summary>
+    internal Action? DuringRestart { get; set; }
+
+    // Watch folders that are missing. Each logs one warning until it is back.
+    private readonly HashSet<string> _missingWatchFolders = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The clock. Tests set it.</summary>
+    internal Func<DateTime> Clock { get; set; } = () => DateTime.UtcNow;
+
+    /// <summary>Makes the watcher for a folder. Tests set it.</summary>
+    internal Func<string, FileSystemWatcher> WatcherFactory { get; set; } = path => new FileSystemWatcher(path);
+
+    /// <summary>The time between two sweeps of the watch folders.</summary>
+    internal static readonly TimeSpan SweepInterval = TimeSpan.FromHours(2);
+
+    private DateTime _lastSweep = DateTime.MinValue;
+
+    // Folders that failed to get a watcher: the failures in a row, and the
+    // time of the next try.
+    private readonly Dictionary<string, (int Failures, DateTime NextTry)> _failedFolders = new(StringComparer.OrdinalIgnoreCase);
+
+    // Root folders that were empty at the last look. A share that mounts over
+    // an empty mount point hides the folder that the watcher sees, so a root
+    // folder that gets entries again gets a new watcher. Download watch
+    // folders are often empty, so the rule is for root folders only.
+    private readonly HashSet<string> _emptyRoots = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// True when the watch folder sweep is due. It runs on elapsed time, so a
+    /// quick retry for a missing folder does not delay or repeat it.
+    /// </summary>
+    internal bool TakeSweepTurn(DateTime now)
+    {
+        if (now - _lastSweep < SweepInterval) return false;
+        _lastSweep = now;
+        return true;
+    }
+
+    /// <summary>The wait before the next try for a folder that failed to get a watcher.</summary>
+    internal static TimeSpan CreateRetryDelay(int failures) => failures switch
+    {
+        <= 1 => TimeSpan.FromMinutes(5),
+        2 => TimeSpan.FromMinutes(15),
+        _ => TimeSpan.FromMinutes(30),
+    };
+
+    internal int UnwatchedFolders => Volatile.Read(ref _unwatchedFolders);
+
+    /// <summary>
+    /// The wait before the next refresh: 30 minutes while every folder is
+    /// watched, else 1, 5, 15 and then 30 minutes while a folder stays
+    /// without a watcher.
+    /// </summary>
+    internal TimeSpan NextRefreshDelay => UnwatchedFolders == 0
+        ? RefreshInterval
+        : RetryDelays[Math.Min(Volatile.Read(ref _retryStep), RetryDelays.Length - 1)];
+
+    /// <summary>
+    /// Wait for the next refresh. A watcher error ends the wait early.
+    /// Returns true when an error ended it.
+    /// </summary>
+    internal Task<bool> WaitForNextRefreshAsync(TimeSpan delay, CancellationToken cancellationToken) =>
+        _wake.WaitAsync(delay, cancellationToken);
+
+    private void WakeRefresh()
+    {
+        try
+        {
+            _wake.Release();
+        }
+        catch (SemaphoreFullException)
+        {
+            // The loop is already due to wake.
+        }
+    }
     private readonly HashSet<string> _videoExtensions;
     private static readonly TimeSpan DebounceDelay = TimeSpan.FromSeconds(2);
 
@@ -61,20 +162,18 @@ public class FileWatcherService : BackgroundService
         }
 
         // Keep running and periodically refresh watchers (in case root folders change)
-        var refreshCount = 0;
         while (!stoppingToken.IsCancellationRequested)
         {
-            await Task.Delay(TimeSpan.FromMinutes(30), stoppingToken);
-            refreshCount++;
+            await WaitForNextRefreshAsync(NextRefreshDelay, stoppingToken);
 
             // Refresh watchers in case root folders were added/removed. The
             // full sweep behind it exists for events the watchers missed, so
-            // it runs on a fraction of the refreshes; on every one, it re-read
-            // whole folder trees twice an hour and the drives underneath never
+            // it runs every two hours; on every refresh, it re-read whole
+            // folder trees twice an hour and the drives underneath never
             // rested.
             try
             {
-                await RefreshWatchersAsync(stoppingToken, sweep: refreshCount % 4 == 0);
+                await RefreshWatchersAsync(stoppingToken, sweep: TakeSweepTurn(Clock()));
             }
             catch (Exception ex)
             {
@@ -118,11 +217,13 @@ public class FileWatcherService : BackgroundService
 
             _logger.LogInformation("[File Watcher] Monitoring {Count} folder(s) ({Roots} root, {Watch} watch)",
                 _watchers.Count, rootFolders.Count(r => Directory.Exists(r.Path)), watchFolders.Count);
+            CountUnwatched(rootFolders.Select(r => r.Path).Concat(watchFolders));
 
             // Recordings/drops that finished while Sportarr was down produced
             // no watcher events, and no other scan covers folders outside the
             // library roots - sweep watch folders once at startup.
             SweepWatchFolders(watchFolders);
+            _lastSweep = Clock();
         }
         catch (Exception ex)
         {
@@ -146,9 +247,15 @@ public class FileWatcherService : BackgroundService
                 continue;
             if (!Directory.Exists(path))
             {
-                _logger.LogWarning("[File Watcher] Watch folder not accessible: {Path}", path);
+                // One warning when the folder goes missing, then Debug.
+                if (_missingWatchFolders.Add(path))
+                    _logger.LogWarning("[File Watcher] Watch folder not accessible: {Path}", path);
+                else
+                    _logger.LogDebug("[File Watcher] Watch folder still not accessible: {Path}", path);
                 continue;
             }
+            if (_missingWatchFolders.Remove(path))
+                _logger.LogInformation("[File Watcher] Watch folder is back: {Path}", path);
             var normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
             if (roots.Any(r => IsSameOrUnder(normalized, r)))
             {
@@ -172,28 +279,83 @@ public class FileWatcherService : BackgroundService
             || path.StartsWith(normalizedParent + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
     }
 
+    private void CountUnwatched(IEnumerable<string> configuredPaths)
+    {
+        HashSet<string> active;
+        lock (_watchersGate)
+        {
+            active = _watchers.Where(w => w.EnableRaisingEvents || _restarting.Contains(w))
+                .Select(w => w.Path)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        }
+        var unwatched = configuredPaths
+            .Where(path => !string.IsNullOrEmpty(path))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Count(path => !active.Contains(path));
+        var before = Interlocked.Exchange(ref _unwatchedFolders, unwatched);
+        // A new loss starts the retries over. A folder that stays missing backs off.
+        if (unwatched == 0 || unwatched > before)
+            Volatile.Write(ref _retryStep, 0);
+        else
+            Volatile.Write(ref _retryStep, Math.Min(_retryStep + 1, RetryDelays.Length - 1));
+    }
+
     private void CreateWatcher(string path, string kind)
     {
+        var now = Clock();
+        _failedFolders.TryGetValue(path, out var failed);
+        if (failed.Failures > 0 && now < failed.NextTry)
+            return;
+
+        FileSystemWatcher? watcher = null;
         try
         {
-            var watcher = new FileSystemWatcher(path)
-            {
-                IncludeSubdirectories = true,
-                NotifyFilter = NotifyFilters.FileName | NotifyFilters.Size | NotifyFilters.LastWrite,
-                EnableRaisingEvents = true
-            };
-
+            watcher = WatcherFactory(path);
+            watcher.IncludeSubdirectories = true;
+            watcher.NotifyFilter = NotifyFilters.FileName | NotifyFilters.Size | NotifyFilters.LastWrite;
             watcher.Created += OnFileCreated;
             watcher.Renamed += OnFileRenamed;
             watcher.Deleted += OnFileDeleted;
             watcher.Error += OnWatcherError;
+            watcher.EnableRaisingEvents = true;
 
-            _watchers.Add(watcher);
-            _logger.LogInformation("[File Watcher] Watching {Kind}: {Path}", kind, path);
+            lock (_watchersGate)
+            {
+                _watchers.Add(watcher);
+            }
+            if (_failedFolders.Remove(path))
+                _logger.LogInformation("[File Watcher] Watching {Kind} again: {Path}", kind, path);
+            else
+                _logger.LogInformation("[File Watcher] Watching {Kind}: {Path}", kind, path);
+            if (kind == "root folder" && IsEmptyFolder(path))
+                _emptyRoots.Add(path);
+            else
+                _emptyRoots.Remove(path);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "[File Watcher] Failed to create watcher for: {Path}", path);
+            watcher?.Dispose();
+            var failures = failed.Failures + 1;
+            var retry = CreateRetryDelay(failures);
+            _failedFolders[path] = (failures, now + retry);
+            // One error when the folder starts to fail, then Debug, so a
+            // permission or inotify limit problem does not log every minute.
+            if (failures == 1)
+                _logger.LogError(ex, "[File Watcher] Failed to create watcher for: {Path}. Trying again in {Minutes} minutes", path, retry.TotalMinutes);
+            else
+                _logger.LogDebug(ex, "[File Watcher] Still cannot create a watcher for {Path}. Trying again in {Minutes} minutes", path, retry.TotalMinutes);
+        }
+    }
+
+    private static bool IsEmptyFolder(string path)
+    {
+        try
+        {
+            return !Directory.EnumerateFileSystemEntries(path).Any();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 
@@ -246,6 +408,64 @@ public class FileWatcherService : BackgroundService
             .Concat(watchFolders)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
+        // A root folder that is empty now may be a mount point whose share is
+        // down. When it has entries again, the share may cover the folder that
+        // the old watcher sees, so that watcher is replaced.
+        var rootSet = rootPaths.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        bool RootFilledAgain(string path)
+        {
+            if (!rootSet.Contains(path)) return false;
+            if (IsEmptyFolder(path))
+            {
+                _emptyRoots.Add(path);
+                return false;
+            }
+            return _emptyRoots.Remove(path);
+        }
+
+        // A watcher that an error stopped stays off, and a watcher whose
+        // folder went away cannot be trusted. Drop them, so the folder gets a
+        // new watcher while it is there.
+        // The watcher state is read under the lock. A watcher that the error
+        // handler restarts is left out, so a refresh never replaces it for the
+        // short off state of its restart. The folder checks run outside the
+        // lock, so a hung share cannot block the error handler.
+        List<(FileSystemWatcher Watcher, bool Running)> snapshot;
+        lock (_watchersGate)
+        {
+            snapshot = _watchers.Where(w => !_restarting.Contains(w))
+                .Select(w => (w, w.EnableRaisingEvents)).ToList();
+        }
+        AfterRefreshSnapshot?.Invoke();
+        var candidates = snapshot
+            .Where(s => !s.Running || !Directory.Exists(s.Watcher.Path) || RootFilledAgain(s.Watcher.Path))
+            .Select(s => s.Watcher)
+            .ToList();
+        // An error can land after the snapshot. The error handler then owns
+        // the watcher, so the removal leaves it alone.
+        var staleWatchers = new List<FileSystemWatcher>();
+        lock (_watchersGate)
+        {
+            foreach (var stale in candidates)
+            {
+                if (!_restarting.Contains(stale) && _watchers.Remove(stale))
+                    staleWatchers.Add(stale);
+            }
+        }
+        foreach (var stale in staleWatchers)
+        {
+            _logger.LogInformation("[File Watcher] Replacing the watcher for {Path}", stale.Path);
+            try
+            {
+                stale.EnableRaisingEvents = false;
+                stale.Dispose();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "[File Watcher] Could not stop the watcher for {Path}", stale.Path);
+            }
+        }
+
         var watchedPaths = _watchers.Select(w => w.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         // Add watchers for newly configured root/watch folders
@@ -259,11 +479,18 @@ public class FileWatcherService : BackgroundService
         var watchersToRemove = _watchers.Where(w => !configuredPaths.Contains(w.Path)).ToList();
         foreach (var watcher in watchersToRemove)
         {
+            lock (_watchersGate)
+            {
+                // A restarting watcher goes at a later refresh.
+                if (_restarting.Contains(watcher) || !_watchers.Remove(watcher))
+                    continue;
+            }
             _logger.LogInformation("[File Watcher] Removing watcher for removed folder: {Path}", watcher.Path);
             watcher.EnableRaisingEvents = false;
             watcher.Dispose();
-            _watchers.Remove(watcher);
         }
+
+        CountUnwatched(configuredPaths);
 
         // Poll fallback: watcher events are best-effort on network mounts,
         // and a watch folder has no other scan covering it. Only some
@@ -339,25 +566,69 @@ public class FileWatcherService : BackgroundService
 
     private void OnWatcherError(object sender, ErrorEventArgs e)
     {
-        var watcher = sender as FileSystemWatcher;
-        _logger.LogWarning(e.GetException(), "[File Watcher] Watcher error for {Path}", watcher?.Path ?? "unknown");
-
-        // Try to restart the watcher
-        if (watcher != null)
+        if (sender is not FileSystemWatcher watcher)
         {
-            try
+            _logger.LogWarning(e.GetException(), "[File Watcher] Watcher error for an unknown folder");
+            return;
+        }
+
+        lock (_watchersGate)
+        {
+            // A refresh can replace the watcher while its error is on the way.
+            if (!_watchers.Contains(watcher) || !_restarting.Add(watcher))
             {
-                watcher.EnableRaisingEvents = false;
-                if (Directory.Exists(watcher.Path))
-                {
-                    watcher.EnableRaisingEvents = true;
-                    _logger.LogInformation("[File Watcher] Restarted watcher for: {Path}", watcher.Path);
-                }
+                _logger.LogDebug(e.GetException(), "[File Watcher] Error from a replaced or restarting watcher for {Path}", watcher.Path);
+                return;
             }
-            catch (Exception ex)
+        }
+        _logger.LogWarning(e.GetException(), "[File Watcher] Watcher error for {Path}", watcher.Path);
+        DuringRestart?.Invoke();
+
+        // The folder check and the restart run outside the lock. A restart
+        // walks every subfolder, so on a hung share it could hold the lock
+        // for a long time. The refresh skips the watcher while it restarts.
+        var stopped = false;
+        var replaced = false;
+        try
+        {
+            var folderExists = Directory.Exists(watcher.Path);
+            watcher.EnableRaisingEvents = false;
+            if (folderExists)
+                watcher.EnableRaisingEvents = true;
+        }
+        catch (ObjectDisposedException)
+        {
+            // The watcher was disposed meanwhile. The check below drops it.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "[File Watcher] Failed to restart watcher for: {Path}", watcher.Path);
+        }
+        finally
+        {
+            lock (_watchersGate)
             {
-                _logger.LogError(ex, "[File Watcher] Failed to restart watcher for: {Path}", watcher.Path);
+                _restarting.Remove(watcher);
+                replaced = !_watchers.Contains(watcher);
+                stopped = !replaced && !watcher.EnableRaisingEvents;
             }
+        }
+        if (replaced)
+        {
+            // The folder is not watched by this watcher any more.
+            watcher.Dispose();
+            return;
+        }
+        if (!stopped)
+            _logger.LogInformation("[File Watcher] Restarted watcher for: {Path}", watcher.Path);
+
+        // Count the folder at once and wake the refresh loop, so it tries
+        // again now instead of after its delay.
+        if (stopped)
+        {
+            Interlocked.Increment(ref _unwatchedFolders);
+            Volatile.Write(ref _retryStep, 0);
+            WakeRefresh();
         }
     }
 
