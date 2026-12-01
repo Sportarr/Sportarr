@@ -328,7 +328,7 @@ public class LibraryImportService
                             Quality = parsedInfo.Quality,
                             Source = parsedInfo.Source,
                             Codec = parsedInfo.VideoCodec,
-                            AudioCodec = parsedInfo.AudioCodec,
+                            AudioCodec = PreviewAudioCodec(parsedInfo),
                             ReleaseGroup = parsedInfo.ReleaseGroup,
                             OriginalTitle = filename,
                             Languages = parsedInfo.DetectedLanguages,
@@ -625,7 +625,7 @@ public class LibraryImportService
                         Quality = parsedInfo.Quality,
                         Source = parsedInfo.Source,
                         Codec = parsedInfo.VideoCodec,
-                        AudioCodec = parsedInfo.AudioCodec,
+                        AudioCodec = PreviewAudioCodec(parsedInfo),
                         ReleaseGroup = parsedInfo.ReleaseGroup,
                         OriginalTitle = filename,
                         Languages = parsedInfo.DetectedLanguages,
@@ -1373,7 +1373,8 @@ public class LibraryImportService
                             existingFileRecord.IsIptvRecording = SourcePrecedence.PreserveRecordingOnRescan(
                                 isIptvRecording, existingFileRecord.IsIptvRecording, request.FromDownloadClient);
                             existingFileRecord.LastVerified = DateTime.UtcNow;
-                            existingFileRecord.Exists = true;
+                            existingFileRecord.MarkPresent();
+                            EventFileMediaInfo.Fill(existingFileRecord, parsedInfo);
                             linkedFile = existingFileRecord;
 
                             _logger.LogInformation("Re-imported file to existing event: {EventTitle} -> {FilePath} (Part: {PartName})",
@@ -1400,8 +1401,9 @@ public class LibraryImportService
                                 existingByDest.IsIptvRecording = SourcePrecedence.PreserveRecordingOnRescan(
                                     isIptvRecording, existingByDest.IsIptvRecording, request.FromDownloadClient);
                                 existingByDest.LastVerified = DateTime.UtcNow;
-                                existingByDest.Exists = true;
+                                existingByDest.MarkPresent();
                                 existingByDest.IsParked = FileParking.IsParkedPath(destinationPath);
+                                EventFileMediaInfo.Fill(existingByDest, parsedInfo);
                                 linkedFile = existingByDest;
                                 await RefreshPreviousOwnerAsync(previousOwnerId, existingEvent.Id,
                                     existingByDest, config);
@@ -1426,7 +1428,6 @@ public class LibraryImportService
                                     Source = request.Source ?? parsedInfo.Source,
                                     ReleaseGroup = request.ReleaseGroup ?? parsedInfo.ReleaseGroup,
                                     OriginalTitle = request.OriginalTitle,
-                                    Languages = request.Languages ?? new List<string>(),
                                     IndexerFlags = request.IndexerFlags,
                                     CustomFormatScore = await ImportedFormatScoreAsync(request, existingEvent),
                                     IsIptvRecording = isIptvRecording,
@@ -1436,6 +1437,7 @@ public class LibraryImportService
                                     LastVerified = DateTime.UtcNow,
                                     Exists = true
                                 };
+                                SetMediaInfo(eventFile, parsedInfo, request);
                                 _db.EventFiles.Add(eventFile);
                                 linkedFile = eventFile;
                                 newlyAdded = eventFile;
@@ -1650,9 +1652,10 @@ public class LibraryImportService
                         fileAtDestination.PartName = partName;
                         fileAtDestination.PartNumber = partNumber;
                         fileAtDestination.LastVerified = DateTime.UtcNow;
-                        fileAtDestination.Exists = true;
+                        fileAtDestination.MarkPresent();
                         fileAtDestination.IsIptvRecording = SourcePrecedence.PreserveRecordingOnRescan(
                             isIptvRecording, fileAtDestination.IsIptvRecording, request.FromDownloadClient);
+                        EventFileMediaInfo.Fill(fileAtDestination, parsedInfo);
                         eventFile = fileAtDestination;
                         await RefreshPreviousOwnerAsync(previousOwnerId, newEvent.Id,
                             fileAtDestination, config);
@@ -1675,7 +1678,6 @@ public class LibraryImportService
                             Source = request.Source ?? parsedInfo.Source,
                             ReleaseGroup = request.ReleaseGroup ?? parsedInfo.ReleaseGroup,
                             OriginalTitle = request.OriginalTitle,
-                            Languages = request.Languages ?? new List<string>(),
                             IndexerFlags = request.IndexerFlags,
                             CustomFormatScore = await ImportedFormatScoreAsync(request, newEvent),
                             IsIptvRecording = isIptvRecording,
@@ -1685,6 +1687,7 @@ public class LibraryImportService
                             LastVerified = DateTime.UtcNow,
                             Exists = true
                         };
+                        SetMediaInfo(eventFile, parsedInfo, request);
                         _db.EventFiles.Add(eventFile);
                         eventFile = await SaveImportedFileAsync(eventFile, config);
                     }
@@ -1938,6 +1941,23 @@ public class LibraryImportService
             ?? await _db.EventFiles.FirstOrDefaultAsync(f => f.FilePath == path);
     }
 
+    internal static string? PreviewAudioCodec(ParsedFileInfo parsedInfo) =>
+        parsedInfo.FileAudioCodec ?? MediaInfoNames.AudioCodec(parsedInfo.AudioCodec);
+
+    /// <summary>
+    /// Set the audio codec and language fields of a new row from the probe,
+    /// then apply the languages that the user set in the import editor.
+    /// </summary>
+    internal static void SetMediaInfo(EventFile file, ParsedFileInfo parsedInfo, FileImportRequest request)
+    {
+        EventFileMediaInfo.Set(file, parsedInfo);
+        if (request.Languages != null)
+        {
+            file.Languages = request.Languages;
+            EventFileMediaInfo.MarkUserSet(file);
+        }
+    }
+
     /// <summary>
     /// Saves a freshly added EventFile row. When another writer created a row
     /// for the same path between our lookup and the save (a disk scan racing a
@@ -1963,7 +1983,8 @@ public class LibraryImportService
             winner.PartName = pending.PartName;
             winner.PartNumber = pending.PartNumber;
             winner.LastVerified = DateTime.UtcNow;
-            winner.Exists = true;
+            winner.MarkPresent();
+            EventFileMediaInfo.Fill(winner, pending.MediaProbedAt != null, pending.AudioCodec, pending.Languages);
             await RefreshPreviousOwnerAsync(previousOwnerId, pending.EventId, winner, config);
             await _db.SaveChangesAsync();
 
@@ -4150,15 +4171,15 @@ public class ImportableFile
     /// <summary>Video codec normalized form (x264 / x265 / AV1 / VP9 / MPEG2 / XviD)
     /// — falls back to ffprobe inspection when the filename has no codec token.</summary>
     public string? Codec { get; set; }
-    /// <summary>Audio codec (AAC / AC3 / E-AC-3 / DTS / TrueHD / FLAC / Opus / MP3) —
-    /// from filename or ffprobe.</summary>
+    /// <summary>Audio codec (AAC / AC-3 / E-AC-3 / DTS / TrueHD / FLAC / Opus / MP3).
+    /// The probe value comes first. The filename token is the fallback.</summary>
     public string? AudioCodec { get; set; }
     /// <summary>Release group token from filename's trailing "-GROUP".</summary>
     public string? ReleaseGroup { get; set; }
     /// <summary>The full original filename without extension — preserved verbatim so
     /// the user can re-search the indexer with this exact title later.</summary>
     public string? OriginalTitle { get; set; }
-    /// <summary>Languages detected by ffprobe from audio stream language tags.</summary>
+    /// <summary>English names of the audio track languages that ffprobe read.</summary>
     public List<string> Languages { get; set; } = new();
     public int? MatchedEventId { get; set; }
     public string? MatchedEventTitle { get; set; }

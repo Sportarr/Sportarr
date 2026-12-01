@@ -2801,6 +2801,7 @@ public static class DatabaseInitializer
         EnsureColumn(db, "GrabHistory", "MatchScoreAtGrab", "INTEGER NULL");
         EnsureColumn(db, "GrabHistory", "IdentityRejectedAtGrab", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "GrabHistory", "CrowdHintShown", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(db, "EventFiles", "MediaProbedAt", "TEXT NULL");
 
         RelaxLegacyRootFolderColumns(db);
     }
@@ -2848,6 +2849,7 @@ public static class DatabaseInitializer
         ReconcileExistingColumnMigration(db, "20260908224021_PreservePendingPackIntent", "PendingReleases", "IsPack");
         ReconcileExistingColumnMigration(db, "20260926044143_AddDownloadFailureTime", "DownloadQueue", "FailedAt");
         ReconcileExistingColumnMigration(db, "20260927070006_AddEventTypeFolders", "MediaManagementSettings", "CreateEventTypeFolders");
+        ReconcileExistingColumnMigration(db, "20261125031101_AddEventFileMediaProbedAt", "EventFiles", "MediaProbedAt");
     }
 
     private static void ReconcileExistingColumnMigration(

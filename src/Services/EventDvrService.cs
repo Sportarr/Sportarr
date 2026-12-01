@@ -24,6 +24,8 @@ public class EventDvrService
     private readonly ConfigService _configService;
     private readonly LibraryImportService _libraryImport;
 
+    private readonly MediaFileParser? _mediaParser;
+
     public EventDvrService(
         ILogger<EventDvrService> logger,
         SportarrDbContext db,
@@ -35,8 +37,10 @@ public class EventDvrService
         EpgSchedulingService epgSchedulingService,
         EventChannelResolverService channelResolver,
         ConfigService configService,
-        LibraryImportService libraryImport)
+        LibraryImportService libraryImport,
+        MediaFileParser? mediaParser = null)
     {
+        _mediaParser = mediaParser;
         _logger = logger;
         _db = db;
         _dvrService = dvrService;
@@ -595,7 +599,7 @@ public class EventDvrService
 
             pathOwner.Source = "IPTV";
             pathOwner.IsIptvRecording = true;
-            pathOwner.Exists = true;
+            pathOwner.MarkPresent();
             pathOwner.LastVerified = DateTime.UtcNow;
             pathOwner.Size = new FileInfo(recording.OutputPath).Length;
             var configForLinkedFile = await _configService.GetConfigAsync();
@@ -640,7 +644,10 @@ public class EventDvrService
             var existsOnDisk = File.Exists(file.FilePath);
             if (file.Exists == existsOnDisk)
                 continue;
-            file.Exists = existsOnDisk;
+            if (existsOnDisk)
+                file.MarkPresent();
+            else
+                file.MarkMissing();
             file.LastVerified = DateTime.UtcNow;
             refreshed = true;
         }
@@ -789,6 +796,7 @@ public class EventDvrService
             Source = "IPTV",
             IsIptvRecording = true,
             Codec = recording.VideoCodec,
+            AudioCodec = MediaInfoNames.AudioCodec(recording.AudioCodec),
             PartName = recording.PartName,
             PartNumber = EventPartDetector.ResolvePartNumber(
                 recording.PartName, recording.Event.Sport, recording.Event.Title,
@@ -798,6 +806,15 @@ public class EventDvrService
             Exists = true,
             OriginalTitle = $"DVR Recording - {recording.Channel?.Name ?? "Unknown"}"
         };
+        // Record the audio tracks of the file, as the other imports do. The
+        // recorder's own audio codec is the fallback.
+        if (_mediaParser != null && !string.IsNullOrEmpty(recording.OutputPath))
+        {
+            var parsedMedia = await _mediaParser.ParseWithInspectionAsync(
+                Path.GetFileName(recording.OutputPath), recording.OutputPath);
+            EventFileMediaInfo.Set(eventFile, parsedMedia);
+            eventFile.AudioCodec ??= MediaInfoNames.AudioCodec(recording.AudioCodec);
+        }
 
         _db.EventFiles.Add(eventFile);
 

@@ -77,6 +77,37 @@ Sonarr. Guaranteed fields per league:
 | `path` | string? | Absolute folder holding this league's files. See below |
 | `tags` | int[] | Tag ids. Resolve labels through `GET /api/tag` |
 
+### One league
+
+```
+GET /api/leagues/{id}
+```
+
+Returns one league, or 404 with `{"error": "League not found"}`. Guaranteed
+fields:
+
+| Field | Type | Notes |
+|---|---|---|
+| `id` | int | Internal id |
+| `externalId` | string? | Metadata id (`lg-` prefix) |
+| `name` | string | |
+| `sport` | string | |
+| `country` | string? | |
+| `description` | string? | |
+| `monitored` | bool | |
+| `qualityProfileId` | int? | |
+| `rootFolderId` | int? | |
+| `path` | string? | Same rule as the list. See League folders below |
+| `tags` | int[] | Tag ids |
+| `logoUrl` | string? | |
+| `posterUrl` | string? | |
+| `bannerUrl` | string? | |
+| `added` | datetime | UTC |
+| `lastUpdate` | datetime? | UTC |
+| `eventCount` | int | Events of the league in the library |
+| `monitoredEventCount` | int | Monitored events of the league |
+| `fileCount` | int | Events whose `hasFile` is true |
+
 ### League folders
 
 `path` is the folder this league's files live in, and it is unique to the
@@ -142,9 +173,11 @@ Guaranteed fields per entry:
 | `partName` | string? | e.g. `"Prelims"`, `"Main Card"`, `"Qualifying"`. Null when the event has a single file |
 | `partNumber` | int? | Ordering within the event |
 | `releaseTitle` | string? | Scene release name, set ONLY when a real grab produced this file. See below |
+| `codec` | string? | Video codec, as Sportarr stores it for the file. See Codec values below |
 | `audioCodec` | string? | Audio codec, read from the file. `quality` above covers source and resolution |
-| `languages` | string[] | Audio languages, read from the file's tracks |
-| `exists` | bool | Only files present on disk are returned |
+| `languages` | string[] | English names of the audio track languages, read from the file, e.g. `"English"` |
+| `exists` | bool | Always true, unless you read with `includeMissing=true`. See Missing files below |
+| `missingSince` | datetime | When the file went missing, UTC. Sent only when `exists` is false. See Missing files below |
 
 Treat a part as the unit of media, not the event. An event with one file is
 simply an event with one part, so the same handling covers both.
@@ -152,20 +185,124 @@ simply an event with one part, so the same handling covers both.
 Watch `id` to detect a replacement. An upgrade can write a better file to
 the same path, so `filePath` alone will not tell you the media changed.
 
+### Missing files
+
+By default `files` lists only files that are on disk. Sportarr marks a file
+missing when a disk scan cannot find it, for example while a network share
+is down, or when the folder watcher sees the file deleted outside Sportarr.
+Sportarr keeps the record for a grace period, 30 days by default, and a disk
+scan removes it only when the file stays missing that long. A grace period
+of 0 days means Sportarr never removes the record on its own. A file that
+comes back is listed again with the same `id`.
+
+Only a disk scan starts the grace period. The folder watcher, a rename and
+a recording check hide a missing file at once, and the next disk scan
+starts its grace period if the scan also finds the file missing.
+
+Sportarr does not trust a root folder that looks like a share that is down.
+While a root folder is gone or empty, a disk scan leaves the files under it
+as they are, starts no grace period, and removes no records. Apart from
+that, a disk scan marks files missing as earlier versions did.
+
+The removal at the end of the grace period has one more guard. While more
+than half of the records under a root folder are missing, and the root
+folder has at least 10 records, it removes none of them and keeps the
+records. Every missing record counts, also one whose grace period still
+runs, so records that go missing over a few days do not leave in turns. The
+disk scan logs one warning a day for the root folder, and the health notice
+for missing files counts those records as kept. The rule reads only the
+records, so a restart does not change it. The records go at a later disk
+scan once no more than half of the records under the root folder are
+missing.
+
+Add `includeMissing=true` to read missing files too:
+
+```
+GET /api/events/{id}?includeMissing=true
+GET /api/leagues/{id}/events?includeMissing=true
+```
+
+A missing file then has `exists` false and `missingSince` set to the time a
+disk scan first found it missing. A file that is hidden but not yet
+confirmed by a disk scan, or that an older Sportarr marked missing, has no
+`missingSince` until the next disk scan stamps it. A file on disk
+never has `missingSince`, with or without the flag. The flag changes only
+the `files` list. `hasFile` and every other field read the same either way.
+
+With the flag, one part can list two files. A new file for a part, for
+example a download at another path, does not replace a record that is
+missing, because only files on disk count as the file of a part. The part
+then lists the missing record with `exists` false and the new file with
+`exists` true, each with its own `id`. Treat the file with `exists` true as
+the media of the part, and keep the missing record only until it leaves the
+list.
+
+Use this before you delete your own record for a file. A file that is
+missing for a moment is not a deleted file, and deleting your record loses
+whatever you keep for it. The file is gone for good only when it leaves the
+list read with `includeMissing=true`.
+
+The flag is off by default because other readers of these endpoints treat
+every listed file as present. Without it, the endpoints send the same files
+and fields as they did before the flag existed.
+
+**Missing files raise no stream frame.** `file.removed` fires only when
+Sportarr deletes a file itself: a delete from the UI or the API, the
+retention cleanup, or an upgrade or manual replace that removes the old
+file. An upgrade sends `file.imported` for the new file after that. A file
+that goes missing sends nothing, a file that comes back sends nothing, and
+the removal of a record at the end of its grace period sends nothing. Find
+those changes with a read that uses `includeMissing=true`, for example in
+your scheduled full sync.
+
 ### Codec values
 
-Sportarr reports what the file says, and does not normalise to any one
-consumer's vocabulary. Map these yourself if your matching expects a
-different spelling.
+Sportarr gives one name for each codec, whatever the source of the value.
+The names below are the full list Sportarr maps to. A codec that is not in
+the list keeps the name its source gave. Map these yourself if your matching
+expects a different spelling.
 
-`codec` is the VIDEO codec. Common values are `H.264`, `HEVC`, `AV1`,
-`MPEG-4`, `VC-1`. Note `H.264` rather than `x264` or `AVC`, and `HEVC`
-rather than `x265`.
+`codec` is the VIDEO codec. Values are `H.264`, `HEVC`, `AV1`, `VP8`, `VP9`,
+`MPEG-2`, `MPEG-4`, `VC-1`. Note `H.264` rather than `x264` or `AVC`, and
+`HEVC` rather than `x265`.
 
-`audioCodec` is separate. Common values are `AAC`, `AC-3`, `E-AC-3`, `DTS`,
-`TrueHD`, `Opus`, `MP3`. Note the hyphens in `AC-3` and `E-AC-3`.
+`audioCodec` is separate. Values are `AAC`, `AC-3`, `E-AC-3`, `DTS`,
+`TrueHD`, `FLAC`, `Opus`, `MP3`, `MP2`, `Vorbis`, `PCM`. Note the hyphens in
+`AC-3` and `E-AC-3`.
 
-Both are null when the probe could not read the file.
+`codec` comes from the codec that Sportarr stores for the file. For a grab
+that is the codec of the release. For other imports it is the codec token
+in the file name, or the codec that ffprobe reads when the name has none. A
+recording stores the codec of the recorder. `codec` is null when none of
+these gives a value, and for a file accepted from the pending imports
+without a recording or a codec in the editor.
+
+`audioCodec` comes from ffprobe when Sportarr imports the file. When the
+probe cannot read the file, or reports no value, it comes from the codec
+token in the release name or the file name, in the same names. It is null
+when neither names a codec.
+
+`languages` holds English names such as `English` or `Spanish`. A track
+whose tag Sportarr does not know keeps the tag as the file wrote it. Tracks
+tagged `und` are left out. The list is empty when the probe could not read
+the file or no track carries a language tag. Languages never come from the
+release name.
+
+A user can set `codec` and `languages` in the file editor, or in the import
+editor before an import. Sportarr stores them as given. A saved language
+list is final, also when it is empty, and no later probe changes it. A new
+file, for example after an upgrade, starts again from what its own probe
+reads.
+
+A file is open for a probe until ffprobe has read it or the user has saved
+its languages. Files that an older Sportarr imported, and files that the
+probe could not read at import, are open. Sportarr probes open files in the
+background, one file at a time. A disk scan queues them, and so does a read
+of the event through this API. The read that queues a file does not wait
+for the probe, so the values appear in a later read. A probe fills only an
+empty `audioCodec` and an empty `languages` list. It never changes `codec`.
+A probe does not raise a stream frame. A file that the probe still cannot
+read stays open and is tried again once after each restart of Sportarr.
 
 ### File state during an upgrade
 
@@ -281,6 +418,9 @@ that as deletion.
 air and before anything is downloaded. Use `files` to decide which media
 exists, and the event's presence to decide whether the event exists.
 
+**A missing file is not a deleted file.** Read with `includeMissing=true`
+and keep your record while `exists` is false. See Missing files above.
+
 **`hasFile` is not per part.** It is true only when every monitored part of
 an event has a file. A fight card with the prelims on disk and the main card
 still missing reads false, but its prelims file is in `files`. Do not drop
@@ -305,7 +445,7 @@ Event names and payloads:
 | `event.updated` | An event changes (date, title, numbering, rename) |
 | `event.removed` | An event leaves the library |
 | `file.imported` | A file is imported for an event |
-| `file.removed` | An event's file is deleted |
+| `file.removed` | Sportarr deletes an event's file. A file that goes missing sends none |
 
 Deleting a league sends one `event.removed` frame for each of its events,
 with `leagueId` set. It sends no `file.removed` frames, because each event's
@@ -328,6 +468,10 @@ event: file.imported
 data: {"id":42,"timestamp":"2026-08-10T23:30:45Z","resourceType":"file","action":"imported","eventId":17,"externalId":"ev-848683","path":"/library/UFC/Season 2026/..."}
 ```
 
+Ids never go backwards while the database stays the same, and a restore that
+lowers them makes the next connection receive `stream.resync` with reason
+`cursor ahead`.
+
 `eventId`, `externalId`, `leagueId`, and `path` are present when the
 change has them and omitted otherwise.
 
@@ -336,6 +480,11 @@ event only. Resolve the league from a row you already hold, and read
 `GET /api/events/{id}` when you have none yet. A consumer that looks only at
 its own table drops the first file frame after a fresh install, because that
 table is still empty.
+
+**A missing file sends no `file.removed`.** The frame fires only when
+Sportarr deletes a file itself. See Missing files above for what a file
+that goes missing, comes back, or ends its grace period sends, which is
+nothing.
 
 Reconnect semantics:
 

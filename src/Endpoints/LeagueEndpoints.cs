@@ -461,8 +461,11 @@ app.MapGet("/api/leagues/{id:int}/seasons", async (int id, bool? showAll, Sporta
     return Results.Ok(new { totalEvents = visible.Count, seasons });
 });
 
-app.MapGet("/api/leagues/{id:int}/events", async (int id, int? page, int? pageSize, bool? showAll, string? season, SportarrDbContext db, ConfigService configService, ILogger<Program> logger) =>
+app.MapGet("/api/leagues/{id:int}/events", async (int id, int? page, int? pageSize, bool? showAll, string? season, bool? includeMissing, HttpContext ctx, SportarrDbContext db, ConfigService configService, ILogger<Program> logger) =>
 {
+    // A file without codec values gets a background probe. The values are in
+    // the next read, and this read does not wait for the probe.
+    var mediaInfoBackfill = ctx.RequestServices.GetService<MediaInfoBackfillService>();
     var config = await configService.GetConfigAsync();
     logger.LogInformation("[LEAGUES] Getting events for league ID: {LeagueId}", id);
 
@@ -499,8 +502,10 @@ app.MapGet("/api/leagues/{id:int}/events", async (int id, int? page, int? pageSi
                 pageEvents.Count, totalRecords, showAll == true);
 
             var pageItems = pageEvents
-                .Select(e => EventResponse.FromEvent(e, config.EnableMultiPartEpisodes, filesLoaded: true, leagueOverride: league))
+                .Select(e => EventResponse.FromEvent(e, config.EnableMultiPartEpisodes, filesLoaded: true, leagueOverride: league,
+                    includeMissingFiles: includeMissing == true))
                 .ToList();
+            mediaInfoBackfill?.RequestMissing(pageItems);
 
             logger.LogInformation("[LEAGUES] Returning page {Page} ({Count} of {Total}) for league: {LeagueName}",
                 currentPage, pageItems.Count, totalRecords, league.Name);
@@ -519,8 +524,10 @@ app.MapGet("/api/leagues/{id:int}/events", async (int id, int? page, int? pageSi
         var slice = await GetFilteredEventPageAsync(db, league, season, showAll == true, currentPage, size);
 
         var filteredPageItems = slice.Records
-            .Select(e => EventResponse.FromEvent(e, config.EnableMultiPartEpisodes, filesLoaded: true, leagueOverride: league))
+            .Select(e => EventResponse.FromEvent(e, config.EnableMultiPartEpisodes, filesLoaded: true, leagueOverride: league,
+                includeMissingFiles: includeMissing == true))
             .ToList();
+        mediaInfoBackfill?.RequestMissing(filteredPageItems);
 
         logger.LogInformation("[LEAGUES] Returning page {Page} ({Count} of {Total}) for league: {LeagueName}",
             currentPage, filteredPageItems.Count, slice.TotalRecords, league.Name);
@@ -542,7 +549,9 @@ app.MapGet("/api/leagues/{id:int}/events", async (int id, int? page, int? pageSi
         filteredEvents.Count, events.Count, showAll == true);
 
     // Convert to DTOs
-    var response = filteredEvents.Select(e => EventResponse.FromEvent(e, config.EnableMultiPartEpisodes, filesLoaded: true, leagueOverride: league)).ToList();
+    var response = filteredEvents.Select(e => EventResponse.FromEvent(e, config.EnableMultiPartEpisodes, filesLoaded: true, leagueOverride: league,
+                includeMissingFiles: includeMissing == true)).ToList();
+    mediaInfoBackfill?.RequestMissing(response);
 
     logger.LogInformation("[LEAGUES] Found {Count} events for league: {LeagueName} (filtered from {Total})",
         response.Count, league.Name, events.Count);
@@ -581,11 +590,11 @@ app.MapGet("/api/leagues/{id:int}/files", async (int id, SportarrDbContext db, I
             quality = f.Quality,
             qualityScore = f.QualityScore,
             customFormatScore = f.CustomFormatScore,
-            codec = f.Codec,
+            codec = MediaInfoNames.VideoCodec(f.Codec),
             source = f.Source,
             releaseGroup = f.ReleaseGroup,
             originalTitle = f.OriginalTitle,
-            languages = f.Languages,
+            languages = MediaInfoNames.LanguageNames(f.Languages),
             indexerFlags = f.IndexerFlags,
             partName = f.PartName,
             partNumber = f.PartNumber,
@@ -693,11 +702,11 @@ app.MapGet("/api/leagues/{id:int}/seasons/{season}/files", async (int id, string
             quality = f.Quality,
             qualityScore = f.QualityScore,
             customFormatScore = f.CustomFormatScore,
-            codec = f.Codec,
+            codec = MediaInfoNames.VideoCodec(f.Codec),
             source = f.Source,
             releaseGroup = f.ReleaseGroup,
             originalTitle = f.OriginalTitle,
-            languages = f.Languages,
+            languages = MediaInfoNames.LanguageNames(f.Languages),
             indexerFlags = f.IndexerFlags,
             partName = f.PartName,
             partNumber = f.PartNumber,

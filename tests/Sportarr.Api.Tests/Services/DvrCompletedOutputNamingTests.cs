@@ -4,6 +4,7 @@ using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using FluentAssertions;
+using Moq;
 using Sportarr.Api.Data;
 using Sportarr.Api.Models;
 using Sportarr.Api.Services;
@@ -137,6 +138,31 @@ public class DvrCompletedOutputNamingTests
         {
             File.Delete(ffprobePath);
         }
+    }
+
+    [Fact]
+    public async Task CompletedImport_StoresTheProbedCodecsAndLanguages()
+    {
+        await using var fixture = await NamingFixture.CreateAsync();
+        fixture.Recording.OutputPath = fixture.CreateRecordingFile("Fixture - HDTV-1080p.DVR.ts");
+        fixture.Recording.VideoCodec = "h264";
+        fixture.Recording.AudioCodec = "aac";
+        await fixture.Db.SaveChangesAsync();
+        var inspector = new Moq.Mock<MediaFileInspector>(Moq.Mock.Of<Microsoft.Extensions.Logging.ILogger<MediaFileInspector>>());
+        inspector.Setup(i => i.InspectAsync(Moq.It.IsAny<string>(), Moq.It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string path, CancellationToken _) =>
+                new MediaFileInspector(NullLogger<MediaFileInspector>.Instance).ParseProbeJson(FileMediaInfoTests.H264AacEnglishProbe, path));
+        var parser = new MediaFileParser(NullLogger<MediaFileParser>.Instance, inspector.Object);
+
+        var imported = await fixture.CreateEventDvrService(mediaParser: parser).ImportCompletedRecordingAsync(fixture.Recording.Id);
+
+        imported.Should().BeTrue();
+        var file = await fixture.Db.EventFiles.AsNoTracking().SingleAsync();
+        file.Codec.Should().Be("h264", "a recording stores the codec of the recorder, as before");
+        EventFileResponse.FromEventFile(file).Codec.Should().Be("H.264");
+        file.AudioCodec.Should().Be("AAC");
+        file.Languages.Should().Equal("English");
+        file.MediaProbedAt.Should().NotBeNull();
     }
 
     /// <summary>
@@ -667,7 +693,7 @@ public class DvrCompletedOutputNamingTests
                 new DbContextOptionsBuilder<SportarrDbContext>().UseSqlite(_connection).Options);
         }
 
-        public EventDvrService CreateEventDvrService(ReleaseEvaluator? releaseEvaluator = null)
+        public EventDvrService CreateEventDvrService(ReleaseEvaluator? releaseEvaluator = null, MediaFileParser? mediaParser = null)
         {
             return new EventDvrService(
                 NullLogger<EventDvrService>.Instance,
@@ -680,7 +706,8 @@ public class DvrCompletedOutputNamingTests
                 null!,
                 null!,
                 GetConfig(),
-                null!);
+                null!,
+                mediaParser);
         }
 
         public ConfigService CreateConfigService() => GetConfig();

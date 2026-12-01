@@ -359,6 +359,10 @@ public static class EventFileEditorEndpoints
         }
         if (req.Source != null) file.Source = req.Source;
         if (req.Codec != null) file.Codec = req.Codec;
+        // A saved language list is the user's choice, so the background
+        // probe must not change it later.
+        if (req.Languages != null)
+            file.MediaProbedAt ??= DateTime.UtcNow;
         if (req.ReleaseGroup != null) file.ReleaseGroup = req.ReleaseGroup;
         if (req.OriginalTitle != null) file.OriginalTitle = req.OriginalTitle;
         if (req.Languages != null) file.Languages = req.Languages;

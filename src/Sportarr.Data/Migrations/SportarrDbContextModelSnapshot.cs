@@ -1401,6 +1401,9 @@ namespace Sportarr.Api.Migrations
                     b.Property<DateTime?>("LastVerified")
                         .HasColumnType("TEXT");
 
+                    b.Property<DateTime?>("MediaProbedAt")
+                        .HasColumnType("TEXT");
+
                     b.Property<DateTime?>("MissingSince")
                         .HasColumnType("TEXT");
 

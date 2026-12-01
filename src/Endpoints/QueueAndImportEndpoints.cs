@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Sportarr.Api.Data;
 using Sportarr.Api.Helpers;
@@ -659,7 +660,7 @@ app.MapPost("/api/pending-imports/{id:int}/accept", async (
                 if (pathOwner.EventId != evt.Id || pathOwner.PartNumber != storedPartNumber)
                     throw new InvalidOperationException("This file is already linked to another event or part.");
 
-                pathOwner.Exists = true;
+                pathOwner.MarkPresent();
                 pathOwner.LastVerified = DateTime.UtcNow;
                 pathOwner.Size = fileInfo.Length;
                 if (recording != null)
@@ -810,6 +811,16 @@ app.MapPost("/api/pending-imports/{id:int}/accept", async (
                 Added = DateTime.UtcNow,
                 LastVerified = DateTime.UtcNow
             };
+            // Record the audio tracks of the file. The user's values below still win.
+            var mediaParser = req.HttpContext.RequestServices.GetService<MediaFileParser>();
+            if (mediaParser != null)
+            {
+                var parsedMedia = await mediaParser.ParseWithInspectionAsync(
+                    Path.GetFileName(import.FilePath), import.FilePath);
+                EventFileMediaInfo.Set(eventFile, parsedMedia);
+                if (recording != null && eventFile.AudioCodec == null)
+                    eventFile.AudioCodec = Sportarr.Api.Helpers.MediaInfoNames.AudioCodec(recording.AudioCodec);
+            }
             db.EventFiles.Add(eventFile);
             importedFile = eventFile;
             if (overrides != null)

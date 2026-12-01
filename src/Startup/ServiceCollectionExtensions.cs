@@ -559,6 +559,8 @@ public static class ServiceCollectionExtensions
 
         services.AddSingleton<DiskScanService>();
         services.AddHostedService(sp => sp.GetRequiredService<DiskScanService>());
+        services.AddSingleton<MediaInfoBackfillService>();
+        services.AddHostedService(sp => sp.GetRequiredService<MediaInfoBackfillService>());
 
         services.AddSingleton<TrashSyncBackgroundService>();
         services.AddHostedService(sp => sp.GetRequiredService<TrashSyncBackgroundService>());

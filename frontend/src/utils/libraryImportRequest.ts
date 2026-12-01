@@ -35,6 +35,8 @@ export interface ImportRequestOverrides {
   releaseGroup?: string;
   originalTitle?: string;
   languages?: string[];
+  // The user changed the list in the editor, so an empty list is a choice.
+  languagesEdited?: boolean;
   indexerFlags?: string;
   partName?: string | null;
   partNumber?: number | null;
@@ -86,7 +88,11 @@ function setOverrides(overrides?: ImportRequestOverrides): Partial<LibraryImport
     codec: nonEmpty(overrides.codec),
     releaseGroup: nonEmpty(overrides.releaseGroup),
     originalTitle: nonEmpty(overrides.originalTitle),
-    languages: overrides.languages && overrides.languages.length > 0 ? overrides.languages : undefined,
+    // A list the user cleared goes out empty. An untouched empty list does
+    // not, so the server still records what the probe reads.
+    languages: overrides.languagesEdited
+      ? (overrides.languages ?? [])
+      : overrides.languages && overrides.languages.length > 0 ? overrides.languages : undefined,
     indexerFlags: nonEmpty(overrides.indexerFlags),
   };
   return Object.fromEntries(Object.entries(values).filter(([, value]) => value !== undefined));

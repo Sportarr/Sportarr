@@ -480,11 +480,18 @@ public class ParsedFileInfo
     public string? Edition { get; set; }
     public string? Language { get; set; }
     public bool IsProperOrRepack { get; set; }
-    /// <summary>Audio-stream language tags read from ffprobe (e.g. ["eng", "spa"]).
-    /// Populated by MediaFileInspector when filename parsing comes up short on
-    /// the Resolution / Source fields. Empty list if ffprobe wasn't run or
-    /// the file had no language tags.</summary>
+    /// <summary>English names of the audio track languages that ffprobe read
+    /// (e.g. ["English", "Spanish"]). Empty when ffprobe did not run or the
+    /// file has no language tags.</summary>
     public List<string> DetectedLanguages { get; set; } = new();
+
+    /// <summary>True when ffprobe read the file. The languages above and the
+    /// audio codec below then come from the file itself.</summary>
+    public bool MediaProbed { get; set; }
+
+    /// <summary>The audio codec that ffprobe read, such as "AC-3". Null when
+    /// ffprobe did not run or the file has no audio track.</summary>
+    public string? FileAudioCodec { get; set; }
 
     /// <summary>Canonical event id ("ev-XXXXXXX") from an id token in the
     /// name, or from the file's embedded SPORTARR tag when the name carries

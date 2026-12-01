@@ -23,6 +23,7 @@ import LastSearchLine from './LastSearchLine';
 import { useEventSearchHistory } from '../api/searchHistory';
 import { apiPost, apiGet, apiDelete } from '../utils/api';
 import { FULL_EVENT_PART } from '../utils/leagueSportRules';
+import { videoCodecKey } from '../utils/videoCodec';
 
 interface ExistingPartFile {
   partName?: string;
@@ -550,9 +551,10 @@ export default function ManualSearchModal({
       warnings.push(`Different resolution than ${referenceFile.partName}: ${fileResolution}`);
     }
 
-    // Check codec mismatch (case-insensitive)
+    // A file record says "H.264" where a release says "x264". Compare the
+    // codec, not the spelling.
     if (referenceFile.codec && release.codec &&
-        referenceFile.codec.toLowerCase() !== release.codec.toLowerCase()) {
+        videoCodecKey(referenceFile.codec) !== videoCodecKey(release.codec)) {
       warnings.push(`Different codec than ${referenceFile.partName}: ${referenceFile.codec}`);
     }
 

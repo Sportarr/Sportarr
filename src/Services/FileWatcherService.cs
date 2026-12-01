@@ -893,7 +893,7 @@ public class FileWatcherService : BackgroundService
             var eventFile = await db.EventFiles.FirstOrDefaultAsync(ef => ef.FilePath == filePath);
             if (eventFile != null)
             {
-                eventFile.Exists = false;
+                eventFile.MarkMissing();
                 eventFile.LastVerified = DateTime.UtcNow;
 
                 var evt = await db.Events

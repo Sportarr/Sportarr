@@ -1036,7 +1036,6 @@ public class FileImportService : IFileImportService
                 QualityScore = download.QualityScore,
                 CustomFormatScore = download.CustomFormatScore,
                 Codec = download.Codec ?? parsed.VideoCodec,
-                AudioCodec = parsed.AudioCodec,
                 Source = download.Source ?? parsed.Source,
                 PartName = partInfo?.SegmentName,
                 PartNumber = partInfo?.PartNumber,
@@ -1044,13 +1043,13 @@ public class FileImportService : IFileImportService
                 LastVerified = DateTime.UtcNow,
                 Exists = true,
                 OriginalTitle = download.Title, // Store the original grabbed release title for verification
-                ReleaseGroup = parsed.ReleaseGroup,
-                // The probe already reads the audio tracks, so record them.
-                // A subtitle tool picks languages by comparing against the
-                // audio language, and with none known it fetches subtitles in
-                // the language already being spoken.
-                Languages = parsed.DetectedLanguages?.ToList() ?? new List<string>()
+                ReleaseGroup = parsed.ReleaseGroup
             };
+            // The probe reads the audio tracks, so record what the file says.
+            // A subtitle tool picks languages by comparing against the audio
+            // language, and with none known it fetches subtitles in the
+            // language already being spoken.
+            EventFileMediaInfo.Set(eventFile, parsed);
 
             // Global UNIQUE(FilePath) guard. The upgrade check above only finds
             // THIS event's Exists=true files, but the index is global on FilePath:

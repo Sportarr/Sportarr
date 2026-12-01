@@ -1439,6 +1439,9 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
                     b.Property<DateTime?>("LastVerified")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<DateTime?>("MediaProbedAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<DateTime?>("MissingSince")
                         .HasColumnType("timestamp with time zone");
 

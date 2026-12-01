@@ -97,6 +97,9 @@ public class MediaFileParser
         var probed = await _inspector.InspectAsync(filePath, cancellationToken);
         if (probed == null) return parsed;
 
+        parsed.MediaProbed = true;
+        parsed.FileAudioCodec = probed.FileAudioCodec;
+
         var augmented = false;
         if (string.IsNullOrEmpty(parsed.Resolution) && !string.IsNullOrEmpty(probed.Resolution))
         {

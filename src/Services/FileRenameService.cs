@@ -288,7 +288,7 @@ public class FileRenameService
             if (!File.Exists(file.FilePath))
             {
                 _logger.LogWarning("[File Rename] File no longer exists on disk: {FilePath}", file.FilePath);
-                file.Exists = false;
+                file.MarkMissing();
                 fileStateChanged = true;
                 continue;
             }
@@ -1139,7 +1139,7 @@ public class FileRenameService
             _logger.LogWarning("[File Reassign] File {FileId} has no on-disk file (path: {Path}), updating DB mapping only",
                 fileId, currentPath);
             file.EventId = newEventId;
-            file.Exists = false;
+            file.MarkMissing();
             await _db.SaveChangesAsync();
             await UpdateEventFileStateAsync(oldEventId);
             await UpdateEventFileStateAsync(newEventId);
@@ -1241,7 +1241,7 @@ public class FileRenameService
                 existingFiles.Add(file);
             else
             {
-                file.Exists = false;
+                file.MarkMissing();
                 staleFileStateChanged = true;
             }
         }

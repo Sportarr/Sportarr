@@ -10,10 +10,8 @@ public static class VideoCodecIdentity
         return Normalize(reference) == Normalize(candidate);
     }
 
-    private static string Normalize(string value) => value.Trim().ToUpperInvariant() switch
-    {
-        "X264" or "H264" or "H.264" or "AVC" or "AVC1" => "H264",
-        "X265" or "H265" or "H.265" or "HEVC" => "H265",
-        var other => other
-    };
+    // A file record holds names such as "MPEG-2", and a release holds tokens
+    // such as "MPEG2". One name for each codec lets the two match.
+    private static string Normalize(string value) =>
+        (MediaInfoNames.VideoCodec(value) ?? value).Trim().ToUpperInvariant();
 }

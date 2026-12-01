@@ -72,7 +72,9 @@ public sealed class FileRenamePathSynchronizationTests : IDisposable
         rig.Db.ChangeTracker.Clear();
         (await rig.Db.Events.SingleAsync()).FilePath.Should().Be(expectedPath);
         (await rig.Db.EventFiles.SingleAsync(file => file.Id == 1)).FilePath.Should().Be(expectedPath);
-        (await rig.Db.EventFiles.SingleAsync(file => file.Id == 2)).Exists.Should().BeFalse();
+        var stale = await rig.Db.EventFiles.SingleAsync(file => file.Id == 2);
+        stale.Exists.Should().BeFalse();
+        stale.MissingSince.Should().BeNull("a rename leaves the grace-period clock to the disk scan");
     }
 
     [Fact]

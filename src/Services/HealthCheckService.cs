@@ -634,16 +634,78 @@ public class HealthCheckService
 
         if (vanishedCount > 0)
         {
+            var graceDays = (await _configService.GetConfigAsync()).EventFileMissingDeleteAfterDays;
+            var records = await _db.EventFiles.AsNoTracking()
+                .Select(f => new { f.FilePath, f.Exists, f.MissingSince })
+                .ToListAsync();
+            var rootPaths = await _db.RootFolders.AsNoTracking().Select(r => r.Path).ToListAsync();
+            var (firstMissing, held) = RemovableMissing(
+                records.Select(r => ((string?)r.FilePath, r.Exists, r.MissingSince)), rootPaths, graceDays);
             results.Add(new HealthCheckResult
             {
                 Type = HealthCheckType.OrphanedEvents,
                 Level = HealthCheckLevel.Warning,
                 Message = $"{vanishedCount} imported file(s) are no longer on disk",
-                Details = "These files were deleted or moved outside Sportarr. Run a disk scan if they have been moved, or unmonitor the events if they are gone for good."
+                Details = MissingFilesDetails(firstMissing, graceDays, held)
             });
         }
 
         return results;
+    }
+
+    /// <summary>
+    /// The earliest missing time of the records that a disk scan can remove,
+    /// and the number of records it keeps. It uses the rule of the scan: a
+    /// record under a root folder that is gone or empty stays, and so do the
+    /// records of a root folder where more than half of the records are
+    /// missing.
+    /// </summary>
+    internal static (DateTime? First, int Held) RemovableMissing(
+        IEnumerable<(string? Path, bool Exists, DateTime? MissingSince)> records, IEnumerable<string?> rootPaths,
+        int graceDays)
+    {
+        var all = records.ToList();
+        var roots = rootPaths.ToList();
+        var pruneHeld = graceDays > 0
+            ? DiskScanService.MassPruneRoots(all.Select(r => (r.Path, !r.Exists)), roots)
+            : new Dictionary<string, (int Missing, int Total)>();
+        var unreachable = roots
+            .Where(root => !string.IsNullOrEmpty(root) && RootFolderReachability.IsRootUnreachable(root!))
+            .ToList();
+        DateTime? first = null;
+        var held = 0;
+        foreach (var record in all.Where(r => !r.Exists && r.MissingSince != null))
+        {
+            var root = RootFolderReachability.RootOf(record.Path, roots);
+            if (root != null && (unreachable.Contains(root) || pruneHeld.ContainsKey(root)))
+                held++;
+            else if (first == null || record.MissingSince < first)
+                first = record.MissingSince;
+        }
+        return (first, held);
+    }
+
+    /// <summary>
+    /// The details of the notice for files that are no longer on disk. It
+    /// says when a disk scan removes their records, and which setting keeps
+    /// them.
+    /// </summary>
+    internal static string MissingFilesDetails(DateTime? firstMissing, int graceDays, int heldCount = 0)
+    {
+        const string advice = "These files were deleted or moved outside Sportarr. Run a disk scan if they have been moved.";
+        // The file editor lists only files on disk, so the API is the way to
+        // remove one such record now.
+        const string removeNote = " To remove one record now, find it with GET /api/events/{id}?includeMissing=true, then call DELETE /api/events/{eventId}/files/{fileId}, where {id} and {eventId} are the same event id. The delete also works for a file that is gone.";
+        const string setting = "Missing File Deletion Grace Period in Settings, Media Management";
+        var heldNote = heldCount > 0
+            ? $" {heldCount} of them stay, because their root folder is gone or empty, or because more than half of the records under their root folder are missing, as when a share is down. A disk scan removes them once that is no longer so."
+            : "";
+        if (graceDays <= 0)
+            return $"{advice} Sportarr keeps their records, because {setting} is 0.{removeNote}";
+        if (firstMissing == null)
+            return advice + heldNote + removeNote;
+        var firstRemoval = firstMissing.Value.AddDays(graceDays);
+        return $"{advice} A disk scan removes each record {graceDays} days after its file went missing, the first on {firstRemoval:yyyy-MM-dd}. Set {setting} to 0 to keep them.{heldNote}{removeNote}";
     }
 
     /// <summary>

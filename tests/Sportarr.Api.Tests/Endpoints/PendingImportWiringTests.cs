@@ -107,6 +107,24 @@ public class PendingImportWiringTests
     }
 
     [Fact]
+    public async Task AnAccept_StoresTheCodecs()
+    {
+        await using var host = await WiringHost.CreateAsync();
+        var (first, _) = host.Seed();
+        var pending = await host.AddPendingAsync(host.Write("NFL.2025.Panthers.vs.Browns.1080p.WEB.DDP5.1.h264-GRP.mkv"), first.Id, 100);
+
+        using var accept = await host.Client.PostAsync($"/api/pending-imports/{pending.Id}/accept", null);
+
+        accept.StatusCode.Should().Be(HttpStatusCode.OK, await accept.Content.ReadAsStringAsync());
+        host.Db.ChangeTracker.Clear();
+        var file = await host.Db.EventFiles.AsNoTracking().SingleAsync(f => f.EventId == first.Id);
+        // An accept without a recording stores no video codec, as before. The
+        // compatibility API then sends the same empty value.
+        file.Codec.Should().BeNull();
+        file.AudioCodec.Should().Be("E-AC-3");
+    }
+
+    [Fact]
     public async Task AnAcceptOfAnUnchangedSuggestionReportsConfirmedOnce()
     {
         await using var host = await WiringHost.CreateAsync();
