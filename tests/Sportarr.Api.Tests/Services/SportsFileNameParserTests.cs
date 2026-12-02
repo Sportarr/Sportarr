@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Sportarr.Api.Services;
 using FluentAssertions;
 using Microsoft.Extensions.Logging;
@@ -18,6 +19,25 @@ namespace Sportarr.Api.Tests.Services;
 public class SportsFileNameParserTests
 {
     private readonly SportsFileNameParser _parser = new(Mock.Of<ILogger<SportsFileNameParser>>());
+
+    // The title keeps the whole name. A cut name such as "Proch" holds no
+    // whole word of the event title, so the match lost its title award.
+    [Theory]
+    [InlineData("UFC - S2024E22 - pt3 - UFC 303 Pereira vs Procházka 2 - WEBDL-1080p", "UFC 303: Pereira vs Procházka")]
+    [InlineData("UFC.299.OMalley.vs.Vera.2.1080p.WEB.h264-GRP", "UFC 299: OMalley vs Vera")]
+    public void NumberedUfcCard_KeepsAnAccentedFighterName(string name, string title)
+    {
+        _parser.Parse(name).EventTitle.Should().Be(title);
+    }
+
+    // Some file systems store the accent as a separate combining mark (NFD).
+    [Fact]
+    public void NumberedUfcCard_KeepsADecomposedAccent()
+    {
+        var name = "UFC.303.Pereira.vs.Procházka.2.1080p.WEB.h264-GRP".Normalize(System.Text.NormalizationForm.FormD);
+
+        _parser.Parse(name).EventTitle.Should().Be("UFC 303: Pereira vs Procházka".Normalize(System.Text.NormalizationForm.FormD));
+    }
 
     [Theory]
     // The exact Sky F1 releases from issue #107.
@@ -54,9 +74,9 @@ public class SportsFileNameParserTests
     }
 
     [Theory]
-    // Resolution-like NNNNxNNNN tokens must not be misread as {Year}x{Round}:
-    // 1920/2560/3840 are not 20[12]x years, and 2026x1080p has a 4-digit second
-    // term that the 1-2 digit round (plus word boundary) deliberately rejects.
+    // Resolution tokens such as 1920x1080 are not a {Year}x{Number} marker.
+    // 1920, 2560 and 3840 are not 20[12]x years. In 2026x1080p the second
+    // term has four digits, and the marker accepts one to three digits only.
     [InlineData("Some.Stream.1920x1080.h264-GROUP")]
     [InlineData("Some.Stream.2560x1440.h264-GROUP")]
     [InlineData("Formula.1.2026x1080p.China.Race-GROUP")]
@@ -128,5 +148,108 @@ public class SportsFileNameParserTests
 
         result.Organization.Should().Be("ONE Championship");
         result.Sport.Should().Be("Fighting");
+    }
+
+    // Another database names library files "Series - SxxxxEyy - Title".
+    // Its episode number is not Sportarr's, so the title must carry the
+    // round, the location and the session.
+    [Theory]
+    [InlineData("Formula 1 - S2024E10 - Round 1: Bahrain (Race)", "Formula 1", 1, "Bahrain", "Race", 2024)]
+    [InlineData("Formula 1 - S2023E11 - Bahrain (Race)", "Formula 1", null, "Bahrain", "Race", 2023)]
+    [InlineData("Formula 1 - S2023E24 - Azerbaijan (Sprint Shootout)", "Formula 1", null, "Azerbaijan", "Sprint Shootout", 2023)]
+    [InlineData("Formula 1 - S2024E09 - Round 1: Bahrain (Qualifying)", "Formula 1", 1, "Bahrain", "Qualifying", 2024)]
+    [InlineData("MotoGP - S2024E12 - Qatar Airways Grand Prix of Qatar MotoGP Free Practice Nr. 1", "MotoGP", null, "Qatar", "Free Practice 1", 2024)]
+    public void ForeignNamedMotorsportFile_YieldsRoundLocationSession(string name, string org, int? round, string location, string session, int year)
+    {
+        var result = _parser.Parse(name);
+
+        result.Organization.Should().Be(org);
+        result.RoundNumber.Should().Be(round);
+        result.Location.Should().Be(location);
+        result.Session.Should().Be(session);
+        result.EventYear.Should().Be(year);
+    }
+
+    // A MotoGP library also holds the Moto2 and Moto3 sessions. They are not
+    // MotoGP sessions, so the file must not read as one.
+    [Theory]
+    [InlineData("MotoGP - S2024E11 - Qatar Airways Grand Prix of Qatar Moto2 Free Practice", "Moto2")]
+    [InlineData("MotoGP - S2024E10 - Qatar Airways Grand Prix of Qatar Moto3 Free Practice", "Moto3")]
+    public void ForeignNamedSupportClassFile_DoesNotReadAsMotoGp(string name, string supportClass)
+    {
+        var result = _parser.Parse(name);
+
+        result.Organization.Should().Be(supportClass);
+        result.Session.Should().BeNull();
+        result.EventTitle.Should().Contain(supportClass);
+    }
+
+    // The fighters name a Fight Night card, so the title keeps them.
+    [Theory]
+    [InlineData("UFC Fight Night 86 Rothwell vs dos Santos", "UFC Fight Night 86 Rothwell vs dos Santos")]
+    [InlineData("UFC.Fight.Night.86.Rothwell.vs.dos.Santos.720p.HDTV.x264-GRP", "UFC Fight Night 86 Rothwell vs dos Santos")]
+    [InlineData("UFC - S2026E16 - pt1 - UFC Fight Night 276 Allen vs Costa - WEBDL-1080p", "UFC Fight Night 276 Allen vs Costa")]
+    [InlineData("UFC.Fight.Night.230.2024.1080p.WEB.h264-GRP", "UFC Fight Night 230")]
+    [InlineData("UFC - S2016E86 - Fight Night 86", "UFC Fight Night 86")]
+    public void FightNightFile_KeepsTheFighterNames(string name, string title)
+    {
+        _parser.Parse(name).EventTitle.Should().Be(title);
+    }
+
+    // The place ends at the first " - ", at a session word or at a quality
+    // word. A location such as "Qatar Race WEBDL 1080p" agrees with every race.
+    [Theory]
+    [InlineData("MotoGP - S2026E05 - Grand Prix of Qatar - Race - WEBDL-1080p", "Qatar")]
+    [InlineData("MotoGP - S2026E05 - Grand Prix of Qatar Race WEBDL-1080p", "Qatar")]
+    [InlineData("MotoGP - S2026E05 - Grand Prix of Qatar 1080p", "Qatar")]
+    [InlineData("Formula 1 - S2024E10 - Bahrain Grand Prix - Race - WEBDL-1080p", "Bahrain")]
+    public void LibraryNameLocation_StopsAtADashASessionOrAQualityWord(string name, string location)
+    {
+        _parser.Parse(name).Location.Should().Be(location);
+    }
+
+    private static RegexMatchTimeoutException GaveUp() =>
+        new("UFC 300 Pereira vs Hill", "stub", TimeSpan.FromMilliseconds(1));
+
+    [Fact]
+    public void ExtractorTimeout_IsCaughtLikeAPatternTimeout()
+    {
+        var stub = new SportsPattern
+        {
+            Sport = "Fighting", Organization = "Stub", Pattern = new Regex("^UFC"),
+            TitleBuilder = _ => throw GaveUp(),
+        };
+        var parser = new SportsFileNameParser(Mock.Of<ILogger<SportsFileNameParser>>(), new[] { stub });
+
+        var parse = () => parser.Parse("UFC 300 Pereira vs Hill");
+
+        var result = parse.Should().NotThrow().Subject;
+        result.MatchedPattern.Should().BeNull("the pattern gave up, so it matched nothing");
+        result.Organization.Should().Be("UFC", "the generic reading still runs");
+    }
+
+    [Fact]
+    public void ExtractorTimeout_LeavesNoPartOfTheSkippedPattern()
+    {
+        // The title comes out, then the location extractor gives up.
+        var stub = new SportsPattern
+        {
+            Sport = "Motorsport", Organization = "Stub", Pattern = new Regex("^UFC"),
+            TitleBuilder = _ => "Stub Title",
+            RoundExtractor = _ => 99,
+            LocationExtractor = _ => throw GaveUp(),
+        };
+        var patterns = new[] { stub }.Concat(SportsFileNameParser.DefaultPatterns).ToList();
+        var parser = new SportsFileNameParser(Mock.Of<ILogger<SportsFileNameParser>>(), patterns);
+        const string name = "UFC.300.2024.PPV.1080p.WEB.h264-GRP";
+
+        var result = parser.Parse(name);
+
+        var expected = _parser.Parse(name);
+        result.Sport.Should().Be(expected.Sport);
+        result.Organization.Should().Be(expected.Organization);
+        result.EventTitle.Should().Be(expected.EventTitle);
+        result.RoundNumber.Should().Be(expected.RoundNumber);
+        result.MatchedPattern.Should().Be(expected.MatchedPattern);
     }
 }

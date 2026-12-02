@@ -54,6 +54,10 @@ interface DvrSettings {
   // Source precedence: a usenet/torrent release replaces an IPTV recording
   // whatever its quality.
   replaceRecordingsWithIndexerReleases: boolean;
+  // A recording that finishes after a download of the same part.
+  // "Ask" opens a choice. "KeepBetter" keeps the better file, and a tie
+  // keeps the download.
+  indexerConflictPolicy: 'Ask' | 'KeepBetter';
   recordingRetentionDays: number;
   keepLastRecordingsPerLeague: number;
   hardwareAcceleration: number;
@@ -63,9 +67,11 @@ interface DvrSettings {
   overtimeMaxExtensionMinutes: number;
   earlyFinishGuardEnabled: boolean;
   earlyFinishBufferMinutes: number;
+  motorsportSeriesTimingEnabled: boolean;
   reresolveChannelsEnabled: boolean;
   reresolveLockMinutes: number;
   reresolveMinImprovement: number;
+  refreshChannelsBeforeRecordings: boolean;
   enableReconnect: boolean;
   maxReconnectAttempts: number;
   reconnectDelaySeconds: number;
@@ -173,6 +179,7 @@ const defaultDvrSettings: DvrSettings = {
   conflictPolicy: 'Refuse',
   deleteAfterImport: false,
   replaceRecordingsWithIndexerReleases: false,
+  indexerConflictPolicy: 'Ask',
   recordingRetentionDays: 0,
   keepLastRecordingsPerLeague: 0,
   hardwareAcceleration: 99,
@@ -182,9 +189,11 @@ const defaultDvrSettings: DvrSettings = {
   overtimeMaxExtensionMinutes: 120,
   earlyFinishGuardEnabled: false,
   earlyFinishBufferMinutes: 5,
+  motorsportSeriesTimingEnabled: true,
   reresolveChannelsEnabled: true,
   reresolveLockMinutes: 45,
   reresolveMinImprovement: 10,
+  refreshChannelsBeforeRecordings: true,
   enableReconnect: true,
   maxReconnectAttempts: 5,
   reconnectDelaySeconds: 5,
@@ -1031,6 +1040,24 @@ export default function DvrSettingsPage() {
                       </p>
                     </div>
                   )}
+                  {(dvrSettings.overtimeGuardEnabled || dvrSettings.earlyFinishGuardEnabled) && (
+                    <div className="md:col-span-2">
+                      <label className="flex items-start space-x-3 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={dvrSettings.motorsportSeriesTimingEnabled}
+                          onChange={(e) => handleSettingsChange('motorsportSeriesTimingEnabled', e.target.checked)}
+                          className="mt-1 w-5 h-5 rounded border-gray-600 bg-gray-800 text-red-600 focus:ring-red-600"
+                        />
+                        <div>
+                          <span className="text-white font-medium">Use series timing for motorsport</span>
+                          <p className="text-sm text-gray-400 mt-1">
+                            Ask the series' own timing whether a MotoGP, WorldSBK or British Superbikes session is live or finished. F1 and IndyCar use ESPN's scoreboard.
+                          </p>
+                        </div>
+                      </label>
+                    </div>
+                  )}
                   <div className="md:col-span-2">
                     <label className="flex items-start space-x-3 cursor-pointer">
                       <input
@@ -1077,6 +1104,30 @@ export default function DvrSettingsPage() {
                       </div>
                     </>
                   )}
+                  <div className="md:col-span-2">
+                    <label
+                      className={`flex items-start space-x-3 ${
+                        dvrSettings.reresolveChannelsEnabled ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={dvrSettings.refreshChannelsBeforeRecordings}
+                        disabled={!dvrSettings.reresolveChannelsEnabled}
+                        onChange={(e) => handleSettingsChange('refreshChannelsBeforeRecordings', e.target.checked)}
+                        className="mt-1 w-5 h-5 rounded border-gray-600 bg-gray-800 text-red-600 focus:ring-red-600"
+                      />
+                      <div>
+                        <span className="text-white font-medium">Refresh channels before recordings</span>
+                        <p className="text-sm text-gray-400 mt-1">
+                          Sync playlists and the guide in the hours before a live recording, then check its channel again.
+                        </p>
+                        {!dvrSettings.reresolveChannelsEnabled && (
+                          <p className="text-xs text-amber-400 mt-1">Turn on Re-resolve Channels on New EPG Data to use this.</p>
+                        )}
+                      </div>
+                    </label>
+                  </div>
                 </div>
                 {/* Available Hardware Info */}
                 {availableHwAccel.length > 0 && (
@@ -1355,7 +1406,9 @@ export default function DvrSettingsPage() {
                       min="0"
                       className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-red-600"
                     />
-                    <p className="text-xs text-gray-500 mt-1">0 = keep forever</p>
+                    <p className="text-xs text-gray-500 mt-1">
+                      0 = keep forever. An open recording choice past this limit keeps the downloaded file.
+                    </p>
                   </div>
                   <div>
                     <label className="block text-sm font-medium text-gray-300 mb-2">Keep Last N Recordings Per League</label>
@@ -1367,7 +1420,8 @@ export default function DvrSettingsPage() {
                       className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-red-600"
                     />
                     <p className="text-xs text-gray-500 mt-1">
-                      Prune older finished recordings beyond the newest N per league. 0 = unlimited
+                      Prune older finished recordings beyond the newest N per league. 0 = unlimited.
+                      An open recording choice past this limit keeps the downloaded file.
                     </p>
                   </div>
                   <div className="flex items-center">
@@ -1393,6 +1447,21 @@ export default function DvrSettingsPage() {
                     </label>
                     <p className="text-xs text-gray-500 mt-1">
                       Keep recorded events eligible for RSS and scheduled searches. A Usenet or torrent release that passes event, size, blocklist, and release-profile checks can replace the recording at any quality. A recording cannot replace an indexer file.
+                    </p>
+                  </div>
+                  <div>
+                    <label className="block text-sm font-medium text-gray-300 mb-2">When a Recording Matches a Download</label>
+                    <select
+                      value={dvrSettings.indexerConflictPolicy}
+                      onChange={(e) => handleSettingsChange('indexerConflictPolicy', e.target.value)}
+                      className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-red-600"
+                    >
+                      <option value="Ask">Ask which file to keep (default)</option>
+                      <option value="KeepBetter">Keep the better file (a tie keeps the download)</option>
+                    </select>
+                    <p className="text-xs text-gray-500 mt-1">
+                      A replaced file goes to the recycle bin, or is deleted when no recycle bin is set.
+                      When Replace recordings with indexer releases is on, that setting decides first.
                     </p>
                   </div>
                 </div>
@@ -1470,7 +1539,7 @@ export default function DvrSettingsPage() {
                       <div>
                         <span className="text-sm text-gray-300">Detect looping streams</span>
                         <p className="text-xs text-gray-500 mt-1">
-                          When a channel keeps replaying the same short clip, switch the recording to its fallback
+                          When a channel keeps replaying the same clip, switch the recording to its fallback
                           channel. With no fallback, it keeps recording. Applies to recordings that copy the stream
                           without re-encoding.
                         </p>

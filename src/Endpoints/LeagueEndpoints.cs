@@ -461,8 +461,11 @@ app.MapGet("/api/leagues/{id:int}/seasons", async (int id, bool? showAll, Sporta
     return Results.Ok(new { totalEvents = visible.Count, seasons });
 });
 
-app.MapGet("/api/leagues/{id:int}/events", async (int id, int? page, int? pageSize, bool? showAll, string? season, SportarrDbContext db, ConfigService configService, ILogger<Program> logger) =>
+app.MapGet("/api/leagues/{id:int}/events", async (int id, int? page, int? pageSize, bool? showAll, string? season, bool? includeMissing, HttpContext ctx, SportarrDbContext db, ConfigService configService, ILogger<Program> logger) =>
 {
+    // A file without codec values gets a background probe. The values are in
+    // the next read, and this read does not wait for the probe.
+    var mediaInfoBackfill = ctx.RequestServices.GetService<MediaInfoBackfillService>();
     var config = await configService.GetConfigAsync();
     logger.LogInformation("[LEAGUES] Getting events for league ID: {LeagueId}", id);
 
@@ -499,8 +502,10 @@ app.MapGet("/api/leagues/{id:int}/events", async (int id, int? page, int? pageSi
                 pageEvents.Count, totalRecords, showAll == true);
 
             var pageItems = pageEvents
-                .Select(e => EventResponse.FromEvent(e, config.EnableMultiPartEpisodes, filesLoaded: true, leagueOverride: league))
+                .Select(e => EventResponse.FromEvent(e, config.EnableMultiPartEpisodes, filesLoaded: true, leagueOverride: league,
+                    includeMissingFiles: includeMissing == true))
                 .ToList();
+            mediaInfoBackfill?.RequestMissing(pageItems);
 
             logger.LogInformation("[LEAGUES] Returning page {Page} ({Count} of {Total}) for league: {LeagueName}",
                 currentPage, pageItems.Count, totalRecords, league.Name);
@@ -519,8 +524,10 @@ app.MapGet("/api/leagues/{id:int}/events", async (int id, int? page, int? pageSi
         var slice = await GetFilteredEventPageAsync(db, league, season, showAll == true, currentPage, size);
 
         var filteredPageItems = slice.Records
-            .Select(e => EventResponse.FromEvent(e, config.EnableMultiPartEpisodes, filesLoaded: true, leagueOverride: league))
+            .Select(e => EventResponse.FromEvent(e, config.EnableMultiPartEpisodes, filesLoaded: true, leagueOverride: league,
+                includeMissingFiles: includeMissing == true))
             .ToList();
+        mediaInfoBackfill?.RequestMissing(filteredPageItems);
 
         logger.LogInformation("[LEAGUES] Returning page {Page} ({Count} of {Total}) for league: {LeagueName}",
             currentPage, filteredPageItems.Count, slice.TotalRecords, league.Name);
@@ -542,7 +549,9 @@ app.MapGet("/api/leagues/{id:int}/events", async (int id, int? page, int? pageSi
         filteredEvents.Count, events.Count, showAll == true);
 
     // Convert to DTOs
-    var response = filteredEvents.Select(e => EventResponse.FromEvent(e, config.EnableMultiPartEpisodes, filesLoaded: true, leagueOverride: league)).ToList();
+    var response = filteredEvents.Select(e => EventResponse.FromEvent(e, config.EnableMultiPartEpisodes, filesLoaded: true, leagueOverride: league,
+                includeMissingFiles: includeMissing == true)).ToList();
+    mediaInfoBackfill?.RequestMissing(response);
 
     logger.LogInformation("[LEAGUES] Found {Count} events for league: {LeagueName} (filtered from {Total})",
         response.Count, league.Name, events.Count);
@@ -581,11 +590,11 @@ app.MapGet("/api/leagues/{id:int}/files", async (int id, SportarrDbContext db, I
             quality = f.Quality,
             qualityScore = f.QualityScore,
             customFormatScore = f.CustomFormatScore,
-            codec = f.Codec,
+            codec = MediaInfoNames.VideoCodec(f.Codec),
             source = f.Source,
             releaseGroup = f.ReleaseGroup,
             originalTitle = f.OriginalTitle,
-            languages = f.Languages,
+            languages = MediaInfoNames.LanguageNames(f.Languages),
             indexerFlags = f.IndexerFlags,
             partName = f.PartName,
             partNumber = f.PartNumber,
@@ -693,11 +702,11 @@ app.MapGet("/api/leagues/{id:int}/seasons/{season}/files", async (int id, string
             quality = f.Quality,
             qualityScore = f.QualityScore,
             customFormatScore = f.CustomFormatScore,
-            codec = f.Codec,
+            codec = MediaInfoNames.VideoCodec(f.Codec),
             source = f.Source,
             releaseGroup = f.ReleaseGroup,
             originalTitle = f.OriginalTitle,
-            languages = f.Languages,
+            languages = MediaInfoNames.LanguageNames(f.Languages),
             indexerFlags = f.IndexerFlags,
             partName = f.PartName,
             partNumber = f.PartNumber,
@@ -1590,10 +1599,15 @@ app.MapPost("/api/leagues/{id:int}/scan", async (int id, SportarrDbContext db, I
         if (row.Title != null) trackedOwners.TryAdd(row.FilePath, row.Title);
     }
 
+    var pendingRecords = await db.PendingImports
+        .Select(pi => new { pi.FilePath, pi.Status }).ToListAsync();
     var pendingPaths = new HashSet<string>(
-        await db.PendingImports
-            .Select(pi => pi.FilePath).ToListAsync(),
-        StringComparer.OrdinalIgnoreCase);
+        pendingRecords.Select(pi => pi.FilePath), StringComparer.OrdinalIgnoreCase);
+    // An ignored download can be a folder. Skip the files below it too,
+    // as the disk scan and the file watcher do.
+    var ignoredPaths = pendingRecords.Where(pi => pi.Status == PendingImportStatus.Ignored)
+        .Select(pi => DownloadPathSafety.Normalize(pi.FilePath)).OfType<string>()
+        .ToHashSet(DownloadPathSafety.Comparer);
 
     // Blocklist suppresses re-discovery of paths the user has rejected via
     // /api/pending-imports/{id}/reject or /remove-from-client.
@@ -1638,6 +1652,13 @@ app.MapPost("/api/leagues/{id:int}/scan", async (int id, SportarrDbContext db, I
                     skippedTracked++;
                     logger.LogDebug("[League Scan] Skipping {File}: already tracked by event '{Owner}'",
                         Path.GetFileName(filePath), trackedOwners.GetValueOrDefault(filePath, "(unknown)"));
+                    continue;
+                }
+                if (ignoredPaths.Count > 0 && DownloadPathSafety.FileAndAncestors(filePath).Any(ignoredPaths.Contains))
+                {
+                    skippedPending++;
+                    logger.LogInformation("[League Scan] Skipping {File}: it belongs to an ignored download (Activity > Blocklist)",
+                        Path.GetFileName(filePath));
                     continue;
                 }
                 if (pendingPaths.Contains(filePath))
@@ -1725,7 +1746,7 @@ app.MapPost("/api/leagues/{id:int}/scan", async (int id, SportarrDbContext db, I
         suggestedEventId = p.Import.SuggestedEventId,
         suggestedEventTitle = p.Suggestion?.EventTitle,
         suggestedLeague = p.Suggestion?.League,
-        suggestionConfidence = p.Import.SuggestionConfidence,
+        suggestionConfidence = PendingImportResponse.ShownConfidence(p.Import.SuggestionConfidence),
         part = p.Suggestion?.Part
     }).ToList();
 
@@ -1758,7 +1779,7 @@ app.MapPost("/api/leagues/{id:int}/scan", async (int id, SportarrDbContext db, I
                 suggestedEventId = pi.SuggestedEventId,
                 suggestedEventTitle = pi.SuggestedEvent?.Title,
                 suggestedLeague = (string?)null,
-                suggestionConfidence = pi.SuggestionConfidence,
+                suggestionConfidence = PendingImportResponse.ShownConfidence(pi.SuggestionConfidence),
                 part = pi.SuggestedPart
             });
 
@@ -2138,7 +2159,7 @@ app.MapPut("/api/leagues/{id:int}/teams", async (int id, UpdateMonitoredTeamsReq
 
 // API: Delete league
 app.MapDelete("/api/leagues/{id:int}", async (int id, bool deleteFiles, SportarrDbContext db, FileNamingService naming,
-    [FromServices] IMetadataWriterService metadataWriterService, ILogger<Program> logger) =>
+    [FromServices] IMetadataWriterService metadataWriterService, IServiceScopeFactory scopeFactory, ILogger<Program> logger) =>
 {
     var league = await db.Leagues.FindAsync(id);
 
@@ -2157,6 +2178,8 @@ app.MapDelete("/api/leagues/{id:int}", async (int id, bool deleteFiles, Sportarr
     var eventFiles = eventIds.Any()
         ? await db.EventFiles.Where(ef => eventIds.Contains(ef.EventId)).ToListAsync()
         : new List<EventFile>();
+
+    var notice = await LeagueDeleteNotifier.CaptureAsync(db, league, events, eventFiles, deleteFiles);
 
     // Track league folders to delete (collect unique league folders from file paths)
     var leagueFoldersToDelete = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -2252,6 +2275,8 @@ app.MapDelete("/api/leagues/{id:int}", async (int id, bool deleteFiles, Sportarr
 
     db.Leagues.Remove(league);
     await db.SaveChangesAsync();
+
+    _ = LeagueDeleteNotifier.SendInBackground(scopeFactory, notice, logger);
 
     var filesDeletedMsg = deleteFiles ? $", {eventFiles.Count} files deleted" : "";
     var foldersDeletedMsg = deleteFiles && leagueFoldersToDelete.Any() ? $", {leagueFoldersToDelete.Count} folder(s) deleted" : "";

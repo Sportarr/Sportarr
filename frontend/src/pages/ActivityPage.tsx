@@ -23,6 +23,7 @@ import ManualImportModal from '../components/ManualImportModal';
 import PageHeader from '../components/PageHeader';
 import PageShell from '../components/PageShell';
 import SegmentedTabs from '../components/SegmentedTabs';
+import IgnoredDownloadsPanel from '../components/IgnoredDownloadsPanel';
 import WantedPage from './WantedPage';
 import { useCompactView, useIsDesktopLayout } from '../hooks/useCompactView';
 import { useLocation, useNavigate } from 'react-router-dom';
@@ -303,6 +304,7 @@ export default function ActivityPage() {
   const resumeImport = (location.state as { resumeImport?: ResumeImportState } | null)?.resumeImport ?? null;
   const [resumeLeagueId, setResumeLeagueId] = useState<number | null>(null);
   const [activeTab, setActiveTab] = useState<TabType>('queue');
+  const [ignoredRefreshToken, setIgnoredRefreshToken] = useState(0);
   const [queueItems, setQueueItems] = useState<QueueItem[]>([]);
   const [pendingImports, setPendingImports] = useState<PendingImport[]>([]);
   const [historyItems, setHistoryItems] = useState<HistoryItem[]>([]);
@@ -712,7 +714,8 @@ export default function ActivityPage() {
       } else if (activeTab === 'grabHistory') {
         await loadGrabHistory(true);
       } else {
-        await loadBlocklist(true);
+        setIgnoredRefreshToken(value => value + 1);
+        await loadBlocklist(false);
       }
     } finally {
       setIsRefreshing(false);
@@ -798,13 +801,14 @@ export default function ActivityPage() {
     if (!canBulkImport) return;
     const items = selectedQueueItems;
     try {
-      await Promise.all(items.map(async item => {
+      // Import one item at a time. Each import holds the download lock while it copies files.
+      for (const item of items) {
         if (canImportQueueItem(item)) {
           await apiClient.post(`/queue/${item.id}/import`);
         } else {
           await apiClient.post(`/queue/${item.id}/retry`);
         }
-      }));
+      }
       clearRowSelections();
       loadQueue();
     } catch (error) {
@@ -1099,9 +1103,11 @@ export default function ActivityPage() {
       // Ignore keeps the file, as its tooltip says; removing the row is
       // what takes a disk-found file with it.
       await apiClient.post(`/pending-imports/${id}/reject?deleteFile=false`);
-      loadQueue();
     } catch (error) {
       console.error('Failed to ignore pending import:', error);
+    } finally {
+      // A row resolved elsewhere answers 410. The reload drops it from the list.
+      loadQueue();
     }
   };
 
@@ -1756,7 +1762,7 @@ export default function ActivityPage() {
                               {pendingImport.suggestedEvent?.title
                                 ? <>
                                     {pendingImport.suggestedEvent.title}
-                                    {!pendingImport.isPack && <span className="text-gray-500 font-normal ml-1">({pendingImport.suggestionConfidence}%)</span>}
+                                    {!pendingImport.isPack && <span className="text-gray-500 font-normal ml-1">({Math.min(pendingImport.suggestionConfidence, 100)}%)</span>}
                                     {pendingImport.isPack && <span className="text-gray-500 font-normal ml-1">· {pendingImport.fileCount} files, {pendingImport.matchedEventsCount} matched</span>}
                                   </>
                                 : pendingImport.isPack
@@ -2017,7 +2023,7 @@ export default function ActivityPage() {
                     {pendingImport.downloadClient?.name && <span>{pendingImport.downloadClient.name}</span>}
                     {pendingImport.detected && <span>{formatDate(pendingImport.detected)}</span>}
                     {pendingImport.isPack && pendingImport.matchedEventsCount != null && <span>{pendingImport.matchedEventsCount} matched</span>}
-                    {!pendingImport.isPack && pendingImport.suggestedEvent && <span>{pendingImport.suggestionConfidence}% match</span>}
+                    {!pendingImport.isPack && pendingImport.suggestedEvent && <span>{Math.min(pendingImport.suggestionConfidence, 100)}% match</span>}
                   </div>
                   <div className="mt-2 flex flex-wrap gap-2">
                     {pendingImport.isPack ? (
@@ -2405,8 +2411,11 @@ export default function ActivityPage() {
             <WantedPage key="wanted-cutoff" embedded fixedTab="cutoff-unmet" />
           </div>
         ) : activeTab === 'blocklist' ? (
-          // Blocklist Tab
-          <div className="rounded-lg overflow-hidden">
+          // Separate ignored client jobs from blocked releases on the same screen.
+          <div className="space-y-8">
+            <section aria-labelledby="blocked-releases-heading" className="rounded-lg overflow-hidden">
+              <h2 id="blocked-releases-heading" className="mb-3 text-lg font-semibold">Blocked releases</h2>
+              <p className="mb-4 text-sm text-gray-400">Sportarr skips these releases in automatic searches and RSS grabs. Blocking a release does not stop a download that is already in your download client. Remove an entry to let Sportarr grab that release automatically again. This does not change ignored downloads.</p>
             {blocklistItems.length === 0 ? (
               <div className="p-12 text-center text-gray-400">
                 <NoSymbolIcon className="w-16 h-16 mx-auto mb-4 opacity-50" />
@@ -2579,6 +2588,11 @@ export default function ActivityPage() {
                 )}
               </>
             )}
+            </section>
+            <section aria-labelledby="ignored-downloads-heading">
+              <h2 id="ignored-downloads-heading" className="mb-3 text-lg font-semibold">Ignored downloads</h2>
+              <IgnoredDownloadsPanel refreshToken={ignoredRefreshToken} compactView={compactView} />
+            </section>
           </div>
         ) : (
           // Grab History Tab
@@ -2914,7 +2928,7 @@ export default function ActivityPage() {
           mobileFullScreen
         />
 
-        {/* Remove from Queue Dialog (Sonarr-style) - Supports single and bulk removal */}
+        {/* Remove from Queue Dialog - Supports single and bulk removal */}
         {removeQueueDialog && (
           <div className="fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-50 p-4">
             <div className="bg-gradient-to-br from-gray-900 to-black border border-red-700 rounded-lg max-w-2xl w-full p-6">
@@ -3063,7 +3077,7 @@ export default function ActivityPage() {
           </div>
         )}
 
-        {/* Remove History Item Dialog (Sonarr-style) */}
+        {/* Remove History Item Dialog */}
         {removeHistoryDialog && (
           <div className="fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-50 p-4">
             <div className="bg-gradient-to-br from-gray-900 to-black border border-red-700 rounded-lg max-w-2xl w-full p-6">

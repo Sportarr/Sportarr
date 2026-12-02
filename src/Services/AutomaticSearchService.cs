@@ -104,7 +104,7 @@ public class AutomaticSearchService : IAutomaticSearchService
             var config = await _configService.GetConfigAsync();
             var fullEventUpper = EventPartDetector.FullEventSegmentName.ToUpperInvariant();
 
-            // QUEUE THRESHOLD CHECK (Huntarr-style)
+            // QUEUE THRESHOLD CHECK
             // For automatic searches, check if download queue exceeds threshold
             // This prevents overwhelming download clients and indexers
             if (!isManualSearch)
@@ -533,8 +533,10 @@ public class AutomaticSearchService : IAutomaticSearchService
                 // an unmonitored pre-lims release could be grabbed while the monitored main
                 // card is ignored. When the event (or, by inheritance, its league) monitors
                 // only specific parts, drop releases whose detected part is not monitored.
-                // Packs and full-event releases remain eligible. Manual searches still show every part.
-                if (!isManualSearch && string.IsNullOrEmpty(part) &&
+                // Packs and full-event releases remain eligible.
+                // A user search with no part gets the same filter, because it also picks the release.
+                // A search that names a part skips the filter, so any part can still be searched.
+                if (string.IsNullOrEmpty(part) &&
                     usesParts && EventPartDetector.IsFightingSport(evt.Sport ?? ""))
                 {
                     var effectiveMonitoredParts = evt.MonitoredParts ?? evt.League?.MonitoredParts;
@@ -747,7 +749,8 @@ public class AutomaticSearchService : IAutomaticSearchService
                 }
 
                 // Minimum-age filter: hold off grabbing releases that just
-                // appeared at the indexer. Manual searches bypass.
+                // appeared at the indexer. A search the user starts skips it.
+                // The rule is about timing, not about the right event.
                 if (!isManualSearch && config.IndexerMinimumAgeMinutes > 0)
                 {
                     var ageThreshold = DateTime.UtcNow.AddMinutes(-config.IndexerMinimumAgeMinutes);
@@ -776,48 +779,46 @@ public class AutomaticSearchService : IAutomaticSearchService
                 _logger.LogInformation("[Automatic Search] {ApprovedCount}/{TotalCount} releases approved by quality/part validation",
                     approvedReleases.Count, allReleases.Count);
 
-                // MATCH SCORE FILTERING: For automatic searches, require minimum match score
-                // This prevents auto-grabbing releases that only loosely match the event
-                // Manual searches show all results but automatic grabbing needs high confidence
-                if (!isManualSearch)
+                // MATCH SCORE FILTERING: hold back releases below the auto-grab score.
+                // This search always picks the release itself.
+                // That is also true when the user clicks Search, so the floor has no bypass.
+                // The interactive search is where the user picks a loose match by hand.
+                var highConfidenceReleases = approvedReleases
+                    .Where(r => r.MatchScore >= AutoGrabMinMatchScore)
+                    .ToList();
+                foreach (var low in approvedReleases.Where(r => r.MatchScore < AutoGrabMinMatchScore))
+                    trace.Hold(low, $"{SearchHistoryService.LowConfidencePrefix}{low.MatchScore} is below the automatic grab minimum of {AutoGrabMinMatchScore}");
+
+                if (highConfidenceReleases.Count < approvedReleases.Count)
                 {
-                    var highConfidenceReleases = approvedReleases
-                        .Where(r => r.MatchScore >= AutoGrabMinMatchScore)
-                        .ToList();
-                    foreach (var low in approvedReleases.Where(r => r.MatchScore < AutoGrabMinMatchScore))
-                        trace.Hold(low, $"{SearchHistoryService.LowConfidencePrefix}{low.MatchScore} is below the automatic grab minimum of {AutoGrabMinMatchScore}");
+                    _logger.LogInformation("[Automatic Search] Match score filter: {HighCount}/{TotalCount} releases have score >= {MinScore}",
+                        highConfidenceReleases.Count, approvedReleases.Count, AutoGrabMinMatchScore);
 
-                    if (highConfidenceReleases.Count < approvedReleases.Count)
+                    // Log low-scoring releases for debugging
+                    var lowScoreReleases = approvedReleases
+                        .Where(r => r.MatchScore < AutoGrabMinMatchScore)
+                        .OrderByDescending(r => r.MatchScore)
+                        .Take(3);
+                    foreach (var low in lowScoreReleases)
                     {
-                        _logger.LogInformation("[Automatic Search] Match score filter: {HighCount}/{TotalCount} releases have score >= {MinScore}",
-                            highConfidenceReleases.Count, approvedReleases.Count, AutoGrabMinMatchScore);
-
-                        // Log low-scoring releases for debugging
-                        var lowScoreReleases = approvedReleases
-                            .Where(r => r.MatchScore < AutoGrabMinMatchScore)
-                            .OrderByDescending(r => r.MatchScore)
-                            .Take(3);
-                        foreach (var low in lowScoreReleases)
-                        {
-                            _logger.LogDebug("[Automatic Search] Low match score release: '{Title}' (Score: {Score})",
-                                low.Title, low.MatchScore);
-                        }
+                        _logger.LogDebug("[Automatic Search] Low match score release: '{Title}' (Score: {Score})",
+                            low.Title, low.MatchScore);
                     }
-
-                    if (!highConfidenceReleases.Any() && approvedReleases.Any())
-                    {
-                        // Have approved releases but none meet match score threshold
-                        result.Success = false;
-                        result.Message = $"Found {approvedReleases.Count} releases but none have sufficient match confidence (need score >= {AutoGrabMinMatchScore})";
-                        _logger.LogWarning("[Automatic Search] All {Count} approved releases have low match scores for: {Title}. " +
-                            "Top score: {TopScore}. Consider using manual search.",
-                            approvedReleases.Count, evt.Title,
-                            approvedReleases.Max(r => r.MatchScore));
-                        return null;
-                    }
-
-                    approvedReleases = highConfidenceReleases;
                 }
+
+                if (!highConfidenceReleases.Any() && approvedReleases.Any())
+                {
+                    // Have approved releases but none meet match score threshold
+                    result.Success = false;
+                    result.Message = $"Found {approvedReleases.Count} release{(approvedReleases.Count == 1 ? "" : "s")}, but none clearly match this event. Use Manual Search to pick one.";
+                    _logger.LogWarning("[Automatic Search] All {Count} approved releases have low match scores for: {Title}. " +
+                        "Top score: {TopScore}. Consider using manual search.",
+                        approvedReleases.Count, evt.Title,
+                        approvedReleases.Max(r => r.MatchScore));
+                    return null;
+                }
+
+                approvedReleases = highConfidenceReleases;
 
                 if (!approvedReleases.Any())
                 {
@@ -945,7 +946,8 @@ public class AutomaticSearchService : IAutomaticSearchService
             if (matchedReleases == null)
                 return result;
 
-            var isIncompletePartlessSearch = !isManualSearch && string.IsNullOrEmpty(part) && !evt.HasFile &&
+            // A search with no part fills the missing parts first, whoever starts it.
+            var isIncompletePartlessSearch = string.IsNullOrEmpty(part) && !evt.HasFile &&
                 usesParts &&
                 EventPartDetector.EventUsesMultiPart(evt.Title, evt.Sport ?? string.Empty, evt.League?.Name);
             if (isIncompletePartlessSearch)
@@ -979,10 +981,13 @@ public class AutomaticSearchService : IAutomaticSearchService
                 }
             }
 
-            // MULTI-PART CONSISTENCY CHECK: For automatic searches, ensure new releases match existing parts
+            // MULTI-PART CONSISTENCY CHECK: ensure new releases match the parts already held.
             // This prevents downloading mismatched quality/codec/source for multi-part episodes
             // Plex requires all parts to have matching quality and codec for proper playback
-            if (!isManualSearch && (!string.IsNullOrEmpty(part) || isIncompletePartlessSearch))
+            // A search with no part applies it whoever starts it, because it picks the part too.
+            // A user search on one named part skips it. That search is an explicit upgrade of
+            // that part, and the other parts can still be upgraded the same way.
+            if ((!string.IsNullOrEmpty(part) && !isManualSearch) || isIncompletePartlessSearch)
             {
                 var existingPartFiles = await _db.EventFiles
                     .Where(f => f.EventId == eventId && f.Exists && f.PartName != null)
@@ -1171,7 +1176,7 @@ public class AutomaticSearchService : IAutomaticSearchService
                 }
             }
 
-            if (partlessMultiPartRequest && !isManualSearch)
+            if (partlessMultiPartRequest)
             {
                 // A release without a part can otherwise be compared with another part's file.
                 var heldReleaseTitles = (await _db.EventFiles.AsNoTracking()
@@ -1191,7 +1196,11 @@ public class AutomaticSearchService : IAutomaticSearchService
                     result.Message = "Only releases already held for this event were found";
                     return result;
                 }
+            }
 
+            // A search the user starts may retry a failed part at once.
+            if (partlessMultiPartRequest && !isManualSearch)
+            {
                 var failuresByPart = new Dictionary<string, DownloadQueueItem?>(StringComparer.OrdinalIgnoreCase);
                 var availableReleases = new List<ReleaseSearchResult>();
                 string? firstRetryRefusal = null;
@@ -1583,14 +1592,15 @@ public class AutomaticSearchService : IAutomaticSearchService
                     }
 
                     // The import applies the same profile rank before revision
-                    // and custom format score. Manual searches keep the user's
-                    // explicit choice.
-                    if (shouldUpgrade && !isManualSearch && newReleaseQualityRank < existingQualityRank)
+                    // and custom format score. A search the user starts also
+                    // picks the release itself, so these guards apply to it too.
+                    // Otherwise it downloads a release that never imports.
+                    if (shouldUpgrade && newReleaseQualityRank < existingQualityRank)
                     {
                         shouldUpgrade = false;
                         upgradeReason = $"lower quality profile rank than the existing file ({existingQualityRank} > {newReleaseQualityRank})";
                     }
-                    else if (shouldUpgrade && !isManualSearch && newReleaseQualityRank == existingQualityRank
+                    else if (shouldUpgrade && newReleaseQualityRank == existingQualityRank
                              && propersSetting != "doNotPrefer"
                              && revisionComparison < 0)
                     {
@@ -1694,9 +1704,8 @@ public class AutomaticSearchService : IAutomaticSearchService
             _logger.LogInformation("[Automatic Search] Added to download client: {Client} (ID: {DownloadId})",
                 downloadClient.Name, downloadId);
 
-            // Recent/older event queue priority (issue #220), matching Sonarr's
-            // RecentTvPriority/OlderTvPriority split: "recent" is the same
-            // 14-day window Sonarr uses for episodes. ApplyQueuePriorityAsync
+            // Recent/older event queue priority (issue #220). An event from
+            // the last 14 days is recent. ApplyQueuePriorityAsync
             // interprets the raw value per client type and is a silent no-op
             // for client types with no queue concept.
             var isRecentEvent = evt.EventDate >= DateTime.UtcNow.AddDays(-14);
@@ -1836,7 +1845,9 @@ public class AutomaticSearchService : IAutomaticSearchService
                 DownloadClientId = downloadClient.Id,
                 DownloadId = downloadId,
                 RegrabCount = regrabCount,
-                LastRegrabAttempt = lastRegrabAttempt
+                LastRegrabAttempt = lastRegrabAttempt,
+                GrabSource = isManualSearch ? GrabSource.UserStartedAutomatic : GrabSource.Automatic,
+                MatchScoreAtGrab = bestRelease.MatchScore
             };
             _db.GrabHistory.Add(grabHistory);
 
@@ -1958,7 +1969,7 @@ public class AutomaticSearchService : IAutomaticSearchService
     {
         _logger.LogInformation("[Automatic Search] Searching all monitored events (max 3 concurrent)");
 
-        // QUEUE THRESHOLD CHECK (Huntarr-style) - check at batch level before starting
+        // QUEUE THRESHOLD CHECK - check at batch level before starting
         var config = await _configService.GetConfigAsync();
         if (config.MaxDownloadQueueSize > 0)
         {

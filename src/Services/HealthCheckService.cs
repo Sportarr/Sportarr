@@ -1,4 +1,3 @@
-using System.Text.Json;
 using Sportarr.Api.Data;
 using Sportarr.Api.Models;
 using Microsoft.EntityFrameworkCore;
@@ -20,6 +19,8 @@ public class HealthCheckService
     private readonly FileNamingService _fileNamingService;
     private readonly DatabaseHealthTracker _databaseHealth;
     private readonly BackupService _backupService;
+    private readonly UpdateCheckService? _updateCheck;
+    private readonly InstallUpdateService? _installUpdate;
 
     public HealthCheckService(
         SportarrDbContext db,
@@ -31,7 +32,9 @@ public class HealthCheckService
         IHttpClientFactory httpClientFactory,
         FileNamingService fileNamingService,
         DatabaseHealthTracker databaseHealth,
-        BackupService backupService)
+        BackupService backupService,
+        UpdateCheckService? updateCheck = null,
+        InstallUpdateService? installUpdate = null)
     {
         _db = db;
         _logger = logger;
@@ -43,6 +46,8 @@ public class HealthCheckService
         _fileNamingService = fileNamingService;
         _databaseHealth = databaseHealth;
         _backupService = backupService;
+        _updateCheck = updateCheck;
+        _installUpdate = installUpdate;
     }
 
     /// <summary>
@@ -70,6 +75,7 @@ public class HealthCheckService
             results.AddRange(await CheckRenamedLeagueFoldersAsync());
             results.AddRange(CheckHiddenUntrackedFiles());
             results.AddRange(await CheckUpdateAvailableAsync());
+            results.AddRange(await CheckBuiltInUpdateAsync());
             results.AddRange(await CheckDatabaseMigrationNeededAsync());
             results.AddRange(await CheckMetadataApiAsync());
             results.AddRange(await CheckNotificationsAsync());
@@ -628,12 +634,19 @@ public class HealthCheckService
 
         if (vanishedCount > 0)
         {
+            var graceDays = (await _configService.GetConfigAsync()).EventFileMissingDeleteAfterDays;
+            var records = await _db.EventFiles.AsNoTracking()
+                .Select(f => new { f.FilePath, f.Exists, f.MissingSince })
+                .ToListAsync();
+            var rootPaths = await _db.RootFolders.AsNoTracking().Select(r => r.Path).ToListAsync();
+            var (firstMissing, held) = RemovableMissing(
+                records.Select(r => ((string?)r.FilePath, r.Exists, r.MissingSince)), rootPaths, graceDays);
             results.Add(new HealthCheckResult
             {
                 Type = HealthCheckType.OrphanedEvents,
                 Level = HealthCheckLevel.Warning,
                 Message = $"{vanishedCount} imported file(s) are no longer on disk",
-                Details = "These files were deleted or moved outside Sportarr. Run a disk scan if they have been moved, or unmonitor the events if they are gone for good."
+                Details = MissingFilesDetails(firstMissing, graceDays, held)
             });
         }
 
@@ -641,60 +654,169 @@ public class HealthCheckService
     }
 
     /// <summary>
-    /// Check GitHub for a newer release than the running version. Mirrors
-    /// Sonarr/Radarr's update-available health check. Any failure to reach
-    /// GitHub is silently skipped - an update-check outage isn't itself a
-    /// health problem worth surfacing (that's what MetadataApiUnavailable
-    /// and general connectivity checks are for).
+    /// The earliest missing time of the records that a disk scan can remove,
+    /// and the number of records it keeps. It uses the rule of the scan: a
+    /// record under a root folder that is gone or empty stays, and so do the
+    /// records of a root folder where more than half of the records are
+    /// missing.
+    /// </summary>
+    internal static (DateTime? First, int Held) RemovableMissing(
+        IEnumerable<(string? Path, bool Exists, DateTime? MissingSince)> records, IEnumerable<string?> rootPaths,
+        int graceDays)
+    {
+        var all = records.ToList();
+        var roots = rootPaths.ToList();
+        var pruneHeld = graceDays > 0
+            ? DiskScanService.MassPruneRoots(all.Select(r => (r.Path, !r.Exists)), roots)
+            : new Dictionary<string, (int Missing, int Total)>();
+        var unreachable = roots
+            .Where(root => !string.IsNullOrEmpty(root) && RootFolderReachability.IsRootUnreachable(root!))
+            .ToList();
+        DateTime? first = null;
+        var held = 0;
+        foreach (var record in all.Where(r => !r.Exists && r.MissingSince != null))
+        {
+            var root = RootFolderReachability.RootOf(record.Path, roots);
+            if (root != null && (unreachable.Contains(root) || pruneHeld.ContainsKey(root)))
+                held++;
+            else if (first == null || record.MissingSince < first)
+                first = record.MissingSince;
+        }
+        return (first, held);
+    }
+
+    /// <summary>
+    /// The details of the notice for files that are no longer on disk. It
+    /// says when a disk scan removes their records, and which setting keeps
+    /// them.
+    /// </summary>
+    internal static string MissingFilesDetails(DateTime? firstMissing, int graceDays, int heldCount = 0)
+    {
+        const string advice = "These files were deleted or moved outside Sportarr. Run a disk scan if they have been moved.";
+        // The file editor lists only files on disk, so the API is the way to
+        // remove one such record now.
+        const string removeNote = " To remove one record now, find it with GET /api/events/{id}?includeMissing=true, then call DELETE /api/events/{eventId}/files/{fileId}, where {id} and {eventId} are the same event id. The delete also works for a file that is gone.";
+        const string setting = "Missing File Deletion Grace Period in Settings, Media Management";
+        var heldNote = heldCount > 0
+            ? $" {heldCount} of them stay, because their root folder is gone or empty, or because more than half of the records under their root folder are missing, as when a share is down. A disk scan removes them once that is no longer so."
+            : "";
+        if (graceDays <= 0)
+            return $"{advice} Sportarr keeps their records, because {setting} is 0.{removeNote}";
+        if (firstMissing == null)
+            return advice + heldNote + removeNote;
+        var firstRemoval = firstMissing.Value.AddDays(graceDays);
+        return $"{advice} A disk scan removes each record {graceDays} days after its file went missing, the first on {firstRemoval:yyyy-MM-dd}. Set {setting} to 0 to keep them.{heldNote}{removeNote}";
+    }
+
+    /// <summary>
+    /// Check GitHub for a newer release than the running version. A failure
+    /// to reach GitHub is skipped quietly. An update-check outage is not a
+    /// health problem on its own. The metadata and connectivity checks cover
+    /// that.
     /// </summary>
     private async Task<List<HealthCheckResult>> CheckUpdateAvailableAsync()
     {
         var results = new List<HealthCheckResult>();
 
-        try
+        // The health pass reads the answer of the last release check. Only
+        // the scheduled check and a page ask GitHub.
+        var release = _updateCheck != null
+            ? _updateCheck.KnownCheck().Latest
+            : await LatestReleaseClient.FetchAsync(_httpClientFactory, _logger);
+        if (release != null && LatestReleaseClient.IsNewer(release.Version, Sportarr.Api.Version.AppVersion))
         {
-            var httpClient = _httpClientFactory.CreateClient("TrashGuides"); // GitHub-friendly User-Agent already configured
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            using var response = await httpClient.GetAsync("https://api.github.com/repos/Sportarr/Sportarr/releases/latest", cts.Token);
-            if (!response.IsSuccessStatusCode)
-                return results;
-
-            var json = await response.Content.ReadAsStringAsync(cts.Token);
-            var release = JsonSerializer.Deserialize<JsonElement>(json);
-            var tagName = release.TryGetProperty("tag_name", out var tagProp) ? tagProp.GetString() : null;
-            var latestVersionText = tagName?.TrimStart('v', 'V');
-
-            if (!string.IsNullOrEmpty(latestVersionText) &&
-                System.Version.TryParse(NormalizeToThreePart(latestVersionText), out var latest) &&
-                System.Version.TryParse(NormalizeToThreePart(Sportarr.Api.Version.AppVersion), out var current) &&
-                latest > current)
+            var config = await _configService.GetConfigAsync();
+            var how = UpdateHint(config, _installUpdate);
+            results.Add(new HealthCheckResult
             {
-                results.Add(new HealthCheckResult
-                {
-                    Type = HealthCheckType.UpdateAvailable,
-                    Level = HealthCheckLevel.Notice,
-                    Message = $"A new version of Sportarr is available: {latestVersionText}",
-                    Details = $"You are running {Sportarr.Api.Version.AppVersion}. Update by pulling the latest Docker image or downloading the latest release from GitHub."
-                });
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "Update check against GitHub failed - skipping, not a health issue on its own");
+                Type = HealthCheckType.UpdateAvailable,
+                Level = HealthCheckLevel.Notice,
+                Message = $"A new version of Sportarr is available: {release.Version}",
+                Details = $"You are running {Sportarr.Api.Version.AppVersion}. {how}"
+            });
         }
 
         return results;
     }
 
     /// <summary>
-    /// A release's tag (e.g. "4.2") or the app's base version (e.g. "4.1.0")
-    /// may not have exactly 3 parts - System.Version requires at least 2 and
-    /// treats missing parts as -1, which breaks comparison. Pad to 3.
+    /// How to update this install. Docker users pull the image. A native
+    /// install uses the button or waits for the automatic update.
     /// </summary>
-    private static string NormalizeToThreePart(string versionText)
+    internal static string UpdateHint(Config config, InstallUpdateService? installer)
     {
-        var parts = versionText.Split('.');
-        return parts.Length >= 3 ? string.Join('.', parts[..3]) : string.Join('.', parts.Concat(Enumerable.Repeat("0", 3 - parts.Length)));
+        // Without the installer, as in some tests, the safe text is Docker.
+        if (installer == null)
+            return "Pull the new image and recreate the container.";
+
+        // The health pass reads only the kept answer. It writes no probe file.
+        var method = installer.Describe(config, probe: false);
+        return method.Mechanism switch
+        {
+            UpdateMechanisms.Docker => "Pull the new image and recreate the container.",
+            UpdateMechanisms.Script => "Your update script runs when Automatic Updates is on.",
+            _ when !method.AutomaticAvailable =>
+                "Sportarr cannot install it here. Settings > General > Updates says why. Update by hand from the releases page.",
+            _ when config.AutomaticUpdates =>
+                "Sportarr installs it automatically at a quiet moment. To install it now, click Install update in Settings > General > Updates.",
+            _ => "Click Install update in Settings > General > Updates, or turn on Automatic Updates there."
+        };
+    }
+
+    /// <summary>
+    /// Warn when the last built-in update failed or was rolled back. Also
+    /// warn when the user turned on automatic updates and this computer
+    /// stopped allowing them. Automatic updates that are off never warn.
+    /// Each call is a health pass. It reads only kept answers.
+    /// </summary>
+    internal static List<HealthCheckResult> UpdateInstallResults(Config config, InstallUpdateService installer, string runningVersion)
+    {
+        var results = new List<HealthCheckResult>();
+        // The health pass reads only the kept answer. The scheduled release
+        // check looks again at this computer, so a health pass never probes.
+        var builtIn = installer.Mechanism(config) == UpdateMechanisms.BuiltIn;
+        var automaticBuiltIn = builtIn && installer.AutomaticOn(config, probe: false);
+
+        var marker = UpdateResultMarker.Read(installer.UpdatesDir);
+        if (marker != null && marker.StillRelevant(runningVersion))
+        {
+            results.Add(new HealthCheckResult
+            {
+                Type = HealthCheckType.UpdateFailed,
+                Level = HealthCheckLevel.Warning,
+                Message = marker.Status == "RolledBack"
+                    ? $"Update to {marker.Version} failed and was rolled back"
+                    : $"Update to {marker.Version} failed",
+                Details = $"{marker.Message.TrimEnd('.')}. See logs/update.log in the data folder." +
+                          (automaticBuiltIn ? " Automatic updates skip this version. Use Install update in Settings > General to try it again." : "")
+            });
+        }
+
+        // A container never updates itself, so its tick does not warn.
+        if (builtIn && config.AutomaticUpdates)
+        {
+            var problem = installer.GetEnvironmentProblem(probe: false);
+            if (problem != null)
+            {
+                results.Add(new HealthCheckResult
+                {
+                    Type = HealthCheckType.UpdateCannotInstall,
+                    Level = HealthCheckLevel.Warning,
+                    Message = "Automatic updates are on, but Sportarr cannot update itself here",
+                    Details = $"{problem} Sportarr looks again when it checks for a new version. It checks every 6 hours, and when you open Settings > General > Updates if the last check is more than 10 minutes old."
+                });
+            }
+        }
+
+        return results;
+    }
+
+    private async Task<List<HealthCheckResult>> CheckBuiltInUpdateAsync()
+    {
+        if (_installUpdate == null)
+            return new List<HealthCheckResult>();
+        var config = await _configService.GetConfigAsync();
+        return UpdateInstallResults(config, _installUpdate, Sportarr.Api.Version.AppVersion);
     }
 
     /// <summary>

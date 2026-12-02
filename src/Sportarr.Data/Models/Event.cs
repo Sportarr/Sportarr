@@ -309,7 +309,7 @@ public class Event
     ///
     /// Set by the event control either way, since turning monitoring off is
     /// as much a decision as turning it on, and by the season and add-event
-    /// controls, the Sonarr compatibility surface and followed athletes when
+    /// controls, the v3 compatibility surface and followed athletes when
     /// they turn it on. A sync's own matching never sets it. It outlives an
     /// automatic unmonitor, so switching a league off and on again cannot
     /// quietly make a picked game deletable. The retention window releases it.
@@ -529,6 +529,26 @@ public class EventFile
     public DateTime? MissingSince { get; set; }
 
     /// <summary>
+    /// Mark the file missing, but do not start the grace-period clock. Only
+    /// the disk scan starts it, because only the scan checks whether the
+    /// root folder looks like a share that is down. A file that stays
+    /// missing keeps its clock.
+    /// </summary>
+    public void MarkMissing()
+    {
+        if (Exists)
+            MissingSince = null;
+        Exists = false;
+    }
+
+    /// <summary>Mark the file present and stop the grace-period clock.</summary>
+    public void MarkPresent()
+    {
+        Exists = true;
+        MissingSince = null;
+    }
+
+    /// <summary>
     /// Original release title from the indexer (the grabbed filename before renaming)
     /// Useful for verifying correct content was downloaded (e.g., checking "Prelims" vs "Main Card")
     /// </summary>
@@ -540,6 +560,13 @@ public class EventFile
     /// consumer scoring a subtitle against a release compares both.
     /// </summary>
     public string? AudioCodec { get; set; }
+
+    /// <summary>
+    /// When the codec and language fields became final: ffprobe read the
+    /// file, or the user saved them. Null means neither happened, so the
+    /// background probe may still fill empty fields.
+    /// </summary>
+    public DateTime? MediaProbedAt { get; set; }
 
     /// <summary>
     /// The scene release name, set ONLY when this file came from a real grab.
@@ -676,7 +703,12 @@ public class EventResponse
     /// <summary>
     /// Convert Event entity to response DTO
     /// </summary>
-    public static EventResponse FromEvent(Event evt, bool enableMultiPartEpisodes, bool filesLoaded, League? leagueOverride = null)
+    /// <param name="includeMissingFiles">Also list files that are marked
+    /// missing. Their Exists is false and MissingSince tells when they went
+    /// missing. Off by default, because the library pages treat every listed
+    /// file as present.</param>
+    public static EventResponse FromEvent(Event evt, bool enableMultiPartEpisodes, bool filesLoaded, League? leagueOverride = null,
+        bool includeMissingFiles = false)
     {
         var league = leagueOverride ?? evt.League;
         var completeFromFiles = EventPartDetector.AreAllMonitoredPartsPresent(
@@ -725,8 +757,8 @@ public class EventResponse
             HomeScore = evt.HomeScore,
             AwayScore = evt.AwayScore,
             Status = evt.Status,
-            // Only include files that exist on disk (filter out deleted/missing files)
-            Files = evt.Files.Where(f => f.Exists).Select(EventFileResponse.FromEventFile).ToList()
+            // Missing files are left out unless the caller asks for them.
+            Files = evt.Files.Where(f => f.Exists || includeMissingFiles).Select(EventFileResponse.FromEventFile).ToList()
         };
 
         // Build part statuses for fighting sports
@@ -850,10 +882,22 @@ public class EventFileResponse
     public DateTime Added { get; set; }
     public DateTime? LastVerified { get; set; }
     public bool Exists { get; set; }
+    /// <summary>When the file went missing. Null while the file is on disk.</summary>
+    // Left out when null, so a read without includeMissing sends the same
+    // fields as before the grace period existed.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTime? MissingSince { get; set; }
+    /// <summary>True when no probe or user save made the media fields final.
+    /// The server uses it to queue a probe, and does not send it.</summary>
+    [JsonIgnore]
+    public bool NeedsMediaProbe { get; set; }
     public bool IsParked { get; set; }
 
     public static EventFileResponse FromEventFile(EventFile file)
     {
+        // Rows from older imports keep the spelling of their source, such as
+        // "x264" or "eng". The API gives one name for each codec and language,
+        // so a consumer does not have to know every source.
         return new EventFileResponse
         {
             Id = file.Id,
@@ -863,19 +907,21 @@ public class EventFileResponse
             Quality = file.Quality,
             QualityScore = file.QualityScore,
             CustomFormatScore = file.CustomFormatScore,
-            Codec = file.Codec,
-            AudioCodec = file.AudioCodec,
+            Codec = MediaInfoNames.VideoCodec(file.Codec),
+            AudioCodec = MediaInfoNames.AudioCodec(file.AudioCodec),
             Source = file.Source,
             ReleaseGroup = file.ReleaseGroup,
             OriginalTitle = file.OriginalTitle,
             ReleaseTitle = file.ReleaseTitle,
-            Languages = file.Languages ?? new List<string>(),
+            Languages = MediaInfoNames.LanguageNames(file.Languages),
             IndexerFlags = file.IndexerFlags,
             PartName = file.PartName,
             PartNumber = file.PartNumber,
             Added = file.Added,
             LastVerified = file.LastVerified,
             Exists = file.Exists,
+            MissingSince = file.Exists ? null : file.MissingSince,
+            NeedsMediaProbe = file.MediaProbedAt == null,
             IsParked = file.IsParked
         };
     }

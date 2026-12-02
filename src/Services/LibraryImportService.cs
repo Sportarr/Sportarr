@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using Sportarr.Api.Data;
 using Sportarr.Api.Helpers;
 using Sportarr.Api.Models;
+using Sportarr.Api.Services.Import;
 using Sportarr.Api.Services.Interfaces;
 using Microsoft.EntityFrameworkCore;
 
@@ -35,8 +36,32 @@ public class LibraryImportService
     private readonly DiskSpaceService _diskSpaceService;
     private readonly NotificationService _notificationService;
     private readonly IMetadataWriterService _metadataWriterService;
+    private readonly SportarrApiClient? _apiClient;
 
     private static readonly string[] VideoExtensions = SupportedExtensions.Video;
+
+    /// <summary>Reads the sidecar of a video. Tests replace it.</summary>
+    internal Func<string, NfoSidecar?>? SidecarReader { get; init; }
+
+    /// <summary>The longest wait for one hub league search.</summary>
+    internal TimeSpan HubCallTimeout { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>The longest total wait for hub league searches in one scan.</summary>
+    internal TimeSpan HubScanBudget { get; init; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>The longest wait for the match memory lookup of one scan.</summary>
+    internal TimeSpan MatchMemoryTimeout { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// The confidence of a match that comes from match memory. It is above
+    /// the auto-import floor, but only the Library Import page asks match
+    /// memory, and the user reviews each match there. So no background scan
+    /// imports a file on this match. The page only selects it first.
+    /// </summary>
+    internal const int MatchMemoryConfidence = 90;
+
+    /// <summary>The last background send of file matches. Tests wait on it.</summary>
+    internal Task? LastMatchReport { get; private set; }
 
     public LibraryImportService(
         SportarrDbContext db,
@@ -50,7 +75,8 @@ public class LibraryImportService
         DiskSpaceService diskSpaceService,
         CustomFormatService customFormatService,
         NotificationService notificationService,
-        IMetadataWriterService metadataWriterService)
+        IMetadataWriterService metadataWriterService,
+        SportarrApiClient? apiClient = null)
     {
         _db = db;
         _logger = logger;
@@ -64,6 +90,7 @@ public class LibraryImportService
         _customFormatService = customFormatService;
         _notificationService = notificationService;
         _metadataWriterService = metadataWriterService;
+        _apiClient = apiClient;
     }
 
     /// <summary>
@@ -73,20 +100,25 @@ public class LibraryImportService
         string folderPath,
         bool includeSubfolders = true,
         Func<int, int, Task>? onProgress = null,
-        bool includeIgnoredFiles = false) =>
-        ScanPathAsync(folderPath, includeSubfolders, onProgress, includeIgnoredFiles);
+        bool includeIgnoredFiles = false,
+        ScanOptions? options = null) =>
+        ScanPathAsync(folderPath, includeSubfolders, onProgress, includeIgnoredFiles, options: options);
 
     /// <summary>Analyse only this file using the same filters and event matching as a folder scan.</summary>
-    public Task<LibraryScanResult> ScanFileAsync(string filePath) =>
-        ScanPathAsync(Path.GetDirectoryName(Path.GetFullPath(filePath))!, singleFilePath: filePath);
+    public Task<LibraryScanResult> ScanFileAsync(string filePath, ScanOptions? options = null) =>
+        ScanPathAsync(Path.GetDirectoryName(Path.GetFullPath(filePath))!, singleFilePath: filePath, options: options);
 
     private async Task<LibraryScanResult> ScanPathAsync(
         string folderPath,
         bool includeSubfolders = true,
         Func<int, int, Task>? onProgress = null,
         bool includeIgnoredFiles = false,
-        string? singleFilePath = null)
+        string? singleFilePath = null,
+        ScanOptions? options = null)
     {
+        // A caller that gives no options gets the safest mode.
+        var scanOptions = options ?? ScanOptions.DownloadFolder;
+
         var result = new LibraryScanResult
         {
             FolderPath = folderPath,
@@ -108,7 +140,7 @@ public class LibraryImportService
             var recycleBin = (await _configService.GetConfigAsync()).RecycleBin;
 
             var searchOption = includeSubfolders ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly;
-            var files = SampleFileFilter.FilterSamples(
+            var foundFiles = SampleFileFilter.FilterSamples(
                     LibraryPathFilter.FilterExcluded(
                         (singleFilePath == null
                             ? Directory.GetFiles(folderPath, "*.*", searchOption)
@@ -118,19 +150,36 @@ public class LibraryImportService
                     folderPath)
                 .ToList();
 
+            // The sort below needs the sidecar ids, so read every sidecar now.
+            var sidecars = scanOptions.ReadSidecars
+                ? foundFiles.ToDictionary(f => f, ReadSidecarOrNone)
+                : null;
+
+            // A file with an id token names its event exactly. It goes
+            // first, so that no fuzzy match takes that event before it.
+            // An id in the sidecar names its event the same way.
+            // Inside each group the path order is fixed, so the result does
+            // not depend on the order that the file system lists the files in.
+            var tokenFirst = foundFiles
+                .OrderBy(f => SportarrIdToken.ExtractEventId(Path.GetFileNameWithoutExtension(f)) != null ||
+                    sidecars?[f]?.SportarrId != null ? 0 : 1);
+            var files = (scanOptions.ReversePathOrder
+                    ? tokenFirst.ThenByDescending(f => f, StringComparer.Ordinal)
+                    : tokenFirst.ThenBy(f => f, StringComparer.Ordinal))
+                .ToList();
+
             result.TotalFiles = files.Count;
 
+            // The files that you ignored. Their names never go to the hub.
+            var blocklistedPaths = new HashSet<string>(
+                await _db.Blocklist
+                    .Where(b => b.FilePath != null)
+                    .Select(b => b.FilePath!)
+                    .ToListAsync(),
+                StringComparer.OrdinalIgnoreCase);
+
             // Manual review may reconsider a file that automatic scans ignore.
-            HashSet<string>? ignoredPaths = null;
-            if (!includeIgnoredFiles)
-            {
-                ignoredPaths = new HashSet<string>(
-                    await _db.Blocklist
-                        .Where(b => b.FilePath != null)
-                        .Select(b => b.FilePath!)
-                        .ToListAsync(),
-                    StringComparer.OrdinalIgnoreCase);
-            }
+            var ignoredPaths = includeIgnoredFiles ? null : blocklistedPaths;
 
             // Preload every Event/EventFile whose FilePath falls under this scanned
             // folder in two queries total, instead of two FirstOrDefaultAsync calls
@@ -155,6 +204,21 @@ public class LibraryImportService
             // Track event IDs claimed by earlier files in this batch so two files can't match the same event
             var claimedEventIds = new HashSet<int>();
             var supercarsRoundRaceCache = new Dictionary<(int Year, int Round), List<int>>();
+            var folders = scanOptions.ResolveFolders ? await FolderResolution.LoadAsync(_db) : null;
+
+            // Ask the hub once, before the loop, for the files that need a
+            // match. A file with a Sportarr id in its name or its sidecar
+            // names its event already, so its stem does not leave the app.
+            // The stem of an ignored file does not leave the app either,
+            // also when the page lists that file.
+            var memory = scanOptions.LookupMatchMemory
+                ? await LookUpMatchMemoryAsync(files.Where(f =>
+                    !blocklistedPaths.Contains(f) &&
+                    !eventByFilePath.ContainsKey(f) &&
+                    !eventFileByFilePath.ContainsKey(f) &&
+                    SportarrIdToken.ExtractEventId(Path.GetFileNameWithoutExtension(f)) == null &&
+                    string.IsNullOrEmpty(sidecars?[f]?.SportarrId)))
+                : null;
 
             var processedFileCount = 0;
             foreach (var filePath in files)
@@ -194,21 +258,38 @@ public class LibraryImportService
                     var eventTitle = sportsResult.Confidence >= 60 && !string.IsNullOrEmpty(sportsResult.EventTitle)
                         ? sportsResult.EventTitle
                         : parsedInfo.EventTitle;
+                    eventTitle = WithoutQualityWords(eventTitle);
 
                     var organization = sportsResult.Organization;
                     var sport = sportsResult.Sport;
                     var eventDate = sportsResult.EventDate ?? parsedInfo.AirDate;
 
+                    // The sidecar keeps the air date and the title of the database
+                    // that named the file. Each one fills only a gap in the name.
+                    NfoSidecar? sidecar = null;
+                    sidecars?.TryGetValue(filePath, out sidecar);
+                    if (sidecar != null)
+                    {
+                        eventDate ??= sidecar.Aired;
+                        if (!string.IsNullOrEmpty(sidecar.Title) && (eventTitle?.Trim().Length ?? 0) < 4)
+                        {
+                            eventTitle = string.IsNullOrWhiteSpace(eventTitle)
+                                ? sidecar.Title
+                                : $"{eventTitle.Trim()} {sidecar.Title}";
+                        }
+                    }
+
                     // Extract year from filename, path, and parsed data
                     // CRITICAL: This prevents matching files to wrong events from different years
                     var parsedYear = ExtractYearFromPath(filePath, filename, sportsResult.EventYear, eventDate);
 
-                    // Check for explicit SxxxxExx episode number in filename (e.g. "Formula E - S2025E05 - Jeddah E Prix").
-                    // This is the highest-confidence signal — explicit S/E parsing wins over fuzzier matchers.
+                    // Read the S/E token ("Formula E - S2025E05 - Jeddah E Prix", "UFC Primetime - S27E03 - ...").
+                    // The number can come from another database. The scorer uses it only
+                    // when other signals agree, and it never rejects an event alone.
                     int? explicitEpisodeNumber = null;
                     string? seriesLabel = null;
-                    var seMatch = System.Text.RegularExpressions.Regex.Match(filename, @"S\d{4}E(\d+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-                    if (seMatch.Success && int.TryParse(seMatch.Groups[1].Value, out var seEp))
+                    var seMatch = System.Text.RegularExpressions.Regex.Match(filename, @"S(\d{2,4})E(\d{1,4})", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                    if (seMatch.Success && int.TryParse(seMatch.Groups[2].Value, out var seEp))
                     {
                         explicitEpisodeNumber = seEp;
                         // Library-format names carry the series/league ahead of the
@@ -247,7 +328,7 @@ public class LibraryImportService
                             Quality = parsedInfo.Quality,
                             Source = parsedInfo.Source,
                             Codec = parsedInfo.VideoCodec,
-                            AudioCodec = parsedInfo.AudioCodec,
+                            AudioCodec = PreviewAudioCodec(parsedInfo),
                             ReleaseGroup = parsedInfo.ReleaseGroup,
                             OriginalTitle = filename,
                             Languages = parsedInfo.DetectedLanguages,
@@ -257,9 +338,15 @@ public class LibraryImportService
                         continue;
                     }
 
+                    var (folderLeague, folderSeason, folderSeasonYear) = folders == null
+                        ? (null, null, null)
+                        : await ResolveFileFolderAsync(folders, filePath, scanOptions, result);
+
                     // Try to find a matching event using multiple strategies
                     Event? matchedEvent = null;
                     int matchConfidence = 0;
+                    // The event that match memory gave, if any.
+                    int? memoryEventId = null;
 
                     // AUTHORITATIVE ID TOKEN (docs/RELEASE_NAMING.md): a file
                     // named with sportarr-ev-XXXXXXX, or carrying an
@@ -273,10 +360,14 @@ public class LibraryImportService
                     // fuzzy match would hand it to a different game. Only an
                     // id this instance does not know falls back to fuzzy
                     // scoring.
-                    var scanTokenId = sportsResult.SportarrEventId ?? parsedInfo.SportarrEventId;
-                    if (!string.IsNullOrEmpty(scanTokenId))
+                    // The sidecar id is tried when the name and the tag give no id
+                    // that this instance knows.
+                    var scanTokenIds = new[] { sportsResult.SportarrEventId ?? parsedInfo.SportarrEventId, sidecar?.SportarrId }
+                        .OfType<string>()
+                        .Where(id => id.Length > 0)
+                        .Distinct(StringComparer.OrdinalIgnoreCase);
+                    foreach (var tokenEventId in scanTokenIds)
                     {
-                        var tokenEventId = scanTokenId;
                         var tokenEvent = await _db.Events
                             .Include(e => e.League)
                             .FirstOrDefaultAsync(e => e.ExternalId == tokenEventId);
@@ -289,11 +380,67 @@ public class LibraryImportService
                             _logger.LogInformation("[Library Import] Id token match: '{File}' is tagged {Token} = '{Event}'{Note}",
                                 filename, tokenEventId, tokenEvent.Title,
                                 tokenEvent.HasFile ? " (the event already has a file)" : "");
+                            break;
                         }
                         else
                         {
                             _logger.LogWarning("[Library Import] File '{File}' carries id token {Token} but no local event has that id - falling back to fuzzy matching",
                                 filename, tokenEventId);
+                        }
+                    }
+
+                    // Match memory goes before fuzzy matching. A hit claims
+                    // its event the way a fuzzy match does, and the upgrade
+                    // rule below judges it the same way.
+                    if (matchedEvent == null && memory?.HitFor(filePath) is { } hit)
+                    {
+                        var memoryEvent = await _db.Events
+                            .Include(e => e.League)
+                            .FirstOrDefaultAsync(e => e.ExternalId == hit.EventId);
+                        if (memoryEvent == null)
+                        {
+                            memory.NotInLibrary++;
+                            _logger.LogDebug("[Library Import] Match memory names {Event} for '{File}', but that event is not in the library",
+                                hit.EventId, filename);
+                        }
+                        else if (folderLeague != null && memoryEvent.LeagueId != folderLeague.Id)
+                        {
+                            memory.OtherLeague++;
+                            _logger.LogDebug("[Library Import] Match memory names '{Event}' for '{File}', but its league is not the '{League}' folder league",
+                                memoryEvent.Title, filename, folderLeague.Name);
+                        }
+                        else if (MatchMemoryDisagreement(memoryEvent, filename, parsedYear, sportsResult.SeasonYearEnd,
+                                     folderSeason, folderSeasonYear) is { } disagreement)
+                        {
+                            memory.Disagrees++;
+                            _logger.LogDebug("[Library Import] Match memory names '{Event}' for '{File}', but {Disagreement}",
+                                memoryEvent.Title, filename, disagreement);
+                        }
+                        else if (claimedEventIds.Contains(memoryEvent.Id))
+                        {
+                            memory.Claimed++;
+                            _logger.LogDebug("[Library Import] Match memory names '{Event}' for '{File}', but another file in this scan has that event",
+                                memoryEvent.Title, filename);
+                        }
+                        else if (parsedYear == null && folderSeason == null)
+                        {
+                            // A name with no year gives the same stem every
+                            // year. The hit can then name the event of
+                            // another year, and nothing here can check it.
+                            memory.NoYear++;
+                            _logger.LogDebug("[Library Import] Match memory names '{Event}' for '{File}', but the file names no year and no season",
+                                memoryEvent.Title, filename);
+                        }
+                        else
+                        {
+                            memory.Applied++;
+                            matchedEvent = memoryEvent;
+                            matchConfidence = MatchMemoryConfidence;
+                            memoryEventId = memoryEvent.Id;
+                            if (!isPartFile)
+                                claimedEventIds.Add(memoryEvent.Id);
+                            _logger.LogDebug("[Library Import] Match memory: '{File}' = '{Event}' ({Installs} installs)",
+                                filename, memoryEvent.Title, hit.Installs);
                         }
                     }
 
@@ -308,7 +455,7 @@ public class LibraryImportService
                         var partTo = hasPartYear
                             ? new DateTime(parsedYear!.Value + 2, 1, 1, 0, 0, 0, DateTimeKind.Utc)
                             : DateTime.MaxValue;
-                        var candidates = await _db.Events
+                        var candidateQuery = _db.Events
                             .Include(e => e.HomeTeam)
                             .Include(e => e.AwayTeam)
                             .Include(e => e.League)
@@ -317,8 +464,34 @@ public class LibraryImportService
                                 (hasNamedPart && fightingSports.Contains(e.Sport.ToLower()) &&
                                     (!hasPartYear ||
                                      (e.EventDate >= partFrom && e.EventDate < partTo) ||
-                                     (e.BroadcastDate >= partFrom && e.BroadcastDate < partTo))))
-                            .ToListAsync();
+                                     (e.BroadcastDate >= partFrom && e.BroadcastDate < partTo))));
+                        var scoringLabel = seriesLabel;
+                        if (folderLeague != null)
+                        {
+                            var folderLeagueId = folderLeague.Id;
+                            candidateQuery = candidateQuery.Where(e => e.LeagueId == folderLeagueId);
+                            if (folderSeason != null)
+                            {
+                                // An event added by hand can have only a season number.
+                                // An empty Season string is no season, the same as null.
+                                // InFolderSeason holds the same rule for one event.
+                                // Keep the two the same.
+                                candidateQuery = candidateQuery.Where(e => e.Season == folderSeason ||
+                                    ((e.Season == null || e.Season == "") && e.SeasonNumber == folderSeasonYear));
+                            }
+
+                            // The folder is the user's own statement of the league.
+                            // It wins over the label in the file name.
+                            if (!string.IsNullOrWhiteSpace(seriesLabel) &&
+                                !ReleaseMatchingService.SeriesLabelMatchesLeague(seriesLabel, folderLeague))
+                            {
+                                _logger.LogDebug(
+                                    "[Library Import] '{File}' names series '{Label}' but sits in the '{League}' folder - using the folder",
+                                    filename, seriesLabel, folderLeague.Name);
+                            }
+                            scoringLabel = folderLeague.Name;
+                        }
+                        var candidates = await candidateQuery.ToListAsync();
 
                         IReadOnlyCollection<Event> datePeers = Array.Empty<Event>();
                         if (eventDate.HasValue)
@@ -358,7 +531,13 @@ public class LibraryImportService
                             }
                         }
 
-                        var candidatesAtBest = 0;
+                        // A date names one event only when no other candidate falls on it.
+                        var candidatesOnDate = eventDate.HasValue
+                            ? candidates.Count(candidate => FallsOn(candidate, eventDate.Value))
+                            : 0;
+
+                        // Every candidate at the best score, with the S/E bonus flag of each.
+                        var tied = new List<(Event Event, bool EpisodeNumberBonus)>();
                         foreach (var candidate in candidates)
                         {
                             if (hasNamedPart && !hasPartNumber &&
@@ -373,30 +552,36 @@ public class LibraryImportService
                                 eventTitle, candidate.Title, organization, candidate,
                                 eventDate, parsedYear, sportsResult.RoundNumber,
                                 sportsResult.SeasonYearEnd, explicitEpisodeNumber,
-                                sportsResult.Location, _logger, sport, seriesLabel,
-                                roundRaceNumbers, filename, datePeers);
+                                sportsResult.Location, _logger, sport, scoringLabel,
+                                roundRaceNumbers, filename, datePeers,
+                                candidatesOnDate > 1, out var episodeNumberBonus);
                             if (confidence > matchConfidence)
                             {
                                 matchConfidence = confidence;
                                 matchedEvent = candidate;
-                                candidatesAtBest = 1;
+                                tied.Clear();
+                                tied.Add((candidate, episodeNumberBonus));
                             }
                             else if (confidence > 0 && confidence == matchConfidence)
                             {
-                                candidatesAtBest++;
+                                tied.Add((candidate, episodeNumberBonus));
                             }
                         }
 
-                        // A name that shares no word with the event it ties on
-                        // cannot choose between the games of one day.
-                        if (matchedEvent != null && candidatesAtBest > 1 && !explicitEpisodeNumber.HasValue &&
-                            !HasTitleEvidence(eventTitle, matchedEvent.Title, sportsResult.Location))
+                        // A tie is broken only by a signal that one tied event
+                        // has and the others lack, so the order of the
+                        // candidates never chooses. An S/E number chooses when
+                        // its bonus fired on one tied event only.
+                        if (tied.Count > 1)
                         {
-                            _logger.LogInformation(
-                                "[Library Import] '{File}' fits {Count} games equally and names none of them - leaving it unmatched",
-                                filename, candidatesAtBest);
-                            matchedEvent = null;
-                            matchConfidence = 0;
+                            matchedEvent = BreakTie(tied, eventTitle, sportsResult.Location);
+                            if (matchedEvent == null)
+                            {
+                                _logger.LogDebug(
+                                    "[Library Import] '{File}' fits {Count} events equally and names none of them - leaving it unmatched",
+                                    filename, tied.Count);
+                                matchConfidence = 0;
+                            }
                         }
 
                         // Only accept matches with reasonable confidence
@@ -440,7 +625,7 @@ public class LibraryImportService
                         Quality = parsedInfo.Quality,
                         Source = parsedInfo.Source,
                         Codec = parsedInfo.VideoCodec,
-                        AudioCodec = parsedInfo.AudioCodec,
+                        AudioCodec = PreviewAudioCodec(parsedInfo),
                         ReleaseGroup = parsedInfo.ReleaseGroup,
                         OriginalTitle = filename,
                         Languages = parsedInfo.DetectedLanguages,
@@ -450,8 +635,12 @@ public class LibraryImportService
                         MatchedSeason = matchedEvent?.Season ?? matchedEvent?.SeasonNumber?.ToString() ?? (matchedEvent?.BroadcastDate ?? matchedEvent?.EventDate)?.Year.ToString(),
                         DestinationPreview = destinationPreview,
                         MatchConfidence = matchConfidence > 0 ? Math.Min(100, matchConfidence) : null,
+                        MatchedByMemory = matchedEvent != null && matchedEvent.Id == memoryEventId,
                         Rejections = judged.Rejections,
-                        HeldBySourcePrecedence = judged.Rejections.Contains(SourcePrecedence.IptvRecordingRejection)
+                        HeldBySourcePrecedence = judged.Rejections.Contains(SourcePrecedence.IptvRecordingRejection),
+                        FolderLeagueId = folderLeague?.Id,
+                        FolderLeagueName = folderLeague?.Name,
+                        FolderSeason = folderSeason
                     };
 
                     if (matchedEvent != null)
@@ -476,6 +665,22 @@ public class LibraryImportService
                 }
             }
 
+            if (folders?.HubCalls > 0)
+            {
+                _logger.LogInformation(
+                    "[Library Import] Asked the hub about {Calls} folder names in {Seconds:F1} s: {Suggested} suggested{Stopped}",
+                    folders.HubCalls, folders.HubTime.Elapsed.TotalSeconds, folders.HubSuggestions,
+                    folders.HubStopped ? ", then stopped after a slow or failed call" : "");
+            }
+
+            if (memory != null)
+            {
+                _logger.LogInformation(
+                    "[Library Import] Asked match memory about {Stems} stems: {Hits} hits, {Applied} applied, {NotInLibrary} not in the library, {OtherLeague} in another league, {Disagrees} disagree on season, year or session, {Claimed} already claimed, {NoYear} name no year",
+                    memory.StemsSent, memory.Hits.Count, memory.Applied, memory.NotInLibrary, memory.OtherLeague,
+                    memory.Disagrees, memory.Claimed, memory.NoYear);
+            }
+
             _logger.LogInformation(
                 "Scan complete: {Total} files, {Matched} matched, {Unmatched} unmatched, {AlreadyInLibrary} already in library",
                 result.TotalFiles, result.MatchedFiles.Count, result.UnmatchedFiles.Count, result.AlreadyInLibrary.Count);
@@ -487,6 +692,390 @@ public class LibraryImportService
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// The sidecar of the video, or null. A sidecar that cannot be read is
+    /// treated as absent, because one bad file must not stop the scan.
+    /// </summary>
+    private NfoSidecar? ReadSidecarOrNone(string videoPath)
+    {
+        try
+        {
+            return SidecarReader != null ? SidecarReader(videoPath) : NfoSidecarReader.TryRead(videoPath, _logger);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "[Library Import] Ignoring the sidecar of {Path}", videoPath);
+            return null;
+        }
+    }
+
+    /// <summary>What the scan knows about the library's folders, loaded once per scan.</summary>
+    private sealed class FolderResolution
+    {
+        public required List<string> RootPaths { get; init; }
+        public required List<League> Leagues { get; init; }
+        public Dictionary<string, League?> LeagueByFolder { get; } = new();
+        public Dictionary<int, List<string>> SeasonsByLeague { get; } = new();
+
+        // The hub answers once for each folder name in a scan.
+        public Dictionary<string, League?> HubSuggestionByName { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public System.Diagnostics.Stopwatch HubTime { get; } = new();
+        public int HubCalls { get; set; }
+        public int HubSuggestions { get; set; }
+        // After one slow or failed call the scan asks the hub no more.
+        public bool HubStopped { get; set; }
+
+        public static async Task<FolderResolution> LoadAsync(SportarrDbContext db) => new()
+        {
+            RootPaths = await db.RootFolders.AsNoTracking().Select(r => r.Path).ToListAsync(),
+            Leagues = await db.Leagues.AsNoTracking().ToListAsync(),
+        };
+
+        /// <summary>
+        /// The configured root folder that holds the file, the deepest one
+        /// when they nest. Null when no configured root holds it.
+        /// </summary>
+        public string? ConfiguredRootOf(string filePath)
+        {
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            return RootPaths
+                .Select(r => r.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+                .Where(r => r.Length > 0 && filePath.StartsWith(r + Path.DirectorySeparatorChar, comparison))
+                .OrderByDescending(r => r.Length)
+                .FirstOrDefault();
+        }
+
+        private readonly Dictionary<string, League?> _leagueByRoot = new();
+
+        /// <summary>
+        /// The league that the root's own folder name names exactly, by the
+        /// strict rule of the league folders. Null for a root such as "/media".
+        /// </summary>
+        public League? LeagueOfRoot(string root)
+        {
+            if (!_leagueByRoot.TryGetValue(root, out var league))
+            {
+                league = LibraryFolderResolver.LeagueOfRoot(root, Leagues);
+                _leagueByRoot[root] = league;
+            }
+            return league;
+        }
+
+        private readonly Dictionary<string, bool> _rootLeagueAppliesByFolder = new();
+
+        /// <summary>
+        /// The root's own league for this file, or null. A folder directly
+        /// below the root that names a league takes the file from the root.
+        /// </summary>
+        public League? RootLeagueFor(string root, string filePath)
+        {
+            var league = LeagueOfRoot(root);
+            if (league == null) return null;
+            var first = LibraryFolderResolver.FirstFolderBelowRoot(root, filePath);
+            if (first == null) return league;
+
+            var folderPath = Path.Combine(root, first);
+            if (!_rootLeagueAppliesByFolder.TryGetValue(folderPath, out var applies))
+            {
+                applies = LibraryFolderResolver.RootLeagueApplies(root, filePath, Leagues);
+                _rootLeagueAppliesByFolder[folderPath] = applies;
+            }
+            return applies ? league : null;
+        }
+    }
+
+    /// <summary>
+    /// The league and the league's season that the file's folders name,
+    /// with the first year of the season folder.
+    /// A league folder that fits no league goes into the result once.
+    /// </summary>
+    private async Task<(League? League, string? Season, int? SeasonYear)> ResolveFileFolderAsync(
+        FolderResolution folders, string filePath, ScanOptions options, LibraryScanResult result)
+    {
+        // Only a configured root holds league folders. A file outside every
+        // root, as in a downloads folder, gets no folder and no row.
+        // The file watcher scans only the file's own folder. The configured
+        // root shows where the league folder is.
+        var root = folders.ConfiguredRootOf(filePath);
+        if (root == null)
+            return (null, null, null);
+        var (leagueFolder, seasonFolderName) = LibraryFolderResolver.SplitPath(root, filePath);
+        var leagueFolderPath = LibraryFolderResolver.LeagueFolderPath(root, filePath);
+
+        // A root whose own name names a league is that league's folder.
+        // Its season and event folders get its league. A folder below it
+        // that names a league is that league's folder, as under a generic
+        // root. Any other root is never a league folder.
+        var rootLeague = folders.RootLeagueFor(root, filePath);
+        League? league;
+        if (rootLeague != null)
+        {
+            league = rootLeague;
+        }
+        else
+        {
+            // A season folder is never a league folder either.
+            if (leagueFolderPath.Length <= root.Length ||
+                LibraryFolderResolver.ParseSeasonFolder(leagueFolder) != null)
+            {
+                return (null, null, null);
+            }
+
+            if (!folders.LeagueByFolder.TryGetValue(leagueFolderPath, out league))
+            {
+                league = LibraryFolderResolver.ResolveLeague(leagueFolder, folders.Leagues);
+                folders.LeagueByFolder[leagueFolderPath] = league;
+                if (league == null)
+                    result.UnresolvedFolders.Add(await DescribeUnresolvedFolderAsync(folders, leagueFolderPath, leagueFolder, options));
+            }
+            if (league == null) return (null, null, null);
+        }
+
+        var seasonFolder = seasonFolderName == null ? null : LibraryFolderResolver.ParseSeasonFolder(seasonFolderName);
+        if (seasonFolder == null) return (league, null, null);
+
+        if (!folders.SeasonsByLeague.TryGetValue(league.Id, out var seasons))
+        {
+            var leagueId = league.Id;
+            seasons = await _db.Events
+                .AsNoTracking()
+                .Where(e => e.LeagueId == leagueId && e.Season != null && e.Season != "")
+                .Select(e => e.Season!)
+                .Distinct()
+                .ToListAsync();
+            folders.SeasonsByLeague[league.Id] = seasons;
+        }
+        return (league, LibraryFolderResolver.MapToLeagueSeason(seasonFolder, seasons), seasonFolder.StartYear);
+    }
+
+    private async Task<UnresolvedFolder> DescribeUnresolvedFolderAsync(
+        FolderResolution folders, string path, string name, ScanOptions options)
+    {
+        var suggestion = options.AskHubForLeagues && _apiClient != null
+            ? await HubSuggestionAsync(folders, name)
+            : null;
+        return new UnresolvedFolder(path, name, suggestion?.ExternalId, suggestion?.Name, suggestion?.Sport,
+            LeagueSportRules.NormalizeSportFormat(suggestion?.SportFormat));
+    }
+
+    /// <summary>
+    /// The league that the hub suggests for a folder name, or null.
+    /// The hub only suggests, so a slow or failed call gives no suggestion.
+    /// The search also finds leagues that only share words with the folder
+    /// name. Only a league that the folder names exactly is offered.
+    /// </summary>
+    private async Task<League?> HubSuggestionAsync(FolderResolution folders, string name)
+    {
+        if (folders.HubSuggestionByName.TryGetValue(name, out var known))
+            return known;
+
+        var remaining = HubScanBudget - folders.HubTime.Elapsed;
+        if (folders.HubStopped || remaining <= TimeSpan.Zero)
+        {
+            folders.HubStopped = true;
+            return null;
+        }
+
+        League? suggestion = null;
+        folders.HubCalls++;
+        folders.HubTime.Start();
+        try
+        {
+            // The token cancels the request itself when the wait ends.
+            using var timeout = new CancellationTokenSource(remaining < HubCallTimeout ? remaining : HubCallTimeout);
+            var hits = await _apiClient!.SearchLeagueAsync(name, timeout.Token);
+            if (hits == null)
+            {
+                folders.HubStopped = true;
+                _logger.LogDebug("[Library Import] The hub gave no answer for folder '{Folder}'", name);
+            }
+            else
+            {
+                suggestion = hits.FirstOrDefault(hit => ReleaseMatchingService.SeriesLabelEqualsLeagueAlias(name, hit));
+            }
+        }
+        catch (Exception ex)
+        {
+            folders.HubStopped = true;
+            _logger.LogDebug(ex, "[Library Import] No hub suggestion for folder '{Folder}'", name);
+        }
+        finally
+        {
+            folders.HubTime.Stop();
+        }
+
+        if (suggestion != null)
+            folders.HubSuggestions++;
+        // A name that got no answer is not stored. The scan asks no more anyway.
+        if (!folders.HubStopped)
+            folders.HubSuggestionByName[name] = suggestion;
+        return suggestion;
+    }
+
+    /// <summary>The hub's match memory answers for one scan, with the counts for its log line.</summary>
+    private sealed class MatchMemory(Dictionary<string, string> stemByPath, IReadOnlyDictionary<string, FileMatchHit> hits)
+    {
+        public IReadOnlyDictionary<string, FileMatchHit> Hits { get; } = hits;
+        public int StemsSent { get; init; }
+        public int Applied { get; set; }
+        public int NotInLibrary { get; set; }
+        public int OtherLeague { get; set; }
+        public int Disagrees { get; set; }
+        public int Claimed { get; set; }
+        public int NoYear { get; set; }
+
+        // Only a file that the scan sent gets a hit.
+        public FileMatchHit? HitFor(string filePath) =>
+            stemByPath.TryGetValue(filePath, out var stem) && Hits.TryGetValue(stem, out var hit) ? hit : null;
+    }
+
+    /// <summary>
+    /// Ask the hub for the event that other installs matched each file to.
+    /// Returns null when the scan must not ask. The lookup sends file stems,
+    /// so it runs only when Send Anonymous Usage Data is on. A slow or
+    /// failed lookup gives no hits, and the scan then matches as before.
+    /// </summary>
+    private async Task<MatchMemory?> LookUpMatchMemoryAsync(IEnumerable<string> files)
+    {
+        if (_apiClient == null || !(await _configService.GetConfigAsync()).SendAnonymousUsageData)
+            return null;
+
+        var stemByPath = new Dictionary<string, string>();
+        foreach (var file in files)
+        {
+            var stem = FileStemNormalizer.Normalize(Path.GetFileNameWithoutExtension(file));
+            if (stem.Length > 0)
+                stemByPath[file] = stem;
+        }
+        if (stemByPath.Count == 0)
+            return null;
+
+        var stems = stemByPath.Values.Distinct(StringComparer.Ordinal).ToList();
+        IReadOnlyDictionary<string, FileMatchHit> hits;
+        try
+        {
+            // The folder league check happens per file, so the request
+            // names no league.
+            // The hub client retries a failed batch, and the retry waits on
+            // this token too. So one retried batch can use up the time and
+            // empty the whole lookup. That is safe, because the scan then
+            // uses fuzzy matching only.
+            using var timeout = new CancellationTokenSource(MatchMemoryTimeout);
+            hits = await _apiClient.LookupFileMatchesAsync(stems, null, timeout.Token);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "[Library Import] Match memory lookup failed (ignored)");
+            hits = new Dictionary<string, FileMatchHit>();
+        }
+        return new MatchMemory(stemByPath, hits) { StemsSent = stems.Count };
+    }
+
+    /// <summary>
+    /// Report the events that the user tied to files, as anonymous usage
+    /// data. Sends nothing when Send Anonymous Usage Data is off. The send
+    /// runs in the background. The caller does not wait for it, and a
+    /// failure never reaches the caller.
+    /// </summary>
+    public async Task ReportFileMatchesAsync(IReadOnlyList<FileMatchSuggestion> suggestions)
+    {
+        if (suggestions.Count == 0 || _apiClient == null)
+            return;
+        try
+        {
+            var send = await StartMatchSendAsync(suggestions);
+            if (send != null)
+                LastMatchReport = send;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "[Library Import] File match report failed (ignored)");
+        }
+    }
+
+    /// <summary>
+    /// Start the send of file matches, or return null when the user does
+    /// not allow usage data. Uses only the config service and the client,
+    /// so it is safe after the request scope ends.
+    /// </summary>
+    private async Task<Task<bool>?> StartMatchSendAsync(IReadOnlyList<FileMatchSuggestion> suggestions)
+    {
+        if (_apiClient == null || !(await _configService.GetConfigAsync()).SendAnonymousUsageData)
+            return null;
+        var installId = await _configService.GetOrCreateAnalyticsInstanceIdAsync();
+        return installId == null ? null : _apiClient.SubmitFileMatchSuggestionsAsync(installId, suggestions);
+    }
+
+    /// <summary>The Sportarr id in the sidecar of a video, or null.</summary>
+    public string? ReadSidecarSportarrId(string videoPath) =>
+        File.Exists(videoPath) ? ReadSidecarOrNone(videoPath)?.SportarrId : null;
+
+    /// <summary>
+    /// Report the match of an accepted pending import as anonymous usage
+    /// data. The event lookup and the sidecar read run now. The probe and
+    /// the send run in the background, so the response does not wait for
+    /// them. A failure never reaches the caller, because the file is
+    /// already in the library.
+    /// </summary>
+    /// <param name="import">The accepted row, with its final event.</param>
+    /// <param name="sourceFilePath">The video before the import. Its name is the stem.</param>
+    /// <param name="importedFilePath">The video after the import. Its embedded tag moves with it.</param>
+    /// <param name="preImportSidecarId">The sidecar id read before the import, if any.</param>
+    public async Task ReportAcceptedPendingImportAsync(
+        PendingImport import,
+        string sourceFilePath,
+        string importedFilePath,
+        string? preImportSidecarId)
+    {
+        if (_apiClient == null)
+            return;
+        try
+        {
+            if (!(await _configService.GetConfigAsync()).SendAnonymousUsageData)
+                return;
+            var evt = await _db.Events.AsNoTracking().Include(e => e.League)
+                .FirstOrDefaultAsync(e => e.Id == import.SuggestedEventId);
+            if (evt == null)
+                return;
+
+            // A download names its video only after the import. Its source
+            // sidecar is still there unless the import moved it.
+            var sidecarId = preImportSidecarId ?? (sourceFilePath == import.FilePath
+                ? null
+                : ReadSidecarSportarrId(sourceFilePath));
+            var suggestion = FileMatchSuggestionCollector.FromAcceptedPendingImport(import, sourceFilePath, evt, sidecarId);
+            if (suggestion == null)
+                return;
+
+            // The probe can take seconds, so it runs after the response. The
+            // work below must not touch the database context, because the
+            // request scope ends with the response. The collector already
+            // checked the source name. Only the embedded tag is read here,
+            // because the library name carries the id that Sportarr wrote.
+            var fileParser = _fileParser;
+            var logger = _logger;
+            LastMatchReport = Task.Run(async () =>
+            {
+                try
+                {
+                    if (await fileParser.ReadEmbeddedSportarrIdAsync(importedFilePath) != null)
+                        return;
+                    var send = await StartMatchSendAsync(new[] { suggestion });
+                    if (send != null)
+                        await send;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogDebug(ex, "[Pending Import] File match report failed (ignored)");
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "[Pending Import] File match report failed (ignored)");
+        }
     }
 
     /// <summary>
@@ -507,6 +1096,12 @@ public class LibraryImportService
         // Get media management settings for file transfer
         var settings = await GetMediaManagementSettingsAsync();
         var config = await _configService.GetConfigAsync();
+
+        // The matches that the user chose. One send follows the batch save.
+        var matchReports = new List<FileMatchSuggestion>();
+        // Each file that this batch imported, with the file row it now has.
+        var importedSources = new List<ImportedSource>();
+        var mayReportMatches = config.SendAnonymousUsageData && _apiClient != null;
 
         foreach (var request in requests)
         {
@@ -533,6 +1128,20 @@ public class LibraryImportService
                 var parsedInfo = await _fileParser.ParseWithInspectionAsync(
                     Path.GetFileNameWithoutExtension(request.FilePath),
                     request.FilePath);
+
+                // A Sportarr id in the tag or the sidecar names the event, so
+                // the match is not reported. Read the sidecar before a move takes it.
+                // A match memory answer that the user kept is the hub's own
+                // answer. A report would count it again, so it is not sent.
+                var keptMemoryAnswer = request.SuggestedByMemory && request.SuggestedEventId.HasValue
+                    && request.EventId == request.SuggestedEventId;
+                // A Match season pair comes from the list order, so it is not reported.
+                var reportMatch = request.ReportMatch && mayReportMatches && !keptMemoryAnswer
+                    && !request.PairedBySeasonMatch;
+                var carriedSportarrId = reportMatch
+                    ? parsedInfo.SportarrEventId ?? parsedInfo.SportarrLeagueId
+                        ?? ReadSidecarOrNone(request.FilePath)?.SportarrId
+                    : null;
 
                 // Parse import mode from request: "move", "copy", or "hardlink"
                 // Default (Auto) when the request doesn't specify a mode, mirroring
@@ -647,6 +1256,14 @@ public class LibraryImportService
                                     config.EnableMultiPartEpisodes)
                             : null;
                         var importInPlace = false;
+                        if (occupant == null && request.RequireOccupant)
+                        {
+                            _logger.LogInformation("[Library Import] {Reason} Left where it is: {Path}",
+                                NoComparableFileRejection, request.FilePath);
+                            result.Rejected.Add(new ImportRejection(request.FilePath, NoComparableFileRejection));
+                            result.Skipped.Add(request.FilePath);
+                            continue;
+                        }
                         if (occupant != null)
                         {
                             var decision = await DecideUpgradeAsync(occupant, request.FilePath,
@@ -657,7 +1274,8 @@ public class LibraryImportService
                             var heldBySourcePrecedence = decision.Rejection == SourcePrecedence.IptvRecordingRejection
                                 && !request.OverrideSourcePrecedence;
                             if (heldBySourcePrecedence || (request.OnlyIfUpgrade
-                                && (!decision.IsUpgrade || (decision.Equal && (importInPlace || importMode != LibraryImportMode.Move)))))
+                                && (!decision.IsUpgrade || (decision.Equal
+                                    && (request.RejectEqual || importInPlace || importMode != LibraryImportMode.Move)))))
                             {
                                 // An equal copy is kept out of an automatic import when
                                 // taking it over would only repeat: beside the held file
@@ -755,7 +1373,8 @@ public class LibraryImportService
                             existingFileRecord.IsIptvRecording = SourcePrecedence.PreserveRecordingOnRescan(
                                 isIptvRecording, existingFileRecord.IsIptvRecording, request.FromDownloadClient);
                             existingFileRecord.LastVerified = DateTime.UtcNow;
-                            existingFileRecord.Exists = true;
+                            existingFileRecord.MarkPresent();
+                            EventFileMediaInfo.Fill(existingFileRecord, parsedInfo);
                             linkedFile = existingFileRecord;
 
                             _logger.LogInformation("Re-imported file to existing event: {EventTitle} -> {FilePath} (Part: {PartName})",
@@ -782,8 +1401,9 @@ public class LibraryImportService
                                 existingByDest.IsIptvRecording = SourcePrecedence.PreserveRecordingOnRescan(
                                     isIptvRecording, existingByDest.IsIptvRecording, request.FromDownloadClient);
                                 existingByDest.LastVerified = DateTime.UtcNow;
-                                existingByDest.Exists = true;
+                                existingByDest.MarkPresent();
                                 existingByDest.IsParked = FileParking.IsParkedPath(destinationPath);
+                                EventFileMediaInfo.Fill(existingByDest, parsedInfo);
                                 linkedFile = existingByDest;
                                 await RefreshPreviousOwnerAsync(previousOwnerId, existingEvent.Id,
                                     existingByDest, config);
@@ -808,7 +1428,6 @@ public class LibraryImportService
                                     Source = request.Source ?? parsedInfo.Source,
                                     ReleaseGroup = request.ReleaseGroup ?? parsedInfo.ReleaseGroup,
                                     OriginalTitle = request.OriginalTitle,
-                                    Languages = request.Languages ?? new List<string>(),
                                     IndexerFlags = request.IndexerFlags,
                                     CustomFormatScore = await ImportedFormatScoreAsync(request, existingEvent),
                                     IsIptvRecording = isIptvRecording,
@@ -818,6 +1437,7 @@ public class LibraryImportService
                                     LastVerified = DateTime.UtcNow,
                                     Exists = true
                                 };
+                                SetMediaInfo(eventFile, parsedInfo, request);
                                 _db.EventFiles.Add(eventFile);
                                 linkedFile = eventFile;
                                 newlyAdded = eventFile;
@@ -891,8 +1511,19 @@ public class LibraryImportService
                         }
 
                         result.Imported.Add(destinationPath);
+                        importedSources.Add(new ImportedSource(request.FilePath, destinationPath,
+                            linkedFile.EventId, linkedFile.PartName));
                         notifyQueue.Add((existingEvent, destinationPath,
                             request.Quality ?? _fileParser.BuildQualityString(parsedInfo), linkedFile));
+
+                        // A re-import of a file the event already holds is not a new choice.
+                        if (reportMatch && !isReimport)
+                        {
+                            var suggestion = FileMatchSuggestionCollector.FromImport(request.FilePath, existingEvent,
+                                request.SuggestedEventId, createNew: false, carriedSportarrId);
+                            if (suggestion != null)
+                                matchReports.Add(suggestion);
+                        }
                     }
                     else
                     {
@@ -918,6 +1549,12 @@ public class LibraryImportService
                         }
                     }
 
+                    // A year without a date gives no air date. The new event still
+                    // takes that year, so its folder and file name carry it.
+                    // Keep the year out of the parsed date. The scan's date gate reads it.
+                    var fileName = Path.GetFileNameWithoutExtension(request.FilePath);
+                    var nameYear = ExtractYearFromPath(request.FilePath, fileName,
+                        _sportsParser.Parse(fileName).EventYear, null);
                     var newEvent = new Event
                     {
                         Title = eventTitle,
@@ -925,7 +1562,10 @@ public class LibraryImportService
                         LeagueId = request.LeagueId,
                         League = league,
                         Season = request.Season,
-                        EventDate = request.EventDate ?? parsedInfo.AirDate ?? DateTime.UtcNow,
+                        EventDate = request.EventDate ?? parsedInfo.AirDate ??
+                            (nameYear.HasValue
+                                ? new DateTime(nameYear.Value, 1, 1, 0, 0, 0, DateTimeKind.Utc)
+                                : DateTime.UtcNow),
                         FilePath = string.Empty, // Will be set after transfer
                         HasFile = false, // Will be set after transfer
                         FileSize = sourceFileSize,
@@ -1012,9 +1652,10 @@ public class LibraryImportService
                         fileAtDestination.PartName = partName;
                         fileAtDestination.PartNumber = partNumber;
                         fileAtDestination.LastVerified = DateTime.UtcNow;
-                        fileAtDestination.Exists = true;
+                        fileAtDestination.MarkPresent();
                         fileAtDestination.IsIptvRecording = SourcePrecedence.PreserveRecordingOnRescan(
                             isIptvRecording, fileAtDestination.IsIptvRecording, request.FromDownloadClient);
+                        EventFileMediaInfo.Fill(fileAtDestination, parsedInfo);
                         eventFile = fileAtDestination;
                         await RefreshPreviousOwnerAsync(previousOwnerId, newEvent.Id,
                             fileAtDestination, config);
@@ -1037,7 +1678,6 @@ public class LibraryImportService
                             Source = request.Source ?? parsedInfo.Source,
                             ReleaseGroup = request.ReleaseGroup ?? parsedInfo.ReleaseGroup,
                             OriginalTitle = request.OriginalTitle,
-                            Languages = request.Languages ?? new List<string>(),
                             IndexerFlags = request.IndexerFlags,
                             CustomFormatScore = await ImportedFormatScoreAsync(request, newEvent),
                             IsIptvRecording = isIptvRecording,
@@ -1047,11 +1687,14 @@ public class LibraryImportService
                             LastVerified = DateTime.UtcNow,
                             Exists = true
                         };
+                        SetMediaInfo(eventFile, parsedInfo, request);
                         _db.EventFiles.Add(eventFile);
                         eventFile = await SaveImportedFileAsync(eventFile, config);
                     }
 
                     result.Created.Add(destinationPath);
+                    importedSources.Add(new ImportedSource(request.FilePath, destinationPath,
+                        eventFile.EventId, eventFile.PartName));
                     notifyQueue.Add((newEvent, destinationPath,
                         request.Quality ?? _fileParser.BuildQualityString(parsedInfo), eventFile));
                     _logger.LogInformation("Created new event from file: {EventTitle} -> {FilePath} (Part: {PartName})",
@@ -1080,7 +1723,10 @@ public class LibraryImportService
             }
         }
 
-        await _db.SaveChangesAsync();
+        await CompletePendingImportsOfAsync(importedSources);
+        await SaveLeavingRemovedPendingRowsAsync();
+
+        await ReportFileMatchesAsync(matchReports);
 
         // NOTIFICATIONS: manual imports fire the same OnDownload
         // notifications as automatic imports. Previously only the
@@ -1128,6 +1774,159 @@ public class LibraryImportService
     }
 
     /// <summary>
+    /// Complete each pending row of a file that this batch imported. A disk
+    /// scan, the watcher or a rescan can list a file in Activity that the
+    /// user then imports from Library Import. Without this step the row
+    /// stays in the pending list. The row is completed as the accept
+    /// endpoint completes it. A rejected row is already gone, and a row in
+    /// another state is not changed. When a recording choice row is present,
+    /// this method saves all changes under the recording choice gate.
+    /// Otherwise the caller saves.
+    /// </summary>
+    private async Task CompletePendingImportsOfAsync(IReadOnlyCollection<ImportedSource> importedFiles)
+    {
+        if (importedFiles.Count == 0)
+            return;
+        var destinations = new Dictionary<string, ImportedSource>(SourcePathComparer);
+        foreach (var file in importedFiles)
+            destinations[file.Source] = file;
+        var pending = await _db.PendingImports
+            .Where(p => p.Status == PendingImportStatus.Pending)
+            .ToListAsync();
+        var matched = pending.Where(p => destinations.ContainsKey(p.FilePath)).ToList();
+        if (!matched.Any(IsDvrChoiceRow))
+        {
+            foreach (var row in matched)
+                CompletePendingRow(row);
+            return;
+        }
+        // Recording retention and the accept endpoint resolve the same rows
+        // under this gate. Without it, retention can remove a row between the
+        // read above and the save, and the save then fails for the whole batch.
+        await DvrIndexerChoice.EnterGateAsync();
+        try
+        {
+            // Other steps can resolve a disk row while the batch waits for
+            // the gate. So the batch reads each row again.
+            foreach (var row in matched)
+            {
+                var status = await _db.PendingImports.AsNoTracking()
+                    .Where(p => p.Id == row.Id)
+                    .Select(p => (PendingImportStatus?)p.Status)
+                    .FirstOrDefaultAsync();
+                if (status != PendingImportStatus.Pending || DvrIndexerChoice.IsImporting(row.Id))
+                {
+                    _logger.LogInformation("[Import] Pending import {Id} was resolved by another step, so it stays as it is",
+                        row.Id);
+                    continue;
+                }
+                CompletePendingRow(row);
+                await MarkDvrChoiceRecordingImportedAsync(row, destinations[row.FilePath]);
+            }
+            await SaveLeavingRemovedPendingRowsAsync();
+        }
+        finally
+        {
+            DvrIndexerChoice.Gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Save the batch. Another step can remove a non-recording pending row
+    /// after this batch read it. That row stays removed, and the rest of the
+    /// batch saves. Any other conflict fails the save as before.
+    /// </summary>
+    private async Task SaveLeavingRemovedPendingRowsAsync()
+    {
+        while (true)
+        {
+            try
+            {
+                await _db.SaveChangesAsync();
+                return;
+            }
+            // EF Core checks the row count of each update inside the save.
+            // So this catch finds a row removed at any time before the save.
+            // A status change without a delete still gets overwritten.
+            catch (DbUpdateConcurrencyException ex) when (ex.Entries.Count > 0
+                && ex.Entries.All(e => e.Entity is PendingImport row && !IsDvrChoiceRow(row)))
+            {
+                foreach (var entry in ex.Entries)
+                {
+                    _logger.LogInformation("[Import] Pending import {Id} was removed by another step, so it stays removed",
+                        ((PendingImport)entry.Entity).Id);
+                    entry.State = EntityState.Detached;
+                }
+            }
+        }
+    }
+
+    private static bool IsDvrChoiceRow(PendingImport row) =>
+        row.DownloadId.StartsWith("dvr-", StringComparison.Ordinal);
+
+    private void CompletePendingRow(PendingImport row)
+    {
+        row.Status = PendingImportStatus.Completed;
+        row.ResolvedAt = DateTime.UtcNow;
+        row.ErrorMessage = null;
+        _logger.LogInformation("[Import] Completed pending import {Id} because its file was imported: {Path}",
+            row.Id, row.FilePath);
+    }
+
+    /// <summary>
+    /// A "dvr-N" row asks the user to choose between a recording and a
+    /// downloaded file. When the user imports the recording's file here, mark
+    /// the recording imported, as the accept endpoint does. Otherwise the
+    /// recording stays completed, and the next DVR import pass marks it
+    /// failed when a move took its file away. The caller holds the recording
+    /// choice gate and saves.
+    /// </summary>
+    private async Task MarkDvrChoiceRecordingImportedAsync(PendingImport row, ImportedSource file)
+    {
+        if (!row.DownloadId.StartsWith("dvr-", StringComparison.Ordinal)
+            || !int.TryParse(row.DownloadId.AsSpan(4), out var recordingId))
+            return;
+        var recording = await _db.DvrRecordings.FirstOrDefaultAsync(r => r.Id == recordingId);
+        // A recording that has changed since the row was written is not this file.
+        if (recording == null || recording.Status != DvrRecordingStatus.Completed
+            || recording.OutputPath == null || !SourcePathComparer.Equals(recording.OutputPath, row.FilePath))
+            return;
+        // The accept endpoint takes a recording only for its own event and part.
+        // A recording that points at the file of another event would delete
+        // that file when the user deletes the recording with its file.
+        var recordingPart = EventPartDetector.IsFullEvent(recording.PartName) ? null : recording.PartName;
+        var filePart = EventPartDetector.IsFullEvent(file.PartName) ? null : file.PartName;
+        if (recording.EventId != file.EventId
+            || !string.Equals(recordingPart, filePart, StringComparison.OrdinalIgnoreCase))
+        {
+            _logger.LogInformation("[Import] Recording {RecordingId} stays as it is because its file went to another event or part",
+                recording.Id);
+            return;
+        }
+        // A copy or a hardlink keeps the capture in place. The recording then
+        // keeps its own path, so a delete of the recording removes the capture
+        // and not the library file.
+        if (!File.Exists(file.Source))
+            recording.OutputPath = file.Destination;
+        recording.Status = DvrRecordingStatus.Imported;
+        recording.ImportedAt = DateTime.UtcNow;
+        recording.LastUpdated = DateTime.UtcNow;
+        recording.ErrorMessage = null;
+        _logger.LogInformation("[Import] Marked recording {RecordingId} imported because its file was imported: {Path}",
+            recording.Id, file.Destination);
+    }
+
+    /// <summary>A file that a batch imported, and the event and part it went to.</summary>
+    private readonly record struct ImportedSource(string Source, string Destination, int EventId, string? PartName);
+
+    /// <summary>
+    /// Compares source paths. Windows paths ignore case, so a pending row
+    /// can spell the path another way than the import request.
+    /// </summary>
+    internal static StringComparer SourcePathComparer =>
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+    /// <summary>
     /// Transfer file to library folder with proper naming
     /// </summary>
     /// <summary>
@@ -1140,6 +1939,23 @@ public class LibraryImportService
     {
         return _db.EventFiles.Local.FirstOrDefault(f => f.FilePath == path)
             ?? await _db.EventFiles.FirstOrDefaultAsync(f => f.FilePath == path);
+    }
+
+    internal static string? PreviewAudioCodec(ParsedFileInfo parsedInfo) =>
+        parsedInfo.FileAudioCodec ?? MediaInfoNames.AudioCodec(parsedInfo.AudioCodec);
+
+    /// <summary>
+    /// Set the audio codec and language fields of a new row from the probe,
+    /// then apply the languages that the user set in the import editor.
+    /// </summary>
+    internal static void SetMediaInfo(EventFile file, ParsedFileInfo parsedInfo, FileImportRequest request)
+    {
+        EventFileMediaInfo.Set(file, parsedInfo);
+        if (request.Languages != null)
+        {
+            file.Languages = request.Languages;
+            EventFileMediaInfo.MarkUserSet(file);
+        }
     }
 
     /// <summary>
@@ -1167,7 +1983,8 @@ public class LibraryImportService
             winner.PartName = pending.PartName;
             winner.PartNumber = pending.PartNumber;
             winner.LastVerified = DateTime.UtcNow;
-            winner.Exists = true;
+            winner.MarkPresent();
+            EventFileMediaInfo.Fill(winner, pending.MediaProbedAt != null, pending.AudioCodec, pending.Languages);
             await RefreshPreviousOwnerAsync(previousOwnerId, pending.EventId, winner, config);
             await _db.SaveChangesAsync();
 
@@ -1761,6 +2578,7 @@ public class LibraryImportService
     /// </summary>
     /// <summary>The reason an equal copy is left where it is.</summary>
     internal const string EqualCopyRejection = "The event already has a file as good as this one.";
+    internal const string NoComparableFileRejection = "The event holds no file for this part to compare with.";
 
     /// <summary>
     /// The mode an import uses when the caller names none. A hardlink or a
@@ -2175,34 +2993,119 @@ public class LibraryImportService
         return "Fighting";
     }
 
+    /// <summary>
+    /// The one tied event that a signal names, or null. The S/E bonus is
+    /// tried first, then title words that the tied events do not all share.
+    /// </summary>
+    private static Event? BreakTie(List<(Event Event, bool EpisodeNumberBonus)> tied, string searchTitle, string? parsedLocation)
+    {
+        var withBonus = tied.Where(t => t.EpisodeNumberBonus).Select(t => t.Event).ToList();
+        if (withBonus.Count == 1)
+            return withBonus[0];
+
+        var pool = withBonus.Count > 1 ? withBonus : tied.Select(t => t.Event).ToList();
+        var commonWords = pool
+            .Select(e => (IEnumerable<string>)TitleWords(e.Title).ToHashSet(StringComparer.OrdinalIgnoreCase))
+            .Aggregate((left, right) => left.Intersect(right, StringComparer.OrdinalIgnoreCase).ToList())
+            .ToList();
+        var named = pool
+            .Where(e => HasTitleEvidence(searchTitle, e.Title, parsedLocation, e.League?.Name, commonWords))
+            .ToList();
+        return named.Count == 1 ? named[0] : null;
+    }
+
+    // The resolution and source words of the file parser. "CAM" and "TS"
+    // stay out, because "Onboard Cam" and similar titles use them as words.
+    private static readonly System.Text.RegularExpressions.Regex QualityWord = new(
+        @"(?<![A-Za-z0-9])(?:" + MediaFileParser.QualityTokens + "|" +
+        string.Join("|", MediaFileParser.SourceTokens.Split('|').Where(token => token is not ("CAM" or "TS"))) +
+        @")(?![A-Za-z0-9])",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase |
+        System.Text.RegularExpressions.RegexOptions.Compiled,
+        TimeSpan.FromMilliseconds(100));
+
+    /// <summary>
+    /// The parsed title without quality and source words such as "WEBDL"
+    /// and "1080p". They name the copy, never the event.
+    /// </summary>
+    internal static string? WithoutQualityWords(string? title)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+            return title;
+        try
+        {
+            if (!QualityWord.IsMatch(title))
+                return title;
+            var cleaned = QualityWord.Replace(title, " ");
+            // Close the gaps and the separators that the removed words leave.
+            cleaned = System.Text.RegularExpressions.Regex.Replace(cleaned, @"(?:\s*[-.]\s*){2,}|\s{2,}", " ");
+            return cleaned.Trim(' ', '-', '.', '_');
+        }
+        catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
+        {
+            return title;
+        }
+    }
+
+    /// <summary>True when the event's broadcast day or UTC day is the date.</summary>
+    private static bool FallsOn(Event evt, DateTime date) =>
+        (evt.BroadcastDate ?? evt.EventDate).Date == date.Date || evt.EventDate.Date == date.Date;
+
     /// <summary>The lowest confidence a library scan accepts as a match.</summary>
     private const int MatchAcceptanceFloor = 40;
 
     /// <summary>
     /// True when the parsed title is the event title, holds it, or shares a
-    /// word with it. Connector words such as "vs" do not count.
+    /// word with it that tells it from the other candidates. Connector words
+    /// such as "vs" do not count. The words in commonWords, the words of the
+    /// league name and "Grand", "Prix" and "GP" do not count either, because
+    /// every event of the league can share them.
     /// </summary>
-    internal static bool HasTitleEvidence(string searchTitle, string eventTitle, string? parsedLocation = null)
+    internal static bool HasTitleEvidence(string searchTitle, string eventTitle, string? parsedLocation = null,
+        string? leagueName = null, IEnumerable<string>? commonWords = null)
     {
         var normalizedSearch = NormalizeTitle(searchTitle);
         var normalizedEvent = NormalizeTitle(eventTitle);
-        if (string.IsNullOrWhiteSpace(normalizedSearch) || string.IsNullOrWhiteSpace(normalizedEvent))
+        if (string.IsNullOrWhiteSpace(normalizedSearch) || string.IsNullOrWhiteSpace(normalizedEvent) ||
+            HasFightNightNumberMismatch(normalizedSearch, normalizedEvent))
             return false;
-        if (normalizedSearch.Equals(normalizedEvent, StringComparison.OrdinalIgnoreCase) ||
-            (normalizedSearch.Length >= 3 && ContainsTitlePhrase(normalizedEvent, normalizedSearch)) ||
-            (normalizedEvent.Length >= 3 && ContainsTitlePhrase(normalizedSearch, normalizedEvent)))
-        {
+        if (StrongTitleAward(normalizedSearch, normalizedEvent) > 0)
             return true;
-        }
 
-        var searchWords = normalizedSearch.Split(' ', StringSplitOptions.RemoveEmptyEntries)
-            .Where(w => !MatchConnectorWords.Contains(w));
+        var ignored = new HashSet<string>(MatchConnectorWords, StringComparer.OrdinalIgnoreCase) { "grand", "prix", "gp" };
+        if (!string.IsNullOrWhiteSpace(leagueName))
+            ignored.UnionWith(TitleWords(leagueName));
+        if (commonWords != null)
+            ignored.UnionWith(commonWords);
+
+        var searchWords = TitleWords(searchTitle);
         if (!string.IsNullOrEmpty(parsedLocation))
             searchWords = searchWords.Union(parsedLocation.Split(' ', StringSplitOptions.RemoveEmptyEntries), StringComparer.OrdinalIgnoreCase);
-        var eventWords = normalizedEvent.Split(' ', StringSplitOptions.RemoveEmptyEntries)
-            .Where(w => !MatchConnectorWords.Contains(w));
-        return searchWords.Intersect(eventWords, StringComparer.OrdinalIgnoreCase).Any();
+        return searchWords.Where(w => !ignored.Contains(w))
+            .Intersect(TitleWords(eventTitle), StringComparer.OrdinalIgnoreCase).Any();
     }
+
+    private static readonly System.Text.RegularExpressions.Regex FightNightNumber = new(
+        @"\bfight\s+night\s+0*(?<number>\d+)\b",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase |
+        System.Text.RegularExpressions.RegexOptions.Compiled,
+        TimeSpan.FromMilliseconds(100));
+
+    /// <summary>
+    /// True when the file names a numbered Fight Night and the event title
+    /// names another number or no number. Both inputs must be normalized.
+    /// </summary>
+    private static bool HasFightNightNumberMismatch(string normalizedSearch, string normalizedEvent)
+    {
+        var file = FightNightNumber.Match(normalizedSearch);
+        if (!file.Success)
+            return false;
+        var evt = FightNightNumber.Match(normalizedEvent);
+        return !evt.Success || evt.Groups["number"].Value != file.Groups["number"].Value;
+    }
+
+    private static IEnumerable<string> TitleWords(string title) =>
+        NormalizeTitle(title).Split(' ', StringSplitOptions.RemoveEmptyEntries);
 
     /// <summary>
     /// Calculate match confidence between a parsed filename and a database event
@@ -2223,8 +3126,39 @@ public class LibraryImportService
         string? seriesLabel = null,
         IReadOnlyList<int>? roundRaceNumbers = null,
         string? sourceTitle = null,
-        IReadOnlyCollection<Event>? datePeers = null)
+        IReadOnlyCollection<Event>? datePeers = null,
+        bool dateSharedByAnotherCandidate = false) =>
+        CalculateMatchConfidence(searchTitle, eventTitle, organization, evt, parsedDate, parsedYear,
+            parsedRoundNumber, seasonYearEnd, explicitEpisodeNumber, parsedLocation, logger, parsedSport,
+            seriesLabel, roundRaceNumbers, sourceTitle, datePeers, dateSharedByAnotherCandidate, out _);
+
+    /// <summary>
+    /// Same as the other form. It also tells if the S/E number added its
+    /// bonus, so the scan knows if the number chose this event.
+    /// The scan sets dateSharedByAnotherCandidate when another candidate
+    /// falls on the parsed date. Such a date names no single event.
+    /// </summary>
+    internal static int CalculateMatchConfidence(
+        string searchTitle,
+        string eventTitle,
+        string? organization,
+        Event evt,
+        DateTime? parsedDate,
+        int? parsedYear,
+        int? parsedRoundNumber,
+        int? seasonYearEnd,
+        int? explicitEpisodeNumber,
+        string? parsedLocation,
+        ILogger? logger,
+        string? parsedSport,
+        string? seriesLabel,
+        IReadOnlyList<int>? roundRaceNumbers,
+        string? sourceTitle,
+        IReadOnlyCollection<Event>? datePeers,
+        bool dateSharedByAnotherCandidate,
+        out bool episodeNumberBonus)
     {
+        episodeNumberBonus = false;
         int confidence = 0;
 
         // ── SERIES LABEL GATE ───────────────────────────────────────────────────
@@ -2323,6 +3257,18 @@ public class LibraryImportService
             return 0;
         }
 
+        // ── SESSION GATE ────────────────────────────────────────────────────────
+        // A file that names one session of a weekend is never another session
+        // of it. A second copy of a filled session otherwise moves onto a
+        // sibling session, because the filled event is not a candidate.
+        var sessions = SessionsOf(originalTitle, eventTitle, evt);
+        if (NamesAnotherSession(sessions))
+        {
+            logger?.LogDebug("[Match] Session gate: file names '{FileSession}', event '{Event}' is '{EventSession}' - rejecting",
+                sessions.File, eventTitle, sessions.Event);
+            return 0;
+        }
+
         // ── ROUND NUMBER ────────────────────────────────────────────────────────
         // A filename "Round09" is the CHAMPIONSHIP ROUND, which must be compared
         // against the event's own Round field, never its EpisodeNumber. For
@@ -2334,6 +3280,7 @@ public class LibraryImportService
         // far higher), which is exactly how "Round09 Spain Qualifying" matched
         // "Chinese GP Free Practice 1".
         var eventRoundNumber = int.TryParse(evt.Round, out var er) ? er : (int?)null;
+        var roundAgrees = false;
         if (parsedRoundNumber.HasValue && eventRoundNumber.HasValue)
         {
             var hasExactPreseasonDate = eventRoundNumber.Value == 500 &&
@@ -2341,6 +3288,7 @@ public class LibraryImportService
             // Authoritative when the event carries real round data.
             if (eventRoundNumber.Value == parsedRoundNumber.Value || hasExactPreseasonDate)
             {
+                roundAgrees = true;
                 confidence += 50;
                 logger?.LogDebug("[Match] Round {Round} matches event Round for '{Event}'", parsedRoundNumber.Value, eventTitle);
             }
@@ -2364,38 +3312,13 @@ public class LibraryImportService
             }
         }
 
-        // ── EXPLICIT S/E EPISODE NUMBER ─────────────────────────────────────────
-        // Files with S2025E05 in the name — this IS authoritative since it's the
-        // Sportarr season/episode format used in library filenames.
-        if (explicitEpisodeNumber.HasValue && evt.EpisodeNumber.HasValue)
-        {
-            if (evt.EpisodeNumber.Value == explicitEpisodeNumber.Value)
-                confidence += 50;
-            else
-                return 0; // S/E notation is authoritative — wrong event
-        }
-
         // ── YEAR / SEASON CHECK ─────────────────────────────────────────────────
         // CRITICAL: sports events repeat every year. Year mismatch = wrong season.
         if (parsedYear.HasValue)
         {
-            // Broadcaster-branded year — release groups tag NYE late-Eastern
-            // airings with the broadcast year, not the UTC year.
-            var eventYear = (evt.BroadcastDate ?? evt.EventDate).Year;
-            var eventSeasonYear = evt.SeasonNumber ?? (int.TryParse(evt.Season, out var sy) ? sy : (int?)null);
-
-            // Accept if parsedYear matches:
-            // (a) the event's calendar year directly, OR
-            // (b) the start year of the season (e.g. SeasonNumber = 2025 for "2025-2026"), OR
-            // (c) the end year of a season span (e.g. SeasonYearEnd = 2026 for "2025-2026")
-            var yearMatches = eventYear == parsedYear.Value
-                || eventSeasonYear == parsedYear.Value
-                || (seasonYearEnd.HasValue && parsedYear.Value <= seasonYearEnd.Value
-                    && eventSeasonYear.HasValue && parsedYear.Value >= eventSeasonYear.Value)
-                || CricketRugbyReleaseNamePolicy.HasSplitSeasonYearMatch(originalTitle, evt);
-
-            if (!yearMatches)
+            if (!YearFits(parsedYear.Value, seasonYearEnd, originalTitle, evt))
             {
+                var eventYear = (evt.BroadcastDate ?? evt.EventDate).Year;
                 logger?.LogDebug("[Match] Year mismatch: file has {ParsedYear}, event '{Event}' is from {EventYear} (Season: {Season})",
                     parsedYear.Value, eventTitle, eventYear, evt.Season);
                 return 0;
@@ -2434,28 +3357,76 @@ public class LibraryImportService
             }
         }
 
-        // ── TITLE SIMILARITY ────────────────────────────────────────────────────
+        // ── EVENT AGREEMENT ─────────────────────────────────────────────────────
+        // Find the title tier and the location agreement one time.
+        // The S/E block and the title block both use them.
         var normalizedSearch = NormalizeTitle(searchTitle);
         var normalizedEvent = NormalizeTitle(eventTitle);
+        var titleIsDegenerate = string.IsNullOrWhiteSpace(normalizedSearch) || string.IsNullOrWhiteSpace(normalizedEvent);
+        // "Fight Night 86" is one card. An event with another number or no
+        // number gets no credit for the words the two titles share.
+        var fightNightMismatch = !titleIsDegenerate && HasFightNightNumberMismatch(normalizedSearch, normalizedEvent);
+        var strongTitleAward = titleIsDegenerate || fightNightMismatch ? 0 : StrongTitleAward(normalizedSearch, normalizedEvent);
+        var eventWords = normalizedEvent.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Where(w => !MatchConnectorWords.Contains(w)).ToArray();
+        var locationWords = string.IsNullOrEmpty(parsedLocation)
+            ? Array.Empty<string>()
+            : parsedLocation.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var locationAgrees = locationWords.Intersect(eventWords, StringComparer.OrdinalIgnoreCase).Any();
 
+        // ── EXPLICIT S/E EPISODE NUMBER ─────────────────────────────────────────
+        // A file with the id token does not reach this scorer. Any other
+        // file can carry a number that is not this event's: another database
+        // named it, or Sportarr named it without the token. So the number
+        // only supports other agreement. It does not decide alone.
+        // Corroboration is a strong title, the exact date of this event, an
+        // equal round, or a location in the event title. A near date does
+        // not corroborate. A week holds many events, so an equal number near
+        // it is chance.
+        // A round and a location name a weekend, not a session. When the event
+        // names a session, they corroborate only if the file names that session.
+        // Same number with corroboration: add 50.
+        // Same number without corroboration: add nothing. The match is chance.
+        // Different number with corroboration: add nothing. The other signals decide.
+        // Different number without corroboration: subtract 30.
+        // When two or more candidates fall on the file's date, the number
+        // adds and subtracts nothing for any candidate. Such a day holds
+        // many numbers, so an equal one is chance, and a different one does
+        // not tell the events apart.
+        var dateSharedByCandidates = parsedDate.HasValue && dateSharedByAnotherCandidate;
+        if (explicitEpisodeNumber.HasValue && evt.EpisodeNumber.HasValue && !dateSharedByCandidates)
+        {
+            var numberAgrees = evt.EpisodeNumber.Value == explicitEpisodeNumber.Value;
+            var exactDate = dateMatch is { Reject: false, DaysDifference: 0 };
+            var corroborated = strongTitleAward > 0 || exactDate ||
+                ((roundAgrees || locationAgrees) && FileNamesEventSession(sessions));
+            if (numberAgrees && corroborated)
+            {
+                confidence += 50;
+                episodeNumberBonus = true;
+            }
+            else if (!numberAgrees && !corroborated)
+                confidence -= 30;
+        }
+
+        // ── TITLE SIMILARITY ────────────────────────────────────────────────────
         // A degenerate parsed title carries no signal. Without this guard the
         // contains branch below hands EVERY event a 40-point award when the
         // search string is empty (string.Contains("") is true), which put an
         // arbitrary event exactly on the acceptance floor.
-        if (string.IsNullOrWhiteSpace(normalizedSearch) || string.IsNullOrWhiteSpace(normalizedEvent))
+        if (titleIsDegenerate)
         {
             return hasLeagueReleaseIdentity ? Math.Min(100, confidence + 50) : 0;
         }
 
         var hasTitleEvidence = true;
-        if (normalizedSearch.Equals(normalizedEvent, StringComparison.OrdinalIgnoreCase))
+        if (strongTitleAward > 0)
         {
-            confidence += 60;
+            confidence += strongTitleAward;
         }
-        else if ((normalizedSearch.Length >= 3 && ContainsTitlePhrase(normalizedEvent, normalizedSearch)) ||
-                 (normalizedEvent.Length >= 3 && ContainsTitlePhrase(normalizedSearch, normalizedEvent)))
+        else if (fightNightMismatch)
         {
-            confidence += 40;
+            hasTitleEvidence = false;
         }
         else
         {
@@ -2465,13 +3436,10 @@ public class LibraryImportService
             // free similarity against every other two-team event.
             var searchWords = normalizedSearch.Split(' ', StringSplitOptions.RemoveEmptyEntries)
                 .Where(w => !MatchConnectorWords.Contains(w)).ToArray();
-            var eventWords = normalizedEvent.Split(' ', StringSplitOptions.RemoveEmptyEntries)
-                .Where(w => !MatchConnectorWords.Contains(w)).ToArray();
 
             // If we have a parsed location, include it in the word set for matching
-            if (!string.IsNullOrEmpty(parsedLocation))
+            if (locationWords.Length > 0)
             {
-                var locationWords = parsedLocation.Split(' ', StringSplitOptions.RemoveEmptyEntries);
                 searchWords = searchWords.Union(locationWords, StringComparer.OrdinalIgnoreCase).ToArray();
             }
 
@@ -2522,11 +3490,12 @@ public class LibraryImportService
         }
 
         // ── NO IDENTITY ─────────────────────────────────────────────────────────
-        // Year and date are true for every game of the day. A name that shares
+        // Year and date are true for every event of the day. A name that shares
         // no word with the event, names no league or team pair and carries no
-        // round or episode that fits has not identified this event. Keep it
-        // under the acceptance floor.
-        var hasStructuralMatch = explicitEpisodeNumber.HasValue && evt.EpisodeNumber.HasValue ||
+        // round or corroborated episode that fits has not identified this
+        // event. Keep it under the acceptance floor. An equal episode number
+        // without corroboration is chance, so it is not identity.
+        var hasStructuralMatch = episodeNumberBonus ||
             parsedRoundNumber.HasValue && eventRoundNumber.HasValue && eventRoundNumber == parsedRoundNumber;
         if (!hasTitleEvidence && !hasStructuralMatch && !hasLeagueReleaseIdentity &&
             !organizationEstablishesIdentity &&
@@ -2825,15 +3794,129 @@ public class LibraryImportService
         return false;
     }
 
-    private static string NormalizeTitle(string title)
+    /// <summary>
+    /// The motorsport session that the file names and the one the event
+    /// names. Each is null when it names none. An event of another sport
+    /// has no sessions, so both are null for it.
+    /// </summary>
+    private static (string? File, string? Event) SessionsOf(string fileTitle, string eventTitle, Event evt)
     {
-        return title
+        // The detector reads "Practice 2" in any title, whatever the sport.
+        var sport = string.IsNullOrEmpty(evt.Sport) ? evt.League?.Sport : evt.Sport;
+        if (!EventPartDetector.IsMotorsport(sport ?? string.Empty))
+            return (null, null);
+
+        var leagueName = evt.League?.Name;
+        // The identity form reads a Supercars "Race2" as "Race", the way the
+        // league titles its races, so the two sides compare.
+        var eventSession = EventPartDetector.DetectMotorsportSessionIdentity(eventTitle, leagueName, releaseTitle: false);
+        // A league with one event for each Grand Prix names no session for
+        // it. That event is the race, so a session file is not it.
+        if (string.IsNullOrEmpty(eventSession) && EventPartDetector.ReadsUnnamedEventAsRace(leagueName))
+            eventSession = "Race";
+        if (string.IsNullOrEmpty(eventSession))
+            return (null, null);
+
+        // A show about the weekend is never one of its sessions.
+        if (EventPartDetector.NamesNonSessionShow(fileTitle))
+            return (NonSessionShow, eventSession);
+        var fileSession = EventPartDetector.DetectMotorsportSessionIdentity(fileTitle, leagueName, releaseTitle: true);
+        if (string.IsNullOrEmpty(fileSession) && EventPartDetector.NamesTestingSession(fileTitle))
+            fileSession = TestingSession;
+        return (fileSession, eventSession);
+    }
+
+    // Labels for the file side only. No event session has these names, so
+    // the session gate rejects such a file against every event that names
+    // a session.
+    private const string NonSessionShow = "Show";
+    private const string TestingSession = "Testing";
+
+    /// <summary>
+    /// True when the event names no session, or the file names the same one.
+    /// </summary>
+    private static bool FileNamesEventSession((string? File, string? Event) sessions) =>
+        string.IsNullOrEmpty(sessions.Event) ||
+        string.Equals(sessions.Event, sessions.File, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// True when the file names a session and the event is another one.
+    /// The session gate of the scorer rejects such an event.
+    /// </summary>
+    private static bool NamesAnotherSession((string? File, string? Event) sessions) =>
+        !string.IsNullOrEmpty(sessions.File) && !FileNamesEventSession(sessions);
+
+    /// <summary>
+    /// The year rule of the scorer. Sports events repeat every year, so a
+    /// file year that fits none of these is the wrong season:
+    /// the event's calendar year, the start year of its season, a year
+    /// inside the file's season span, or a split cricket or rugby season.
+    /// </summary>
+    private static bool YearFits(int parsedYear, int? seasonYearEnd, string originalTitle, Event evt)
+    {
+        // Release groups tag a late New Year's Eve airing with the
+        // broadcast year, so the broadcast date counts first.
+        var eventYear = (evt.BroadcastDate ?? evt.EventDate).Year;
+        var eventSeasonYear = evt.SeasonNumber ?? (int.TryParse(evt.Season, out var sy) ? sy : (int?)null);
+        return eventYear == parsedYear
+            || eventSeasonYear == parsedYear
+            || (seasonYearEnd.HasValue && parsedYear <= seasonYearEnd.Value
+                && eventSeasonYear.HasValue && parsedYear >= eventSeasonYear.Value)
+            || CricketRugbyReleaseNamePolicy.HasSplitSeasonYearMatch(originalTitle, evt);
+    }
+
+    /// <summary>
+    /// True when the event is in the season that the folder names. This is
+    /// the rule of the folder season filter on the candidate query. An
+    /// event added by hand can have only a season number. An empty Season
+    /// string is no season, the same as null.
+    /// </summary>
+    private static bool InFolderSeason(Event evt, string folderSeason, int? folderSeasonYear) =>
+        evt.Season == folderSeason || (string.IsNullOrEmpty(evt.Season) && evt.SeasonNumber == folderSeasonYear);
+
+    /// <summary>
+    /// Why the file and the event of a match memory hit disagree, or null
+    /// when they agree. The checks are the scorer's own rules for the
+    /// folder season, the year and the motorsport session. Consensus from
+    /// other installs does not override what this file says.
+    /// </summary>
+    private static string? MatchMemoryDisagreement(
+        Event evt, string filename, int? parsedYear, int? seasonYearEnd, string? folderSeason, int? folderSeasonYear)
+    {
+        if (folderSeason != null && !InFolderSeason(evt, folderSeason, folderSeasonYear))
+            return $"the folder names season {folderSeason}";
+        if (parsedYear.HasValue && !YearFits(parsedYear.Value, seasonYearEnd, filename, evt))
+            return $"the file names the year {parsedYear.Value}";
+        if (NamesAnotherSession(SessionsOf(filename, evt.Title, evt)))
+            return "the file names another session";
+        return null;
+    }
+
+    /// <summary>
+    /// The award of the two strong title tiers: 60 for the same title, 40
+    /// when one title holds the other. Zero means a weak title. Both inputs
+    /// must be normalized and not empty.
+    /// </summary>
+    private static int StrongTitleAward(string normalizedSearch, string normalizedEvent)
+    {
+        if (normalizedSearch.Equals(normalizedEvent, StringComparison.OrdinalIgnoreCase))
+            return 60;
+        if ((normalizedSearch.Length >= 3 && ContainsTitlePhrase(normalizedEvent, normalizedSearch)) ||
+            (normalizedEvent.Length >= 3 && ContainsTitlePhrase(normalizedSearch, normalizedEvent)))
+            return 40;
+        return 0;
+    }
+
+    // " - " in a hub title becomes a run of spaces. Collapse each run to one
+    // space, or a parsed title with single spaces can never contain it.
+    internal static string NormalizeTitle(string title)
+    {
+        return string.Join(' ', title
             .Replace(":", " ")
             .Replace("-", " ")
             .Replace(".", " ")
             .Replace("_", " ")
-            .Replace("  ", " ")
-            .Trim();
+            .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
     }
 
     /// <summary>
@@ -2870,15 +3953,29 @@ public class LibraryImportService
     /// Public wrapper: build the destination preview for a specific event + file combination.
     /// Used by the /api/library/preview endpoint so the UI can refresh the preview after manual selection.
     /// </summary>
-    public async Task<string?> BuildDestinationPreviewForEventAsync(int eventId, string originalFileName)
+    public async Task<string?> BuildDestinationPreviewForEventAsync(int eventId, string originalFileName,
+        string? partName = null, int? partNumber = null)
     {
         var evt = await _db.Events.Include(e => e.League).FirstOrDefaultAsync(e => e.Id == eventId);
         if (evt == null) return null;
         var settings = await GetMediaManagementSettingsAsync();
-        return await BuildDestinationPreviewAsync(evt, originalFileName, settings);
+
+        // Apply the same part rules as the import, so the preview shows the
+        // name the import gives the file.
+        var config = await _configService.GetConfigAsync();
+        if (EventPartDetector.IsFullEvent(partName) ||
+            (config.EnableMultiPartEpisodes && !EventPartDetector.UsesParts(config.EnableMultiPartEpisodes, evt)))
+        {
+            partName = null;
+            partNumber = null;
+        }
+        partNumber ??= EventPartDetector.ResolvePartNumber(partName, evt.Sport, evt.Title, evt.League?.Name);
+
+        return await BuildDestinationPreviewAsync(evt, originalFileName, settings, partName, partNumber);
     }
 
-    private async Task<string> BuildDestinationPreviewAsync(Event matchedEvent, string originalFileName, MediaManagementSettings settings)
+    private async Task<string> BuildDestinationPreviewAsync(Event matchedEvent, string originalFileName, MediaManagementSettings settings,
+        string? partName = null, int? partNumber = null)
     {
         var extension = Path.GetExtension(originalFileName);
         var episodeNumber = await _episodeNumberResolver.ResolveAsync(matchedEvent);
@@ -2899,6 +3996,7 @@ public class LibraryImportService
             // regardless of its actual quality, and the empty release
             // group made {Release Group} formats look broken.
             var parsedPreview = _fileParser.Parse(originalFileName);
+            var (partSuffix, partNameSuffix) = FileNamingService.PartTokens(partName, partNumber);
             var tokens = new FileNamingTokens
             {
                 EventTitle = matchedEvent.Title,
@@ -2913,7 +4011,8 @@ public class LibraryImportService
                 Series = matchedEvent.League?.Name ?? matchedEvent.Sport ?? "Unknown",
                 Season = matchedEvent.SeasonNumber?.ToString("0000") ?? matchedEvent.Season ?? brandingDate.Year.ToString(),
                 Episode = episodeNumber.ToString("00"),
-                Part = string.Empty
+                Part = partSuffix,
+                PartName = partNameSuffix
             };
             // Preview-only: no resolved file on disk and no grabbed release at
             // this point, so Size/IndexerFlag conditions can't be evaluated
@@ -3034,7 +4133,24 @@ public class LibraryScanResult
     public List<ImportableFile> UnmatchedFiles { get; set; } = new();
     public List<ImportableFile> AlreadyInLibrary { get; set; } = new();
     public List<string> Errors { get; set; } = new();
+
+    /// <summary>
+    /// League folders whose name fits no league in the library. Each folder
+    /// shows once, with the hub's best suggestion when the scan asked the hub.
+    /// </summary>
+    public List<UnresolvedFolder> UnresolvedFolders { get; set; } = new();
 }
+
+/// <summary>A league folder that fits no league in the library.</summary>
+public sealed record UnresolvedFolder(
+    string Path,
+    string Name,
+    string? SuggestedLeagueExternalId,
+    string? SuggestedLeagueName,
+    string? SuggestedSport,
+    // The hub's event format. It tells a league without teams from a team
+    // league when the sport name does not.
+    string? SuggestedSportFormat);
 
 /// <summary>
 /// A file that can potentially be imported
@@ -3055,15 +4171,15 @@ public class ImportableFile
     /// <summary>Video codec normalized form (x264 / x265 / AV1 / VP9 / MPEG2 / XviD)
     /// — falls back to ffprobe inspection when the filename has no codec token.</summary>
     public string? Codec { get; set; }
-    /// <summary>Audio codec (AAC / AC3 / E-AC-3 / DTS / TrueHD / FLAC / Opus / MP3) —
-    /// from filename or ffprobe.</summary>
+    /// <summary>Audio codec (AAC / AC-3 / E-AC-3 / DTS / TrueHD / FLAC / Opus / MP3).
+    /// The probe value comes first. The filename token is the fallback.</summary>
     public string? AudioCodec { get; set; }
     /// <summary>Release group token from filename's trailing "-GROUP".</summary>
     public string? ReleaseGroup { get; set; }
     /// <summary>The full original filename without extension — preserved verbatim so
     /// the user can re-search the indexer with this exact title later.</summary>
     public string? OriginalTitle { get; set; }
-    /// <summary>Languages detected by ffprobe from audio stream language tags.</summary>
+    /// <summary>English names of the audio track languages that ffprobe read.</summary>
     public List<string> Languages { get; set; } = new();
     public int? MatchedEventId { get; set; }
     public string? MatchedEventTitle { get; set; }
@@ -3074,7 +4190,20 @@ public class ImportableFile
     /// </summary>
     public string? DestinationPreview { get; set; }
     public int? MatchConfidence { get; set; }
+
+    /// <summary>
+    /// True when the match came from match memory. The page sends it back
+    /// with the import, so a served answer does not count as a new report.
+    /// </summary>
+    public bool MatchedByMemory { get; set; }
     public int? ExistingEventId { get; set; }
+
+    /// <summary>The league that the file's league folder names, when one fits.</summary>
+    public int? FolderLeagueId { get; set; }
+    public string? FolderLeagueName { get; set; }
+
+    /// <summary>The league's own season string for the file's season folder.</summary>
+    public string? FolderSeason { get; set; }
 
     /// <summary>
     /// Why the file may not take the place of the file the matched event
@@ -3117,6 +4246,33 @@ public class FileImportRequest
     public bool CreateNew { get; set; }
 
     /// <summary>
+    /// The event that the scan suggested when the user imported the file,
+    /// or null when it had none. The match report compares it with EventId.
+    /// </summary>
+    public int? SuggestedEventId { get; set; }
+
+    /// <summary>
+    /// The user chose the event of this file, so the import reports the
+    /// match as anonymous usage data. Only the server sets this, and only
+    /// for the Library Import page and an accepted pending import. An
+    /// automatic import leaves it false.
+    /// </summary>
+    public bool ReportMatch { get; set; }
+
+    /// <summary>
+    /// The suggestion came from match memory. An import that keeps it sends
+    /// the hub's own answer back, so it is not reported. The page sets this.
+    /// </summary>
+    public bool SuggestedByMemory { get; set; }
+
+    /// <summary>
+    /// Match season paired the file with the event by its place in the list.
+    /// The pair comes from the list order, so the match is not reported, the
+    /// same as a match memory answer that the user kept. The page sets this.
+    /// </summary>
+    public bool PairedBySeasonMatch { get; set; }
+
+    /// <summary>
     /// An automatic import (the file watcher, a rescan, a completed download
     /// Sportarr did not grab): the file may take the place of a file the
     /// event already holds only when it is an upgrade. A manual import leaves
@@ -3124,6 +4280,18 @@ public class FileImportRequest
     /// keeps an indexer file from an IPTV recording.
     /// </summary>
     public bool OnlyIfUpgrade { get; set; }
+
+    /// <summary>
+    /// With OnlyIfUpgrade, a file that is only as good as the held file is
+    /// rejected and the held file stays.
+    /// </summary>
+    public bool RejectEqual { get; set; }
+
+    /// <summary>
+    /// Reject the file when the event holds no file for its part. The caller
+    /// then decides another way.
+    /// </summary>
+    public bool RequireOccupant { get; set; }
 
     /// <summary>
     /// Import anyway: the user chose to let this IPTV recording replace the

@@ -15,6 +15,55 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
     private readonly ILogger<DiskScanService> _logger;
     private const int ScanIntervalMinutes = 720; // Fallback if config can't be read; normally overridden by Config.DiskScanIntervalMinutes
 
+    /// <summary>
+    /// The grace-period delete keeps the records of a root folder with at
+    /// least this many records while more than half of them are missing. A
+    /// share that is down can look the same, and a kept record only waits.
+    /// </summary>
+    internal const int MassPruneMinimumRecords = 10;
+
+    // When each held root folder last got its warning. A held root folder
+    // can stay held for good, so it warns once a day and logs Debug between.
+    private readonly Dictionary<string, DateTime> _heldRootWarned = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The root folders whose records the grace-period delete keeps: those
+    /// with at least MassPruneMinimumRecords records, of which more than half
+    /// are missing. Every missing record counts, also one whose grace period
+    /// still runs, so records that go missing over a few days do not leave in
+    /// turns. The answer comes only from the records, so a restart does not
+    /// change it.
+    /// </summary>
+    internal static Dictionary<string, (int Missing, int Total)> MassPruneRoots(
+        IEnumerable<(string? Path, bool Missing)> records, IEnumerable<string?> rootPaths)
+    {
+        var roots = rootPaths.ToList();
+        return records
+            .Select(r => (Root: RootFolderReachability.RootOf(r.Path, roots), r.Missing))
+            .Where(r => r.Root != null)
+            .GroupBy(r => r.Root!, StringComparer.OrdinalIgnoreCase)
+            .Select(g => (Root: g.Key, Missing: g.Count(r => r.Missing), Total: g.Count()))
+            .Where(g => g.Total >= MassPruneMinimumRecords && g.Missing * 2 > g.Total)
+            .ToDictionary(g => g.Root, g => (g.Missing, g.Total), StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static async Task<Dictionary<string, (int Missing, int Total)>> MassPruneRootsAsync(
+        SportarrDbContext db, IEnumerable<string?> rootPaths, CancellationToken cancellationToken)
+    {
+        var records = await db.EventFiles.AsNoTracking()
+            .Select(ef => new { ef.FilePath, Missing = !ef.Exists })
+            .ToListAsync(cancellationToken);
+        return MassPruneRoots(records.Select(r => ((string?)r.FilePath, r.Missing)), rootPaths);
+    }
+
+    private bool WarnToday(string root, DateTime now)
+    {
+        if (_heldRootWarned.TryGetValue(root, out var last) && now - last < TimeSpan.FromDays(1))
+            return false;
+        _heldRootWarned[root] = now;
+        return true;
+    }
+
     // Semaphore used as an async-friendly trigger. Initialized to 0 so the
     // first WaitAsync inside ExecuteAsync blocks until either the interval
     // timeout elapses or TriggerScanNow() releases the semaphore. Was a
@@ -197,8 +246,7 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
             if (row == null)
                 continue;
             row.FilePath = newPath;
-            row.Exists = true;
-            row.MissingSince = null;
+            row.MarkPresent();
             row.LastVerified = DateTime.UtcNow;
 
             var eventsPointingAtOld = await db.Events
@@ -269,10 +317,12 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
         // really missing or the mount is just down, so we leave their state
         // alone instead of marking them missing. Applied at the root-folder
         // level, mirroring the skip-cleanup-when-folder-missing guard the arr
-        // family uses.
-        var unreachableRoots = (await db.RootFolders.ToListAsync(cancellationToken))
-            .Where(rf => !string.IsNullOrEmpty(rf.Path) && !Directory.Exists(rf.Path))
-            .Select(rf => rf.Path)
+        // family uses. An empty root folder counts too, because a share that is
+        // down leaves its mount point as an empty folder. Marking, stamping,
+        // the probe queue and the grace-period delete all use this one rule.
+        var rootPaths = await db.RootFolders.AsNoTracking().Select(rf => rf.Path).ToListAsync(cancellationToken);
+        var unreachableRoots = rootPaths
+            .Where(path => !string.IsNullOrEmpty(path) && RootFolderReachability.IsRootUnreachable(path))
             .ToList();
         var unreachableRootsLookup = unreachableRoots
             .Select(p => p.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar)
@@ -290,6 +340,16 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
             return unreachableRootsLookup.Any(prefix =>
                 path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
         }
+
+        // Under a root folder whose records the grace-period delete keeps,
+        // the per-file lines go to Debug. That delete logs one warning for
+        // the root.
+        var quietRoots = config.EventFileMissingDeleteAfterDays > 0
+            ? await MassPruneRootsAsync(db, rootPaths, cancellationToken)
+            : new Dictionary<string, (int Missing, int Total)>();
+        LogLevel MissingFileLevel(string? path) =>
+            RootFolderReachability.RootOf(path, rootPaths) is string root && quietRoots.ContainsKey(root)
+                ? LogLevel.Debug : LogLevel.Warning;
 
         var totalMissing = 0;
         var totalFound = 0;
@@ -322,7 +382,7 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
             if ((LibraryPathFilter.IsExcluded(evt.FilePath, config.RecycleBin) && !FileParking.IsParkedPath(evt.FilePath))
                 || !File.Exists(evt.FilePath))
             {
-                _logger.LogWarning("[Disk Scan] Missing file for event '{Title}': {FilePath}", evt.Title, evt.FilePath);
+                _logger.Log(MissingFileLevel(evt.FilePath), "[Disk Scan] Missing file for event '{Title}': {FilePath}", evt.Title, evt.FilePath);
                 missingEventIds.Add(evt.Id);
                 totalMissing++;
             }
@@ -392,7 +452,7 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
                 }
                 else
                 {
-                    _logger.LogWarning("[Disk Scan] File missing: {Path} (Event: {EventTitle})",
+                    _logger.Log(MissingFileLevel(file.FilePath), "[Disk Scan] File missing: {Path} (Event: {EventTitle})",
                         file.FilePath, file.EventTitle);
                     filesToMarkMissing.Add(file.Id);
                     totalMissing++;
@@ -403,6 +463,7 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
                 if (exists) totalVerified++;
             }
         }
+
 
         // Repair moved rows. A row whose other path another row owns stays
         // missing, so two rows never share one file.
@@ -442,6 +503,21 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
                     cancellationToken);
         }
 
+        // Other paths marked files missing without a time before they stamped
+        // one. Start their grace-period clock now, so the API can report it.
+        // A row under an unreachable root waits, because its state is unknown.
+        var unstampedIds = eventFilesToCheck
+            .Where(f => !f.Exists && f.MissingSince == null && !IsUnderUnreachableRoot(f.FilePath))
+            .Select(f => f.Id)
+            .Except(filesToMarkFound)
+            .ToList();
+        if (unstampedIds.Count > 0)
+        {
+            await db.EventFiles
+                .Where(ef => unstampedIds.Contains(ef.Id) && !ef.Exists && ef.MissingSince == null)
+                .ExecuteUpdateAsync(s => s.SetProperty(ef => ef.MissingSince, (DateTime?)now), cancellationToken);
+        }
+
         // Update LastVerified for all existing files (that weren't changed
         // and weren't skipped due to unreachable root)
         var processedIds = new HashSet<int>(filesToMarkMissing.Concat(filesToMarkFound));
@@ -460,6 +536,22 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
                 .ExecuteUpdateAsync(s => s.SetProperty(ef => ef.LastVerified, now), cancellationToken);
         }
 
+        // Files from older imports have no codec or language values. The
+        // backfill probes them one at a time in the background, so this scan
+        // does not wait for the probes.
+        var mediaInfoBackfill = _serviceProvider.GetService<MediaInfoBackfillService>();
+        if (mediaInfoBackfill != null)
+        {
+            try
+            {
+                await mediaInfoBackfill.RequestMissingAsync(db, cancellationToken, IsUnderUnreachableRoot);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "[Disk Scan] Could not queue files for the codec and language probe");
+            }
+        }
+
         // Grace-period hard-delete. Rows that have been continuously missing
         // for longer than Config.EventFileMissingDeleteAfterDays get pruned.
         // 0 = never auto-delete. The grace period covers backup-restore and
@@ -469,8 +561,38 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
         if (graceDays > 0)
         {
             var cutoff = now.AddDays(-graceDays);
-            var staleRemoved = await db.EventFiles
+            // A record under an unreachable root folder stays. Its share can
+            // come back with the file. So do the records of a root folder
+            // where more than half of the records are missing.
+            var pruneHeld = await MassPruneRootsAsync(db, rootPaths, cancellationToken);
+            // A root that lets go warns again when a later hold starts.
+            foreach (var released in _heldRootWarned.Keys.Where(root => !pruneHeld.ContainsKey(root)).ToList())
+                _heldRootWarned.Remove(released);
+            bool IsHeld(string? path) => IsUnderUnreachableRoot(path)
+                || (RootFolderReachability.RootOf(path, rootPaths) is string root && pruneHeld.ContainsKey(root));
+            var stale = await db.EventFiles.AsNoTracking()
                 .Where(ef => !ef.Exists && ef.MissingSince != null && ef.MissingSince <= cutoff)
+                .Select(ef => new { ef.Id, ef.FilePath })
+                .ToListAsync(cancellationToken);
+            foreach (var kept in stale
+                .Where(ef => !IsUnderUnreachableRoot(ef.FilePath))
+                .GroupBy(ef => RootFolderReachability.RootOf(ef.FilePath, rootPaths))
+                .Where(g => g.Key != null && pruneHeld.ContainsKey(g.Key)))
+            {
+                var counts = pruneHeld[kept.Key!];
+                _logger.Log(WarnToday(kept.Key!, now) ? LogLevel.Warning : LogLevel.Debug,
+                    "[Disk Scan] {Missing} of {Total} file records under root folder {Root} are missing, and {Due} of them are past the grace period. Keeping them, because a share that is down looks the same.",
+                    counts.Missing, counts.Total, kept.Key, kept.Count());
+            }
+            var staleIds = stale.Where(ef => !IsHeld(ef.FilePath)).Select(ef => ef.Id).ToList();
+            if (staleIds.Count < stale.Count)
+            {
+                _logger.LogInformation(
+                    "[Disk Scan] Kept {Count} EventFile rows past the grace period, because their root folder is unreachable or more than half of its records are missing",
+                    stale.Count - staleIds.Count);
+            }
+            var staleRemoved = staleIds.Count == 0 ? 0 : await db.EventFiles
+                .Where(ef => staleIds.Contains(ef.Id))
                 .ExecuteDeleteAsync(cancellationToken);
 
             if (staleRemoved > 0)
@@ -486,10 +608,13 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
             // can clear the legacy direct fields without losing recoverable
             // metadata. Done as a single SQL statement so we don't load the
             // whole Events table into memory.
-            var eventsWithLingeringPath = await db.Events
+            var eventsWithLingeringPath = (await db.Events
                 .Where(e => !e.HasFile && e.FilePath != null && !e.Files.Any(f => f.Exists || (f.MissingSince != null && f.MissingSince > cutoff)))
+                .Select(e => new { e.Id, e.FilePath, FilePaths = e.Files.Select(f => f.FilePath).ToList() })
+                .ToListAsync(cancellationToken))
+                .Where(e => !IsHeld(e.FilePath) && !e.FilePaths.Any(IsHeld))
                 .Select(e => e.Id)
-                .ToListAsync(cancellationToken);
+                .ToList();
             if (eventsWithLingeringPath.Count > 0)
             {
                 await db.Events
@@ -583,6 +708,7 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
             return;
 
         var removed = 0;
+        var staleChoices = new List<PendingImport>();
         foreach (var pending in candidates)
         {
             if (File.Exists(pending.FilePath))
@@ -591,6 +717,12 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
             var parentDir = Path.GetDirectoryName(pending.FilePath);
             if (string.IsNullOrEmpty(parentDir) || !Directory.Exists(parentDir))
                 continue; // Containing directory is gone too - the mount may just be down, not the file itself
+
+            if (pending.DownloadId.StartsWith("dvr-", StringComparison.Ordinal))
+            {
+                staleChoices.Add(pending);
+                continue;
+            }
 
             _logger.LogInformation(
                 "[Disk Scan] Removing stale PendingImport {Id} ({Title}) - source file has been missing for over {Days} days: {Path}",
@@ -603,6 +735,46 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
         {
             await db.SaveChangesAsync(cancellationToken);
             _logger.LogInformation("[Disk Scan] Removed {Count} stale pending import(s)", removed);
+        }
+
+        if (staleChoices.Count > 0)
+            await RemoveStaleChoicesAsync(db, staleChoices, config.EventFileMissingDeleteAfterDays, cancellationToken);
+    }
+
+    /// <summary>
+    /// Remove recording choice rows whose recording file is gone. Recording
+    /// retention, the accept endpoint and a Library Import resolve the same
+    /// rows under the recording choice gate, so this step takes it too. The
+    /// disk scan never holds the gate when it calls this.
+    /// </summary>
+    private async Task RemoveStaleChoicesAsync(SportarrDbContext db, IReadOnlyList<PendingImport> choices, int days,
+        CancellationToken cancellationToken)
+    {
+        await DvrIndexerChoice.EnterGateAsync(cancellationToken);
+        try
+        {
+            var removed = 0;
+            foreach (var choice in choices)
+            {
+                // Another step can resolve the row while this one waits for the gate.
+                var status = await db.PendingImports.AsNoTracking()
+                    .Where(p => p.Id == choice.Id)
+                    .Select(p => (PendingImportStatus?)p.Status)
+                    .FirstOrDefaultAsync(cancellationToken);
+                if (status != PendingImportStatus.Pending || DvrIndexerChoice.IsImporting(choice.Id))
+                    continue;
+                _logger.LogInformation(
+                    "[Disk Scan] Removing stale recording choice {Id} ({Title}) - recording file has been missing for over {Days} days: {Path}",
+                    choice.Id, choice.Title, days, choice.FilePath);
+                db.PendingImports.Remove(choice);
+                removed++;
+            }
+            if (removed > 0)
+                await db.SaveChangesAsync(cancellationToken);
+        }
+        finally
+        {
+            DvrIndexerChoice.Gate.Release();
         }
     }
 
@@ -760,12 +932,15 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
         // Exclude paths the user is currently being asked about (open PendingImport
         // rows) so we don't re-add a duplicate row each scan while it's awaiting
         // resolution.
-        var pendingPaths = new HashSet<string>(
-            await db.PendingImports
-                .Select(pi => pi.FilePath)
-                .ToListAsync(cancellationToken),
-            StringComparer.OrdinalIgnoreCase);
-        // Keep confidence-100 choices because the source is not recorded.
+        var pendingRecords = await db.PendingImports
+            .Select(pi => new { pi.FilePath, pi.Status }).ToListAsync(cancellationToken);
+        var pendingPaths = pendingRecords.Where(p => p.Status != PendingImportStatus.Ignored)
+            .Select(p => p.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var ignoredPaths = pendingRecords.Where(p => p.Status == PendingImportStatus.Ignored)
+            .Select(p => DownloadPathSafety.Normalize(p.FilePath)).OfType<string>().ToHashSet(DownloadPathSafety.Comparer);
+        // Keep a row at 100 or above. 101 is the user's pick
+        // (FileMatchSuggestionCollector.UserChoiceConfidence), and 100 is an
+        // exact match. A new guess must replace neither.
         var refreshablePendingByPath = (await db.PendingImports
                 .Where(pi => pi.DownloadClientId == null && pi.Status == PendingImportStatus.Pending &&
                     pi.SuggestionConfidence < 100)
@@ -851,6 +1026,8 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
                         blocklistedPaths.Contains(filePath) || activeRecordingPaths.Contains(filePath))
                         continue;
 
+                    if (ignoredPaths.Count > 0 && DownloadPathSafety.FileAndAncestors(filePath).Any(ignoredPaths.Contains)) continue;
+
                     if (pendingPaths.Contains(filePath))
                     {
                         var pendingRows = refreshablePendingByPath[filePath].ToList();
@@ -867,8 +1044,7 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
                                     var confidence = tokenEventId.HasValue ? 100 : 0;
                                     if (pending.SuggestedEventId == tokenEventId &&
                                         pending.SuggestionConfidence == confidence) continue;
-                                    pending.SuggestedEventId = tokenEventId;
-                                    pending.SuggestionConfidence = confidence;
+                                    FileMatchSuggestionCollector.ApplyAutomaticSuggestion(pending, tokenEventId, confidence);
                                     refreshedCount++;
                                 }
                             }
@@ -965,7 +1141,28 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
         }
 
         if (discoveredCount > 0 || refreshedCount > 0)
+        {
+            // The walk reads the ignored rows once, at the start. An ignore can
+            // finish during the walk. Read the rows again under the lease and
+            // drop new rows for those paths before the save.
+            var coordinator = _serviceProvider.GetRequiredService<DownloadOwnershipCoordinator>();
+            using var processing = await coordinator.EnterAcquisitionAsync(cancellationToken);
+            var ignored = await db.PendingImports.AsNoTracking()
+                .Where(p => p.Status == PendingImportStatus.Ignored)
+                .Select(p => new { p.Id, p.FilePath }).ToListAsync(cancellationToken);
+            var ignoredIds = ignored.Select(p => p.Id).ToHashSet();
+            ignoredPaths = ignored.Select(p => DownloadPathSafety.Normalize(p.FilePath))
+                .OfType<string>().ToHashSet(DownloadPathSafety.Comparer);
+            foreach (var entry in db.ChangeTracker.Entries<PendingImport>()
+                         .Where(e => e.State is EntityState.Added or EntityState.Modified).ToArray())
+            {
+                if (!ignoredIds.Contains(entry.Entity.Id) &&
+                    !DownloadPathSafety.FileAndAncestors(entry.Entity.FilePath).Any(ignoredPaths.Contains)) continue;
+                if (entry.State == EntityState.Added) { entry.State = EntityState.Detached; discoveredCount--; }
+                else { entry.State = EntityState.Unchanged; refreshedCount--; }
+            }
             await db.SaveChangesAsync(cancellationToken);
+        }
 
         if (refreshedCount > 0)
             _logger.LogInformation("[Disk Scan] Refreshed {Count} pending event suggestions", refreshedCount);

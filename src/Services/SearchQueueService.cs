@@ -44,6 +44,12 @@ public class SearchQueueService
     // Completed searches (kept for status, cleaned up automatically by timer)
     private static readonly ConcurrentDictionary<string, SearchQueueItem> _completedSearches = new();
 
+    // Searches this queue still has to finish, by queue id. Each one has a
+    // task row with that id as its CancellationId. The task runner skips
+    // those rows. A search waiting for a slot is in no list above, so this
+    // set is kept apart.
+    private static readonly ConcurrentDictionary<string, byte> _unfinished = new();
+
     // Lock for queue processing
     private static readonly SemaphoreSlim _processingLock = new(1, 1);
 
@@ -160,8 +166,8 @@ public class SearchQueueService
         // event being queued repeatedly, and each entry ran its own search and
         // grabbed again, so one user got the same release sent to SABnzbd three
         // times in ten seconds and was left with folder, folder.1 and folder.2.
-        // Returning the search already in flight matches how Sonarr's command
-        // queue collapses an equivalent command instead of running it twice.
+        // The search already in flight is returned instead. An equal request
+        // joins it and does not run a second time.
         var inFlight = _activeSearches.Values
             .Concat(_pendingQueue)
             .FirstOrDefault(q => q.EventId == eventId
@@ -200,8 +206,18 @@ public class SearchQueueService
             CancellationId = queueItem.Id,
             Message = "Waiting in search queue..."
         };
+        // Claim the row before it exists, so the task runner never sees it unclaimed.
+        _unfinished[queueItem.Id] = 0;
         db.Tasks.Add(task);
-        await db.SaveChangesAsync();
+        try
+        {
+            await db.SaveChangesAsync();
+        }
+        catch
+        {
+            _unfinished.TryRemove(queueItem.Id, out _);
+            throw;
+        }
 
         queueItem.TaskId = task.Id;
         _pendingQueue.Enqueue(queueItem);
@@ -283,8 +299,10 @@ public class SearchQueueService
             item.Status = SearchQueueStatus.Cancelled;
             item.Message = "Queue cleared";
             item.CompletedAt = DateTime.UtcNow;
-            _completedSearches[item.Id] = item;
+            // Close the row first. A Queued row the queue no longer claims
+            // is free for the task runner to run.
             await MarkTaskCancelledAsync(item, "Queue cleared");
+            Finish(item);
             count++;
         }
         _logger.LogInformation("[SEARCH QUEUE] Cleared {Count} pending searches", count);
@@ -357,7 +375,7 @@ public class SearchQueueService
                 if (queueItem.Status == SearchQueueStatus.Cancelled)
                 {
                     queueItem.CompletedAt = DateTime.UtcNow;
-                    _completedSearches[queueItem.Id] = queueItem;
+                    Finish(queueItem);
                     continue;
                 }
 
@@ -403,8 +421,8 @@ public class SearchQueueService
                 {
                     _searchSemaphore.Release();
                     queueItem.CompletedAt = DateTime.UtcNow;
-                    _completedSearches[queueItem.Id] = queueItem;
                     await MarkTaskCancelledAsync(queueItem, queueItem.Message);
+                    Finish(queueItem);
                     continue;
                 }
 
@@ -437,6 +455,39 @@ public class SearchQueueService
             _ = ProcessQueueAsync();
         }
     }
+
+    /// <summary>
+    /// The queue ids of searches this queue has not finished. Their task rows
+    /// belong to this queue, and the task runner must not run them.
+    /// A restart empties the set. Startup then cancels every Queued or Running
+    /// task row (DatabaseInitializer), so no row is left for the runner to take.
+    /// </summary>
+    internal static IReadOnlyCollection<string> UnfinishedSearchIds() => _unfinished.Keys.ToList();
+
+    private static void Finish(SearchQueueItem item)
+    {
+        _completedSearches[item.Id] = item;
+        _unfinished.TryRemove(item.Id, out _);
+    }
+
+    /// <summary>
+    /// The line a finished search shows when it found releases but grabbed none.
+    /// The count is added only when the reason does not give it already.
+    /// </summary>
+    internal static string NotGrabbedMessage(AutomaticSearchResult result) =>
+        result.Message.StartsWith("Found ", StringComparison.Ordinal)
+            ? result.Message
+            : $"Found {result.ReleasesFound} release{(result.ReleasesFound == 1 ? "" : "s")} - {result.Message}";
+
+    /// <summary>
+    /// The task row for a finished search. A search that found releases but
+    /// grabbed none still completed. Its result tells the status bar that
+    /// nothing was grabbed, so it shows neither a success nor a failure.
+    /// </summary>
+    internal static (Models.TaskStatus Status, string? Result) TaskOutcome(SearchQueueItem item) =>
+        item.Status == SearchQueueStatus.Completed
+            ? (Models.TaskStatus.Completed, JsonSerializer.Serialize(new { grabbed = item.Success }))
+            : (Models.TaskStatus.Failed, null);
 
     /// <summary>
     /// Execute a single search.
@@ -494,7 +545,7 @@ public class SearchQueueService
             else if (result.ReleasesFound > 0)
             {
                 queueItem.Status = SearchQueueStatus.Completed;
-                queueItem.Message = $"Found {result.ReleasesFound} releases - {result.Message}";
+                queueItem.Message = NotGrabbedMessage(result);
             }
             else
             {
@@ -508,7 +559,7 @@ public class SearchQueueService
                 var task = await db.Tasks.FindAsync(queueItem.TaskId.Value);
                 if (task != null)
                 {
-                    task.Status = queueItem.Success ? Models.TaskStatus.Completed : Models.TaskStatus.Failed;
+                    (task.Status, task.Result) = TaskOutcome(queueItem);
                     task.Ended = DateTime.UtcNow;
                     task.Duration = task.Ended - task.Started;
                     task.Progress = 100;
@@ -552,7 +603,7 @@ public class SearchQueueService
 
             // Move from active to completed
             _activeSearches.TryRemove(queueItem.Id, out _);
-            _completedSearches[queueItem.Id] = queueItem;
+            Finish(queueItem);
 
             // Release semaphore for next search
             _searchSemaphore.Release();

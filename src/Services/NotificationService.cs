@@ -57,8 +57,10 @@ public class NotificationService : INotificationService
                     await stream.PublishAsync("file", "imported", data.EventId, data.EventExternalId, path: data.File.Path);
                 }
                 break;
-            case NotificationTrigger.OnEventFileDelete:
-            case NotificationTrigger.OnEventFileDeleteForUpgrade:
+            // A league delete has no event to name. Its notifier publishes
+            // one batch of event removals instead of a frame for each file.
+            case NotificationTrigger.OnEventFileDelete when data?.EventId != null:
+            case NotificationTrigger.OnEventFileDeleteForUpgrade when data?.EventId != null:
                 if (data?.DeletedFiles is { Count: > 0 })
                 {
                     foreach (var file in data.DeletedFiles)
@@ -201,6 +203,9 @@ public class NotificationService : INotificationService
                 // accept either so a rename triggers a folder scan instead
                 // of falling back to a full library refresh.
                 var filePath = !string.IsNullOrEmpty(data?.File?.Path) ? data!.File!.Path : data?.SeriesPath;
+                // Jellyfin and Emby scan the path they are given, so they get
+                // a folder that still exists when the sender has one.
+                var existingPath = data?.ExistingScanFolder ?? filePath;
 
                 var success = notification.Implementation switch
                 {
@@ -221,8 +226,8 @@ public class NotificationService : INotificationService
                     "CustomScript" => RunCustomScript(config, title, message, trigger, data),
                     // Media server library refresh notifications
                     "Plex" => await RefreshPlexLibraryAsync(config, filePath),
-                    "Jellyfin" => await RefreshJellyfinLibraryAsync(config, filePath),
-                    "Emby" => await RefreshEmbyLibraryAsync(config, filePath),
+                    "Jellyfin" => await RefreshJellyfinLibraryAsync(config, existingPath),
+                    "Emby" => await RefreshEmbyLibraryAsync(config, existingPath),
                     "Kodi" => await SendKodiAsync(config, title, message, trigger, filePath),
                     _ => false
                 };
@@ -477,6 +482,13 @@ public class NotificationService : INotificationService
     /// </summary>
     private static readonly SemaphoreSlim ScriptConcurrency = new(2, 2);
 
+    /// <summary>
+    /// Most files a custom script gets as separate variables. A league delete
+    /// can remove thousands of files, and the process environment has a size
+    /// limit. SPORTARR_DELETEDFILES_COUNT still gives the full number.
+    /// </summary>
+    internal const int CustomScriptDeletedFileLimit = 100;
+
     private bool RunCustomScript(Dictionary<string, JsonElement> config, string title, string message, NotificationTrigger trigger, NotificationEventData? data)
     {
         var scriptPath = GetConfigString(config, "scriptPath");
@@ -549,7 +561,7 @@ public class NotificationService : INotificationService
     /// Shared by the fire-and-forget notification path and the synchronous
     /// test path so the two can't drift.
     /// </summary>
-    private ProcessStartInfo BuildCustomScriptStartInfo(
+    internal ProcessStartInfo BuildCustomScriptStartInfo(
         Dictionary<string, JsonElement> config,
         string scriptPath,
         string title,
@@ -580,7 +592,7 @@ public class NotificationService : INotificationService
         psi.Environment["SPORTARR_MESSAGE"] = message;
         if (data != null)
         {
-            foreach (var (key, value) in data.ToDictionary())
+            foreach (var (key, value) in data.ToDictionary(CustomScriptDeletedFileLimit))
             {
                 psi.Environment[$"SPORTARR_{key.ToUpperInvariant()}"] = value?.ToString() ?? "";
             }
@@ -1042,7 +1054,7 @@ public class NotificationService : INotificationService
     };
 
     /// <summary>
-    /// Builds the webhook payload, mirroring Sonarr's real webhook shape (WebhookSeries/
+    /// Builds the webhook payload in the nested v3 webhook shape (WebhookSeries/
     /// WebhookRelease/WebhookEpisodeFile/DeletedFiles) rather than a flat field list - direct
     /// feedback from an integration partner who builds against both. Series/Release/EpisodeFile/
     /// DeletedFiles are derived here, once, from NotificationEventData's flat producer-facing
@@ -1103,6 +1115,7 @@ public class NotificationService : INotificationService
                 Title = data.EventTitle ?? "",
                 Path = seriesPath,
                 League = data.League,
+                LeagueId = data.LeagueId,
                 Sport = data.Sport
             };
         }
@@ -1855,7 +1868,7 @@ public class NotificationService : INotificationService
 
     /// <summary>
     /// Kodi Connect: GUI popup + VideoLibrary.Scan/Clean over Kodi's JSON-RPC
-    /// API. Mirrors Sonarr/Radarr's "Connect > Kodi" exactly, including the
+    /// API. It keeps the standard Kodi connect behavior, including the
     /// gotchas: "Always Update" means "don't check if a video is playing
     /// first," not "force a full rescan," and VideoLibrary.Clean has no
     /// path-scoped form in Kodi's API - it always sweeps the whole library.
@@ -1872,9 +1885,9 @@ public class NotificationService : INotificationService
         var (client, baseUrl) = BuildKodiClient(config, host);
         var overallSuccess = true;
 
-        // Sonarr/Radarr never pop the GUI notification for a rename (silent
-        // library update only) - match that so a rename doesn't spam a
-        // notification popup on every renamer run.
+        // A rename does not pop the GUI notification. It runs a silent
+        // library update only, so a renamer run does not spam a
+        // notification popup.
         var notify = trigger != NotificationTrigger.OnRename
             && (!config.TryGetValue("notify", out var nv) || nv.ValueKind != JsonValueKind.False);
         if (notify)

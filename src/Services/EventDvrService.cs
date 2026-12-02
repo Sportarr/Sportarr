@@ -12,7 +12,6 @@ namespace Sportarr.Api.Services;
 /// </summary>
 public class EventDvrService
 {
-    private static readonly SemaphoreSlim PendingChoiceGate = new(1, 1);
     private readonly ILogger<EventDvrService> _logger;
     private readonly SportarrDbContext _db;
     private readonly DvrRecordingService _dvrService;
@@ -25,6 +24,8 @@ public class EventDvrService
     private readonly ConfigService _configService;
     private readonly LibraryImportService _libraryImport;
 
+    private readonly MediaFileParser? _mediaParser;
+
     public EventDvrService(
         ILogger<EventDvrService> logger,
         SportarrDbContext db,
@@ -36,8 +37,10 @@ public class EventDvrService
         EpgSchedulingService epgSchedulingService,
         EventChannelResolverService channelResolver,
         ConfigService configService,
-        LibraryImportService libraryImport)
+        LibraryImportService libraryImport,
+        MediaFileParser? mediaParser = null)
     {
+        _mediaParser = mediaParser;
         _logger = logger;
         _db = db;
         _dvrService = dvrService;
@@ -113,7 +116,14 @@ public class EventDvrService
         // resolver. The rest of the merged order becomes FallbackChannelIds
         // on the recording, so the DVR service can rotate to them when a
         // recording fails partway through.
-        var candidates = await _channelResolver.ResolveAsync(evt.Id);
+        var resolution = await _channelResolver.ResolveDetailedAsync(evt.Id);
+        var candidates = resolution.Candidates;
+
+        // A team can be mapped to a per-event slot channel. When the slot
+        // names another match today, it must not record this event.
+        teamChannels = teamChannels
+            .Where(c => !resolution.ForeignEventChannelIds.Contains(c.Id))
+            .ToList();
 
         IptvChannel? channel = null;
         if (teamChannels.Count > 0)
@@ -122,7 +132,7 @@ public class EventDvrService
             // another channel. A guide listing is evidence. A team mapping
             // is a standing preference that can be wrong for one game.
             var knownBad = await KnownBadChannelIdsAsync(candidates
-                .Where(c => c.Source == TeamChannelSelection.GuideMatchSource)
+                .Where(TeamChannelSelection.IsEvidence)
                 .Select(c => c.ChannelId));
             var primaryId = TeamChannelSelection.PickPrimaryChannelId(teamChannels, candidates, knownBad);
             channel = teamChannels.FirstOrDefault(c => c.Id == primaryId)
@@ -137,10 +147,18 @@ public class EventDvrService
         }
         else if (candidates.Count > 0)
         {
-            // Use the resolver's recommendation as primary.
+            // Evidence comes first, as on the manual path. The first guide or
+            // per-event match that is not known to be dead wins. Otherwise the
+            // resolver's top candidate is used.
+            var knownBad = await KnownBadChannelIdsAsync(candidates
+                .Where(TeamChannelSelection.IsEvidence)
+                .Select(c => c.ChannelId));
+            var pickId = candidates
+                .FirstOrDefault(c => TeamChannelSelection.IsEvidence(c) && !knownBad.Contains(c.ChannelId))?.ChannelId
+                ?? candidates[0].ChannelId;
             channel = await _db.IptvChannels
                 .Include(c => c.Source)
-                .FirstOrDefaultAsync(c => c.Id == candidates[0].ChannelId);
+                .FirstOrDefaultAsync(c => c.Id == pickId);
         }
 
         // Team channels by rank come first, then the resolver candidates.
@@ -150,13 +168,17 @@ public class EventDvrService
         // didn't return anything (e.g., league has no broadcast string,
         // no EPG match, no scored mappings) — these still produce a
         // recording, just without fallback candidates.
+        // A league channel that is a slot named for another match today is
+        // skipped here too.
         if (channel == null)
         {
-            channel = await _autoMappingService.GetBestChannelForLeagueAsync(evt.LeagueId.Value);
+            channel = await _autoMappingService.GetBestChannelForLeagueAsync(
+                evt.LeagueId.Value, resolution.ForeignEventChannelIds);
         }
         if (channel == null)
         {
-            channel = await _iptvService.GetPreferredChannelForLeagueAsync(evt.LeagueId.Value);
+            channel = await _iptvService.GetPreferredChannelForLeagueAsync(
+                evt.LeagueId.Value, resolution.ForeignEventChannelIds);
         }
 
         if (channel == null)
@@ -389,6 +411,8 @@ public class EventDvrService
         }
     }
 
+    private EventChannelPicker? _statusPicker;
+
     /// <summary>
     /// Get DVR status for an event.
     /// </summary>
@@ -414,8 +438,11 @@ public class EventDvrService
 
         if (evt.LeagueId.HasValue)
         {
-            var channel = await _iptvService.GetPreferredChannelForEventAsync(
-                evt.HomeTeamId, evt.AwayTeamId, evt.LeagueId.Value);
+            // The picker is kept for the scope, so a status for many events
+            // parses the channel names once.
+            _statusPicker ??= new EventChannelPicker(
+                _db, _iptvService, _channelResolver, (await _configService.GetConfigAsync()).TimeZone);
+            var channel = await _statusPicker.PickAsync(evt);
             hasChannelMapping = channel != null;
             mappedChannelName = channel?.Name;
         }
@@ -495,7 +522,34 @@ public class EventDvrService
     /// <summary>
     /// Import a completed DVR recording as an event file.
     /// </summary>
-    public async Task<bool> ImportCompletedRecordingAsync(int recordingId, bool bulkSweep = false)
+    public async Task<bool> ImportCompletedRecordingAsync(int recordingId, bool bulkSweep = false) =>
+        await ImportCompletedRecordingWithOutcomeAsync(recordingId, bulkSweep) == RecordingImportOutcome.Imported;
+
+    /// <summary>
+    /// Import a completed DVR recording and say why it did not import when
+    /// another caller works on it now.
+    /// </summary>
+    public async Task<RecordingImportOutcome> ImportCompletedRecordingWithOutcomeAsync(int recordingId,
+        bool bulkSweep = false)
+    {
+        // Another sweep or the retention prune can work on this recording now.
+        // The claim keeps them apart for the whole import, also while the
+        // KeepBetter import runs without the gate.
+        using var claim = DvrIndexerChoice.TryClaimRecording(recordingId);
+        if (claim == null)
+        {
+            _logger.LogDebug("[EventDVR] Recording {RecordingId} is in use. The next sweep tries again", recordingId);
+            return RecordingImportOutcome.InUse;
+        }
+        return await ImportClaimedRecordingAsync(recordingId)
+            ? RecordingImportOutcome.Imported
+            : RecordingImportOutcome.NotImported;
+    }
+
+    /// <summary>
+    /// The import itself. The caller holds the recording claim.
+    /// </summary>
+    private async Task<bool> ImportClaimedRecordingAsync(int recordingId)
     {
         var recording = await _db.DvrRecordings
             .Include(r => r.Event)
@@ -545,7 +599,7 @@ public class EventDvrService
 
             pathOwner.Source = "IPTV";
             pathOwner.IsIptvRecording = true;
-            pathOwner.Exists = true;
+            pathOwner.MarkPresent();
             pathOwner.LastVerified = DateTime.UtcNow;
             pathOwner.Size = new FileInfo(recording.OutputPath).Length;
             var configForLinkedFile = await _configService.GetConfigAsync();
@@ -590,7 +644,10 @@ public class EventDvrService
             var existsOnDisk = File.Exists(file.FilePath);
             if (file.Exists == existsOnDisk)
                 continue;
-            file.Exists = existsOnDisk;
+            if (existsOnDisk)
+                file.MarkPresent();
+            else
+                file.MarkMissing();
             file.LastVerified = DateTime.UtcNow;
             refreshed = true;
         }
@@ -633,33 +690,59 @@ public class EventDvrService
         var config = await _configService.GetConfigAsync();
         if (indexerFile != null)
         {
-            await PendingChoiceGate.WaitAsync();
+            // An overlapping import can decide this recording first. The gate
+            // and the checks below make sure only one decision is made.
+            await DvrIndexerChoice.EnterGateAsync();
             try
             {
-                if (!await _db.PendingImports.AnyAsync(pending => pending.DownloadId == pendingDownloadId))
+                if (!await RecordingStillUndecidedAsync(recording.Id, pendingDownloadId))
+                    return false;
+
+                // Without the downloaded file on disk the recording is the only
+                // copy, so only the user decides.
+                var downloadedOnDisk = await DvrIndexerChoice.DownloadedFileOnDiskAsync(_db, recording.EventId,
+                    recording.PartName);
+                if (downloadedOnDisk && SourcePrecedence.Compare(config, incomingIsIptvRecording: true,
+                        existingIsIptvRecording: false) == SourcePrecedence.Verdict.ExistingWins)
                 {
-                    _db.PendingImports.Add(new PendingImport
-                    {
-                        DownloadId = pendingDownloadId,
-                        Title = Path.GetFileName(recording.OutputPath),
-                        FilePath = recording.OutputPath,
-                        Size = new FileInfo(recording.OutputPath).Length,
-                        Quality = recording.Quality,
-                        QualityScore = recording.QualityScore ?? 0,
-                        SuggestedEventId = recording.EventId,
-                        SuggestedPart = recording.PartName,
-                        SuggestionConfidence = 100,
-                        Protocol = "DVR",
-                        ErrorMessage = $"Downloaded file{(indexerFile.Exists ? "" : " (missing from disk)")}: {indexerFile.Quality ?? "Unknown"} (quality {indexerFile.QualityScore}, score {indexerFile.CustomFormatScore}). Recording: {recording.Quality ?? "Unknown"} (quality {recording.QualityScore ?? 0}, score {recording.CustomFormatScore ?? 0}). Choose which file to keep."
-                    });
+                    recording.Status = DvrRecordingStatus.Ignored;
+                    recording.ErrorMessage = SourcePrecedence.IptvRecordingRejection;
+                    recording.LastUpdated = DateTime.UtcNow;
                     await _db.SaveChangesAsync();
+                    _logger.LogInformation("[EventDVR] Recording {RecordingId} is ignored because a downloaded file holds its part and source precedence is on", recordingId);
+                    return false;
                 }
+                if (!downloadedOnDisk || !DvrIndexerChoice.KeepsBetterFile(config))
+                {
+                    await AddRecordingChoiceAsync(recording, indexerFile, pendingDownloadId);
+                    return false;
+                }
+                // The import can take long, so it runs without the gate.
+                // The recording claim stays in place.
             }
             finally
             {
-                PendingChoiceGate.Release();
+                DvrIndexerChoice.Gate.Release();
             }
-            _logger.LogInformation("[EventDVR] Recording {RecordingId} awaits a manual choice because an indexer file already covers its part", recordingId);
+
+            // No file to compare, or an import error, opens the choice.
+            // Only a real rejection settles the recording.
+            var kept = await ImportRecordingIntoLibraryAsync(recording,
+                string.IsNullOrWhiteSpace(recording.ImportMode) ? "move" : null,
+                settleRejection: true, rejectEqual: true, requireOccupant: true);
+            if (kept != null)
+                return kept.Value;
+
+            await DvrIndexerChoice.EnterGateAsync();
+            try
+            {
+                if (await RecordingStillUndecidedAsync(recording.Id, pendingDownloadId))
+                    await AddRecordingChoiceAsync(recording, indexerFile, pendingDownloadId);
+            }
+            finally
+            {
+                DvrIndexerChoice.Gate.Release();
+            }
             return false;
         }
 
@@ -668,14 +751,17 @@ public class EventDvrService
         // one it stays where the recorder wrote it and only the path is
         // registered, which is what every recording did before the mode
         // existed.
+        var usableIndexerFile = indexerFiles.Any(file => file.Exists);
         if (!string.IsNullOrWhiteSpace(recording.ImportMode))
         {
-            return await ImportRecordingIntoLibraryAsync(recording);
+            // A rejection against a downloaded file on disk is final. Without
+            // this the next sweep tries the same import again.
+            return await ImportRecordingIntoLibraryAsync(recording, settleRejection: usableIndexerFile,
+                rejectEqual: laterIndexerFile) == true;
         }
 
         if (laterIndexerFile)
         {
-            var usableIndexerFile = indexerFiles.Any(file => file.Exists);
             if (usableIndexerFile && SourcePrecedence.Compare(config, incomingIsIptvRecording: true,
                     existingIsIptvRecording: false) == SourcePrecedence.Verdict.ExistingWins)
             {
@@ -685,7 +771,8 @@ public class EventDvrService
                 await _db.SaveChangesAsync();
                 return false;
             }
-            return await ImportRecordingIntoLibraryAsync(recording, "move", settleRejection: usableIndexerFile);
+            return await ImportRecordingIntoLibraryAsync(recording, "move", settleRejection: usableIndexerFile,
+                rejectEqual: true) == true;
         }
 
         if (recording.Method == DvrRecordingMethod.Catchup)
@@ -709,6 +796,7 @@ public class EventDvrService
             Source = "IPTV",
             IsIptvRecording = true,
             Codec = recording.VideoCodec,
+            AudioCodec = MediaInfoNames.AudioCodec(recording.AudioCodec),
             PartName = recording.PartName,
             PartNumber = EventPartDetector.ResolvePartNumber(
                 recording.PartName, recording.Event.Sport, recording.Event.Title,
@@ -718,6 +806,15 @@ public class EventDvrService
             Exists = true,
             OriginalTitle = $"DVR Recording - {recording.Channel?.Name ?? "Unknown"}"
         };
+        // Record the audio tracks of the file, as the other imports do. The
+        // recorder's own audio codec is the fallback.
+        if (_mediaParser != null && !string.IsNullOrEmpty(recording.OutputPath))
+        {
+            var parsedMedia = await _mediaParser.ParseWithInspectionAsync(
+                Path.GetFileName(recording.OutputPath), recording.OutputPath);
+            EventFileMediaInfo.Set(eventFile, parsedMedia);
+            eventFile.AudioCodec ??= MediaInfoNames.AudioCodec(recording.AudioCodec);
+        }
 
         _db.EventFiles.Add(eventFile);
 
@@ -754,13 +851,50 @@ public class EventDvrService
     }
 
     /// <summary>
+    /// The recording has no choice row and is still Completed. The caller
+    /// holds <see cref="DvrIndexerChoice.Gate"/>.
+    /// </summary>
+    private async Task<bool> RecordingStillUndecidedAsync(int recordingId, string pendingDownloadId) =>
+        !await _db.PendingImports.AnyAsync(pending => pending.DownloadId == pendingDownloadId) &&
+        await _db.DvrRecordings.AsNoTracking().AnyAsync(r =>
+            r.Id == recordingId && r.Status == DvrRecordingStatus.Completed);
+
+    /// <summary>
+    /// Open the choice between the recording and the downloaded file. The
+    /// caller holds <see cref="DvrIndexerChoice.Gate"/>.
+    /// </summary>
+    private async Task AddRecordingChoiceAsync(DvrRecording recording, EventFile indexerFile, string pendingDownloadId)
+    {
+        _db.PendingImports.Add(new PendingImport
+        {
+            DownloadId = pendingDownloadId,
+            Title = Path.GetFileName(recording.OutputPath),
+            FilePath = recording.OutputPath!,
+            Size = new FileInfo(recording.OutputPath!).Length,
+            Quality = recording.Quality,
+            QualityScore = recording.QualityScore ?? 0,
+            SuggestedEventId = recording.EventId,
+            SuggestedPart = recording.PartName,
+            SuggestionConfidence = 100,
+            Protocol = "DVR",
+            ErrorMessage = $"Downloaded file{(indexerFile.Exists ? "" : " (missing from disk)")}: {indexerFile.Quality ?? "Unknown"} (quality {indexerFile.QualityScore}, score {indexerFile.CustomFormatScore}). Recording: {recording.Quality ?? "Unknown"} (quality {recording.QualityScore ?? 0}, score {recording.CustomFormatScore ?? 0}). Choose which file to keep."
+        });
+        await _db.SaveChangesAsync();
+        _logger.LogInformation("[EventDVR] Recording {RecordingId} awaits a manual choice because an indexer file already covers its part", recording.Id);
+    }
+
+    /// <summary>
     /// Place a finished recording in the library with the mode the user chose
     /// when they scheduled it. The library import owns the destination folder,
     /// the file name and the transfer, so the recording ends up organised the
     /// same way a downloaded release does.
     /// </summary>
-    private async Task<bool> ImportRecordingIntoLibraryAsync(DvrRecording recording, string? modeOverride = null,
-        bool settleRejection = false)
+    /// <returns>
+    /// True when the recording is imported. False when it is not. Null when
+    /// requireOccupant is set and the event holds no file to compare it with.
+    /// </returns>
+    private async Task<bool?> ImportRecordingIntoLibraryAsync(DvrRecording recording, string? modeOverride = null,
+        bool settleRejection = false, bool rejectEqual = false, bool requireOccupant = false)
     {
         var result = await _libraryImport.ImportFilesAsync(new List<FileImportRequest>
         {
@@ -774,9 +908,22 @@ public class EventDvrService
                 // A recording replaces what the event holds only with an upgrade;
                 // a rejected recording stays in the DVR folder with the reason logged.
                 OnlyIfUpgrade = true,
+                // A tie keeps the downloaded file the event already holds.
+                RejectEqual = rejectEqual,
+                RequireOccupant = requireOccupant,
                 IsIptvRecording = true,
             }
         });
+
+        if (requireOccupant && result.Imported.Count + result.Created.Count == 0 &&
+            (result.Rejected.Count == 0 ||
+             result.Rejected.Any(r => r.Reason == LibraryImportService.NoComparableFileRejection)))
+        {
+            if (result.Errors.Count > 0)
+                _logger.LogWarning("[EventDVR] Recording {RecordingId} was not compared: {Reason}",
+                    recording.Id, string.Join("; ", result.Errors));
+            return null;
+        }
 
         if (result.Imported.Count + result.Created.Count == 0)
         {
@@ -1056,4 +1203,15 @@ public class EventDvrRecordingInfo
     public string? OutputPath { get; set; }
     public long? FileSize { get; set; }
     public string? ErrorMessage { get; set; }
+}
+
+/// <summary>
+/// The result of a request to import a completed recording.
+/// </summary>
+public enum RecordingImportOutcome
+{
+    Imported,
+    NotImported,
+    /// <summary>Another sweep, import or the retention prune works on the recording now.</summary>
+    InUse,
 }

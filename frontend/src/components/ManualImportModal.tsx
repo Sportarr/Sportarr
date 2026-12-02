@@ -136,8 +136,8 @@ const EVENT_SYNC_POLL_MS = 3000;
 const EVENT_SYNC_MAX_ATTEMPTS = 20;
 
 // Drop fields the user didn't fill in so the import endpoint doesn't apply
-// blank string overrides over good parser values. Languages is treated
-// specially: an empty array is a valid "no languages" state and gets sent.
+// blank string overrides over good parser values. An empty language list
+// goes out only when the user cleared it.
 function stripEmptyOverrides(v: FileMetadataEditorValues) {
   const out: Record<string, unknown> = {};
   const setIfNonEmpty = (key: keyof FileMetadataEditorValues) => {
@@ -154,7 +154,9 @@ function stripEmptyOverrides(v: FileMetadataEditorValues) {
   setIfNonEmpty('indexerFlags');
   setIfNonEmpty('partName');
   if (typeof v.partNumber === 'number') out.partNumber = v.partNumber;
-  if (Array.isArray(v.languages) && v.languages.length > 0) out.languages = v.languages;
+  // A list the user cleared goes out empty, so the server keeps it empty.
+  if (v.languagesEdited) out.languages = v.languages ?? [];
+  else if (Array.isArray(v.languages) && v.languages.length > 0) out.languages = v.languages;
   return out;
 }
 
@@ -733,7 +735,7 @@ export default function ManualImportModal({ pendingImport, onClose, onSuccess, i
                     </div>
                     <div className="text-right">
                       <span className={`text-sm font-bold ${getConfidenceColor(pendingImport.suggestionConfidence)}`}>
-                        {pendingImport.suggestionConfidence}%
+                        {Math.min(pendingImport.suggestionConfidence, 100)}%
                       </span>
                       <div className="text-xs text-gray-500">confidence</div>
                     </div>

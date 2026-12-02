@@ -101,9 +101,27 @@ public class Config
 
     // Update
     public string Branch { get; set; } = "main";
+    // The Automatic Updates tick on the settings page. It is off until the
+    // user ticks it. Sportarr finds the update method itself.
+    public bool AutomaticUpdates { get; set; } = false;
+
+    // v4.1.12 and earlier wrote this tick. It did nothing, so it must not
+    // start updates now. Old files keep loading with it. Do not read it.
+    [Obsolete("Use AutomaticUpdates. The old tick did nothing and must not start updates.")]
     public bool UpdateAutomatically { get; set; } = false;
-    public string UpdateMechanism { get; set; } = "Docker"; // BuiltIn, Script, External, Docker, Apt
-    public string UpdateScriptPath { get; set; } = ""; // Path to custom update script
+
+    // A custom update script. Only config.xml sets these two. The script
+    // runs only when UpdateMechanism is Script and the path is set. Older
+    // versions kept the path after the user picked another mechanism. That
+    // leftover does nothing. Sportarr reads no other UpdateMechanism value.
+    // See UpdateMechanisms.ScriptPathFor.
+    public string UpdateMechanism { get; set; } = "";
+    public string UpdateScriptPath { get; set; } = "";
+
+    // Automatic updates keep this state, so that each new version is tried once.
+    public string AutoUpdateLastVersion { get; set; } = "";
+    public DateTime AutoUpdateLastAttemptUtc { get; set; } = DateTime.MinValue;
+    public bool AutoUpdateLastSucceeded { get; set; } = false;
 
     // UI
     public string FirstDayOfWeek { get; set; } = "Sunday";
@@ -213,7 +231,7 @@ public class Config
     public bool EnableEventRetention { get; set; } = false;
     public int EventRetentionDays { get; set; } = 30;
 
-    // Queue Threshold Settings (Huntarr-style)
+    // Queue Threshold Settings
     // Pause searching when download queue exceeds threshold to prevent overloading
     public int MaxDownloadQueueSize { get; set; } = -1; // -1 = no limit, otherwise pause when queue exceeds this
 
@@ -228,7 +246,7 @@ public class Config
     // now BacklogSearchIntervalMinutes (hardcoded default 6h). Field retained so
     // existing config.xml files don't blow up on deserialization; do not read.
     [Obsolete("Use BacklogSearchIntervalMinutes. Field exists only for backwards compatibility.")]
-    public int SearchSleepDuration { get; set; } = 900; // seconds between search cycles (default 15 minutes, Huntarr pattern)
+    public int SearchSleepDuration { get; set; } = 900; // seconds between search cycles (default 15 minutes)
 
     // RSS Sync Settings.
     // RSS Sync pulls the latest releases from indexer RSS feeds and matches against monitored events locally.
@@ -316,17 +334,27 @@ public class Config
     public int DvrMaxReconnectAttempts { get; set; } = 5; // Maximum reconnection attempts
     public int DvrReconnectDelaySeconds { get; set; } = 5; // Delay between reconnection attempts
     public int DvrReadTimeoutSeconds { get; set; } = 0; // Seconds ffmpeg waits for stream data before giving up. 0 (the default) sets no ffmpeg-level timeout, the DVR watchdog's two-minute rule alone applies, which is the long-standing behavior
-    public bool DvrLoopDetectionEnabled { get; set; } = true; // Fail over when a live stream keeps replaying the same short clip
+    public bool DvrLoopDetectionEnabled { get; set; } = true; // Fail over when a live stream keeps replaying the same clip
     public int StalledDownloadTimeoutMinutes { get; set; } = 60; // Fail, blocklist, and re-search torrents with no progress for this long (0 = never)
     public string DownloadPropersAndRepacks { get; set; } = "preferAndUpgrade"; // preferAndUpgrade | doNotUpgrade | doNotPrefer
     public bool DvrOvertimeGuardEnabled { get; set; } = true; // Keep recording past the scheduled end while livescore says the event is still in progress
     public int DvrOvertimeMaxExtensionMinutes { get; set; } = 120; // Ceiling on total overtime extension per recording (0 = disabled)
     public bool DvrEarlyFinishGuardEnabled { get; set; } = false;
     public int DvrEarlyFinishBufferMinutes { get; set; } = 5;
+    public bool DvrMotorsportSeriesTimingEnabled { get; set; } = true; // Let both guards read motorsport live status from series timing sources (ESPN for F1 and IndyCar)
     public bool DvrReresolveChannelsEnabled { get; set; } = true; // Move a scheduled recording to a better channel when new EPG data arrives
     public int DvrReresolveLockMinutes { get; set; } = 45; // Stop changing the channel this many minutes before the recording starts
     public int DvrReresolveMinImprovement { get; set; } = 10; // Confidence points a rival channel must beat the current one by
+    public bool DvrRefreshChannelsBeforeRecordings { get; set; } = true; // Sync playlists and the guide shortly before a live recording, then re-resolve its channel
     public bool DvrReplaceRecordingsWithIndexerReleases { get; set; } = false; // Source precedence: an indexer release replaces an IPTV recording whatever its quality
+
+    /// <summary>
+    /// What happens when a recording finishes for a part that already has a
+    /// downloaded file. "Ask" (default) opens a choice. "KeepBetter" keeps
+    /// the better file under the quality profile. A tie keeps the
+    /// downloaded file.
+    /// </summary>
+    public string DvrIndexerConflictPolicy { get; set; } = "Ask";
 
     /// <summary>
     /// What happens when scheduling a new recording would push an

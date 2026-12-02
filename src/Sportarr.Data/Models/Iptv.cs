@@ -618,7 +618,13 @@ public class ChannelLeagueMapping
     public bool IsManual { get; set; }
 
     /// <summary>
-    /// A negative priority marks an exclusion: the admin said this channel
+    /// True when the user chose this row as the league's preferred channel.
+    /// Update Preferred does not replace a preferred channel with this flag.
+    /// </summary>
+    public bool PreferredSetByUser { get; set; }
+
+    /// <summary>
+    /// A negative priority marks an exclusion: the user said this channel
     /// does NOT carry this league.
     ///
     /// Deleting the row outright did not survive, because the auto-mapper
@@ -690,6 +696,13 @@ public class DvrRecording
     /// Scheduled end time
     /// </summary>
     public DateTime ScheduledEnd { get; set; }
+
+    /// <summary>
+    /// Scheduled end before the first extension. Null when nothing extended
+    /// the end. The extension cap counts from this time, so the cap stays
+    /// in force after a restart and on a fallback copy of the recording.
+    /// </summary>
+    public DateTime? OriginalScheduledEnd { get; set; }
 
     /// <summary>
     /// Minutes to start recording before scheduled time
@@ -1172,6 +1185,13 @@ public class MapChannelToLeaguesRequest
     public int ChannelId { get; set; }
     public List<int> LeagueIds { get; set; } = new();
     public int? PreferredLeagueId { get; set; }
+
+    /// <summary>
+    /// The leagues the form showed as mapped when it opened. An unticked
+    /// league from this list becomes an exclusion. Other rows stay as they
+    /// are. When the list is missing, unticked rows are deleted, as before.
+    /// </summary>
+    public List<int>? LoadedLeagueIds { get; set; }
 }
 
 /// <summary>

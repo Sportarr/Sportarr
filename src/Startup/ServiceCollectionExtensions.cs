@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Http;
 using Polly;
@@ -11,6 +12,7 @@ using Sportarr.Api.Data;
 using Sportarr.Api.Health;
 using Sportarr.Api.Middleware;
 using Sportarr.Api.Services;
+using Sportarr.Api.Services.MotorsportLive;
 using Sportarr.Api.Services.Interfaces;
 using Sportarr.Api.Validators;
 using System.Net.Http;
@@ -111,6 +113,28 @@ public static class ServiceCollectionExtensions
                 client.DefaultRequestHeaders.UserAgent.ParseAdd($"Sportarr/{Sportarr.Api.Version.GetFullVersion()}");
             });
 
+        // Live status from motorsport timing sources (the series' own, or ESPN). A
+        // server can send gzip without a request for it, so every encoding
+        // is accepted and decoded. The timeout is short because the DVR
+        // scheduler waits for the answer.
+        services.AddHttpClient(MotorsportTimingFetcher.HttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+            {
+                PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+                PooledConnectionIdleTimeout = TimeSpan.FromMinutes(1),
+                ConnectTimeout = TimeSpan.FromSeconds(4),
+                AutomaticDecompression = System.Net.DecompressionMethods.All,
+                ConnectCallback = MotorsportTimingConnect.Ipv4FirstAsync
+            })
+            .ConfigureHttpClient(client =>
+            {
+                client.Timeout = TimeSpan.FromSeconds(10);
+                // The largest page, the MotoGP season calendar, is about 1 MB.
+                client.MaxResponseContentBufferSize = 5 * 1024 * 1024;
+                client.DefaultRequestHeaders.UserAgent.ParseAdd(
+                    $"Sportarr/{Sportarr.Api.Version.GetFullVersion()} (+https://github.com/Sportarr/Sportarr)");
+            });
+
         // Torrent-file resolution: redirects are validated by hand (to
         // catch cross-scheme magnet: redirects), so auto-redirect is OFF.
         services.AddHttpClient("TorrentResolver")
@@ -133,8 +157,21 @@ public static class ServiceCollectionExtensions
             })
             .ConfigureHttpClient(client => client.Timeout = TimeSpan.FromSeconds(60));
 
+        // Downloads a release package for the built-in update. A package is
+        // large, so the timeout is long.
+        // With the loopback test source in use, the handler follows no redirect.
+        services.AddHttpClient(InstallUpdateService.DownloadHttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(() => LatestReleaseClient.CreateHandler(LatestReleaseClient.OverrideInUse))
+            .ConfigureHttpClient(client =>
+            {
+                client.Timeout = TimeSpan.FromMinutes(30);
+                client.DefaultRequestHeaders.UserAgent.ParseAdd(InstallUpdateService.DownloadUserAgent);
+            });
+
+        // The update check uses this client too. With the loopback test
+        // source in use, its handler follows no redirect.
         services.AddHttpClient("TrashGuides")
-            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler())
+            .ConfigurePrimaryHttpMessageHandler(() => LatestReleaseClient.CreateHandler(LatestReleaseClient.OverrideInUse))
             .ConfigureHttpClient(client =>
             {
                 client.Timeout = TimeSpan.FromSeconds(30);
@@ -428,6 +465,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<IndexerSearchService>();
         services.AddScoped<ReleaseMatchingService>();
         services.AddSingleton<ReleaseMatchScorer>();
+        services.AddScoped<ReleaseVerdictService>();
         services.AddScoped<ReleaseCacheService>();
         services.AddSingleton<SearchQueueService>();
         services.AddSingleton<SearchResultCache>();
@@ -447,6 +485,7 @@ public static class ServiceCollectionExtensions
 
     public static IServiceCollection AddSportarrFileServices(this IServiceCollection services)
     {
+        // The background send of an accepted pending import keeps these after the request scope ends. They must hold no scoped state.
         services.AddScoped<MediaFileParser>();
         services.AddScoped<MediaFileInspector>();
         // Singleton: the watcher and the importer run in different scopes and
@@ -459,6 +498,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<EventPartDetector>();
         services.AddScoped<FileFormatManager>();
         services.AddScoped<FileImportService>();
+        services.AddScoped<ReleaseChoiceReporter>();
         services.AddScoped<ImportMatchingService>();
         services.AddScoped<LibraryImportService>();
         services.AddScoped<ImportListService>();
@@ -490,6 +530,12 @@ public static class ServiceCollectionExtensions
         services.AddScoped<DvrRecordingService>();
         services.AddScoped<DvrAssignmentService>();
         services.AddSingleton<DvrEarlyFinishGuard>();
+        services.AddSingleton<MotorsportTimingFetcher>();
+        services.AddSingleton<IMotorsportLiveProvider, MotoGpLiveProvider>();
+        services.AddSingleton<IMotorsportLiveProvider, WorldSbkLiveProvider>();
+        services.AddSingleton<IMotorsportLiveProvider, EspnRacingLiveProvider>();
+        services.AddSingleton<IMotorsportLiveProvider, BritishSuperbikeLiveProvider>();
+        services.AddSingleton<IMotorsportLiveStatusService, MotorsportLiveStatusService>();
         services.AddScoped<EventDvrService>();
         services.AddScoped<DvrQualityScoreCalculator>();
         services.AddScoped<XmltvParserService>();
@@ -509,9 +555,12 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<TaskService>();
         services.AddSingleton<ITaskService>(sp => sp.GetRequiredService<TaskService>());
         services.AddHostedService<TaskQueueRecoveryService>();
+        services.AddHostedService<DvrChoiceRecoveryService>();
 
         services.AddSingleton<DiskScanService>();
         services.AddHostedService(sp => sp.GetRequiredService<DiskScanService>());
+        services.AddSingleton<MediaInfoBackfillService>();
+        services.AddHostedService(sp => sp.GetRequiredService<MediaInfoBackfillService>());
 
         services.AddSingleton<TrashSyncBackgroundService>();
         services.AddHostedService(sp => sp.GetRequiredService<TrashSyncBackgroundService>());
@@ -559,6 +608,11 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<DvrChannelReresolveService>();
         services.AddHostedService(sp => sp.GetRequiredService<DvrChannelReresolveService>());
 
+        // Syncs playlists and the guide shortly before a live recording, then
+        // re-resolves its channel.
+        services.AddScoped<IPreRecordingRefreshActions, PreRecordingRefreshActions>();
+        services.AddHostedService<DvrPreRecordingRefreshService>();
+
         // Downloads finished events from the provider's catchup/timeshift
         // archive (Method=Catchup rows) - the post-air counterpart to the
         // live scheduler above. Method ported from timeshifter by
@@ -581,6 +635,20 @@ public static class ServiceCollectionExtensions
         // notifications; previously checks only ran when the UI asked.
         services.AddSingleton<HealthCheckMonitorService>();
         services.AddHostedService(sp => sp.GetRequiredService<HealthCheckMonitorService>());
+
+        // Updates. The health monitor pass runs the update script or the
+        // built-in update when automatic updates are on.
+        services.TryAddSingleton(TimeProvider.System);
+        services.AddSingleton<UpdateCheckService>();
+        services.AddSingleton<ReleaseListCache>();
+        services.AddSingleton<IUpdateScriptRunner, ProcessUpdateScriptRunner>();
+        services.AddSingleton<UpdateScriptService>();
+        services.AddSingleton<IUpdateEnvironment, SystemUpdateEnvironment>();
+        services.AddSingleton<IUpdaterLauncher, ProcessUpdaterLauncher>();
+        services.AddSingleton<IUpdateSafety, UpdateSafety>();
+        services.AddSingleton<InstallUpdateService>();
+        services.AddSingleton<IUpdateMethodSource>(sp => sp.GetRequiredService<InstallUpdateService>());
+        services.AddSingleton<AutomaticUpdateService>();
 
         // Periodic sync of enabled import lists (previously manual-only).
         services.AddSingleton<ImportListSyncService>();

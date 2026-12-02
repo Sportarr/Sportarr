@@ -8,13 +8,30 @@ namespace Sportarr.Api.Services;
 /// using ffprobe (bundled with ffmpeg, present in the Docker image).
 ///
 /// Sits as the third tier of the parser pipeline: regex (filename) -> extension
-/// hint -> THIS, the actual file-binary inspection. Mirrors Sonarr's MediaInfo
-/// augmenter, scaled down to the fields Sportarr actually consumes.
+/// hint -> THIS, the actual file-binary inspection. It reads only the
+/// fields Sportarr actually consumes.
 /// </summary>
 public class MediaFileInspector
 {
     private readonly ILogger<MediaFileInspector> _logger;
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(15);
+
+    // A missing ffprobe gives the same error for every file. One warning is enough.
+    private static int _missingBinaryWarned;
+
+    // File.Exists cannot be cancelled. On a hung mount each check holds a
+    // thread until the mount answers, so only a few checks run at once.
+    private static readonly SemaphoreSlim ExistsGate = new(4, 4);
+    internal const int TimeoutsBeforeCoolDown = 3;
+    internal static readonly TimeSpan CoolDown = TimeSpan.FromMinutes(2);
+    private static int _consecutiveTimeouts;
+    private static long _coolDownUntilTicks;
+
+    /// <summary>
+    /// How the last InspectAsync call on this instance ended. The backfill
+    /// reads it to stop when ffprobe is missing or a mount hangs.
+    /// </summary>
+    public virtual MediaProbeOutcome LastOutcome { get; private set; }
 
     public MediaFileInspector(ILogger<MediaFileInspector> logger)
     {
@@ -25,10 +42,26 @@ public class MediaFileInspector
     /// Inspect a file with ffprobe. Returns null when ffprobe is unavailable,
     /// the path doesn't exist, or the binary couldn't be parsed. Never throws —
     /// callers treat null as "no augmentation, fall back to filename parsing".
+    /// Tests override it to give a probe result without ffprobe.
     /// </summary>
-    public async Task<MediaFileInspection?> InspectAsync(string filePath, CancellationToken cancellationToken = default)
+    public virtual async Task<MediaFileInspection?> InspectAsync(string filePath, CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
+        LastOutcome = MediaProbeOutcome.Unreadable;
+        if (string.IsNullOrEmpty(filePath))
+            return null;
+
+        // After repeated timeouts the mount is taken as hung for a while.
+        // Each check then fails at once, so no more threads wait on it.
+        if (DateTime.UtcNow.Ticks < Interlocked.Read(ref _coolDownUntilTicks))
+        {
+            LastOutcome = MediaProbeOutcome.TimedOut;
+            return null;
+        }
+
+        var exists = await FileExistsWithTimeoutAsync(filePath, cancellationToken);
+        if (exists == null)
+            return null;
+        if (exists == false)
         {
             _logger.LogDebug("[MediaInfo] Skipping inspect: path does not exist '{Path}'", filePath);
             return null;
@@ -71,7 +104,14 @@ public class MediaFileInspector
             catch (OperationCanceledException)
             {
                 try { process.Kill(entireProcessTree: true); } catch { /* best effort */ }
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    // The caller stopped. That says nothing about the mount.
+                    LastOutcome = MediaProbeOutcome.Unreadable;
+                    return null;
+                }
                 _logger.LogWarning("[MediaInfo] ffprobe timed out after {Seconds}s for '{Path}'", ProbeTimeout.TotalSeconds, filePath);
+                NoteTimeout();
                 return null;
             }
 
@@ -83,12 +123,18 @@ public class MediaFileInspector
             }
 
             var stdout = await stdoutTask;
-            return ParseProbeJson(stdout, filePath);
+            Interlocked.Exchange(ref _consecutiveTimeouts, 0);
+            var parsed = ParseProbeJson(stdout, filePath);
+            if (parsed != null) LastOutcome = MediaProbeOutcome.Read;
+            return parsed;
         }
         catch (System.ComponentModel.Win32Exception ex)
         {
-            // ffprobe binary missing on PATH — log once at warn, then debug
-            _logger.LogWarning("[MediaInfo] ffprobe not available on PATH ({Msg}). File metadata inspection disabled.", ex.Message);
+            LastOutcome = MediaProbeOutcome.BinaryMissing;
+            if (Interlocked.Exchange(ref _missingBinaryWarned, 1) == 0)
+                _logger.LogWarning("[MediaInfo] ffprobe not available on PATH ({Msg}). File metadata inspection disabled.", ex.Message);
+            else
+                _logger.LogDebug("[MediaInfo] ffprobe not available on PATH ({Msg})", ex.Message);
             return null;
         }
         catch (Exception ex)
@@ -98,7 +144,65 @@ public class MediaFileInspector
         }
     }
 
-    private MediaFileInspection? ParseProbeJson(string json, string filePath)
+    /// <summary>
+    /// File.Exists under the probe timeout. Returns null when the check timed
+    /// out or the caller stopped. The probe uses the same rule: a timeout
+    /// counts toward the cool-down, a caller stop does not.
+    /// </summary>
+    private async Task<bool?> FileExistsWithTimeoutAsync(string filePath, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (!await ExistsGate.WaitAsync(ProbeTimeout, cancellationToken))
+            {
+                _logger.LogWarning("[MediaInfo] Every file check slot is busy. A mount may be hung. Skipping '{Path}'", filePath);
+                NoteTimeout();
+                return null;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            LastOutcome = MediaProbeOutcome.Unreadable;
+            return null;
+        }
+
+        // The slot is given back when the check ends, not when the wait
+        // ends, so a hung check keeps its slot.
+        var check = Task.Run(() =>
+        {
+            try { return File.Exists(filePath); }
+            finally { ExistsGate.Release(); }
+        });
+        try
+        {
+            var exists = await check.WaitAsync(ProbeTimeout, cancellationToken);
+            Interlocked.Exchange(ref _consecutiveTimeouts, 0);
+            return exists;
+        }
+        catch (TimeoutException)
+        {
+            _logger.LogWarning("[MediaInfo] The file check timed out after {Seconds}s for '{Path}'", ProbeTimeout.TotalSeconds, filePath);
+            NoteTimeout();
+            return null;
+        }
+        catch (OperationCanceledException)
+        {
+            LastOutcome = MediaProbeOutcome.Unreadable;
+            return null;
+        }
+    }
+
+    private void NoteTimeout()
+    {
+        LastOutcome = MediaProbeOutcome.TimedOut;
+        if (Interlocked.Increment(ref _consecutiveTimeouts) < TimeoutsBeforeCoolDown) return;
+        Interlocked.Exchange(ref _consecutiveTimeouts, 0);
+        Interlocked.Exchange(ref _coolDownUntilTicks, DateTime.UtcNow.Add(CoolDown).Ticks);
+        _logger.LogWarning("[MediaInfo] {Count} file checks in a row timed out. Skipping file checks for {Minutes} minutes.",
+            TimeoutsBeforeCoolDown, CoolDown.TotalMinutes);
+    }
+
+    internal MediaFileInspection? ParseProbeJson(string json, string filePath)
     {
         if (string.IsNullOrWhiteSpace(json)) return null;
 
@@ -178,6 +282,10 @@ public class MediaFileInspector
                 }
             }
 
+            // This name goes to the file record. The tokens below are for
+            // file names, so they keep their old form.
+            var fileAudioCodec = Sportarr.Api.Helpers.MediaInfoNames.AudioCodec(audioCodec);
+
             // Map ffprobe codec_name to Sportarr's verbose codec form
             videoCodec = NormalizeVideoCodec(videoCodec);
             audioCodec = NormalizeAudioCodec(audioCodec);
@@ -199,7 +307,8 @@ public class MediaFileInspector
                 Source = source,
                 VideoCodec = videoCodec,
                 AudioCodec = audioCodec,
-                Languages = languages,
+                FileAudioCodec = fileAudioCodec,
+                Languages = Sportarr.Api.Helpers.MediaInfoNames.LanguageNames(languages),
                 SportarrId = sportarrId,
                 Duration = duration
             };
@@ -296,6 +405,21 @@ public class MediaFileInspector
     }
 }
 
+/// <summary>How one probe ended.</summary>
+public enum MediaProbeOutcome
+{
+    /// <summary>No probe ran.</summary>
+    None = 0,
+    /// <summary>ffprobe read the file.</summary>
+    Read,
+    /// <summary>The file is missing, or ffprobe could not read it.</summary>
+    Unreadable,
+    /// <summary>ffprobe did not finish in time.</summary>
+    TimedOut,
+    /// <summary>ffprobe is not installed.</summary>
+    BinaryMissing,
+}
+
 public class MediaFileInspection
 {
     public required string FilePath { get; set; }
@@ -305,6 +429,12 @@ public class MediaFileInspection
     public string? Source { get; set; }
     public string? VideoCodec { get; set; }
     public string? AudioCodec { get; set; }
+
+    /// <summary>The audio codec in the names that the file record keeps,
+    /// such as "AAC" or "AC-3". AudioCodec above is the file naming token.</summary>
+    public string? FileAudioCodec { get; set; }
+
+    /// <summary>English names of the audio track languages, such as "English".</summary>
     public List<string> Languages { get; set; } = new();
 
     /// <summary>Media duration read from ffprobe's format.duration, or null

@@ -4,12 +4,14 @@ using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using FluentAssertions;
+using Moq;
 using Sportarr.Api.Data;
 using Sportarr.Api.Models;
 using Sportarr.Api.Services;
 
 namespace Sportarr.Api.Tests.Services;
 
+[Collection(DvrChoiceStateCollection.Name)]
 public class DvrCompletedOutputNamingTests
 {
     [Fact]
@@ -136,6 +138,31 @@ public class DvrCompletedOutputNamingTests
         {
             File.Delete(ffprobePath);
         }
+    }
+
+    [Fact]
+    public async Task CompletedImport_StoresTheProbedCodecsAndLanguages()
+    {
+        await using var fixture = await NamingFixture.CreateAsync();
+        fixture.Recording.OutputPath = fixture.CreateRecordingFile("Fixture - HDTV-1080p.DVR.ts");
+        fixture.Recording.VideoCodec = "h264";
+        fixture.Recording.AudioCodec = "aac";
+        await fixture.Db.SaveChangesAsync();
+        var inspector = new Moq.Mock<MediaFileInspector>(Moq.Mock.Of<Microsoft.Extensions.Logging.ILogger<MediaFileInspector>>());
+        inspector.Setup(i => i.InspectAsync(Moq.It.IsAny<string>(), Moq.It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string path, CancellationToken _) =>
+                new MediaFileInspector(NullLogger<MediaFileInspector>.Instance).ParseProbeJson(FileMediaInfoTests.H264AacEnglishProbe, path));
+        var parser = new MediaFileParser(NullLogger<MediaFileParser>.Instance, inspector.Object);
+
+        var imported = await fixture.CreateEventDvrService(mediaParser: parser).ImportCompletedRecordingAsync(fixture.Recording.Id);
+
+        imported.Should().BeTrue();
+        var file = await fixture.Db.EventFiles.AsNoTracking().SingleAsync();
+        file.Codec.Should().Be("h264", "a recording stores the codec of the recorder, as before");
+        EventFileResponse.FromEventFile(file).Codec.Should().Be("H.264");
+        file.AudioCodec.Should().Be("AAC");
+        file.Languages.Should().Equal("English");
+        file.MediaProbedAt.Should().NotBeNull();
     }
 
     /// <summary>
@@ -596,6 +623,35 @@ public class DvrCompletedOutputNamingTests
         Sportarr.Api.Helpers.LibraryPathFilter.IsExcluded(recording.OutputPath).Should().BeTrue();
     }
 
+    [Fact]
+    public async Task AStreamDropAfterAFinishRequestCompletesTheRecording()
+    {
+        await using var fixture = await NamingFixture.CreateAsync();
+        var path = Path.Combine(fixture.Directory, ".Finish fixture - HDTV-1080p.DVR.ts");
+        await File.WriteAllBytesAsync(path, new byte[2 * 1024 * 1024]);
+        // The finish requests are static in the service. A unique id keeps
+        // this row apart from the rows of other tests.
+        fixture.Db.DvrRecordings.Add(new DvrRecording
+        {
+            Id = 44300, EventId = fixture.Recording.EventId, ChannelId = fixture.Recording.ChannelId,
+            Title = "Finish fixture", Status = DvrRecordingStatus.Recording, Method = DvrRecordingMethod.Live,
+            OutputPath = path, ScheduledStart = DateTime.UtcNow.AddMinutes(-10),
+            ActualStart = DateTime.UtcNow.AddMinutes(-10), ScheduledEnd = DateTime.UtcNow.AddHours(1),
+            PostPadding = 0, Quality = "HDTV-1080p"
+        });
+        await fixture.Db.SaveChangesAsync();
+        Assert.Equal(DvrEndChangeOutcome.Changed, (await fixture.Service.FinishRecordingAsync(44300, 10, "test")).Outcome);
+
+        await fixture.Service.HandleRecorderExitAsync(44300, 1, "stream ended");
+
+        fixture.Db.ChangeTracker.Clear();
+        var recording = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == 44300);
+        recording.Status.Should().Be(DvrRecordingStatus.Completed);
+        recording.OutputPath.Should().NotContain(".sportarr-dvr-recovery");
+        File.Exists(recording.OutputPath).Should().BeTrue();
+        (await fixture.Db.DvrRecordings.CountAsync()).Should().Be(2, "a completed recording does not rotate to a fallback");
+    }
+
     private sealed class NamingFixture : IAsyncDisposable
     {
         private readonly SqliteConnection _connection;
@@ -637,7 +693,7 @@ public class DvrCompletedOutputNamingTests
                 new DbContextOptionsBuilder<SportarrDbContext>().UseSqlite(_connection).Options);
         }
 
-        public EventDvrService CreateEventDvrService(ReleaseEvaluator? releaseEvaluator = null)
+        public EventDvrService CreateEventDvrService(ReleaseEvaluator? releaseEvaluator = null, MediaFileParser? mediaParser = null)
         {
             return new EventDvrService(
                 NullLogger<EventDvrService>.Instance,
@@ -650,7 +706,8 @@ public class DvrCompletedOutputNamingTests
                 null!,
                 null!,
                 GetConfig(),
-                null!);
+                null!,
+                mediaParser);
         }
 
         public ConfigService CreateConfigService() => GetConfig();

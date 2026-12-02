@@ -27,9 +27,10 @@ app.MapGet("/api/config", async (ConfigService configService) =>
 });
 
 // API: Settings Management (using config.xml)
-app.MapGet("/api/settings", async (ConfigService configService, SportarrDbContext db, ILogger<Program> logger) =>
+app.MapGet("/api/settings", async (ConfigService configService, SportarrDbContext db, IUpdateMethodSource updateMethods, ILogger<Program> logger) =>
 {
     var config = await configService.GetConfigAsync();
+    var updateMethod = updateMethods.Describe(config);
     var dbMediaSettings = await db.MediaManagementSettings.FirstOrDefaultAsync();
 
     // Debug logging to diagnose folder settings load issue
@@ -175,9 +176,13 @@ app.MapGet("/api/settings", async (ConfigService configService, SportarrDbContex
         UpdateSettings = System.Text.Json.JsonSerializer.Serialize(new UpdateSettings
         {
             Branch = config.Branch.ToLower(),
-            Automatic = config.UpdateAutomatically,
-            Mechanism = config.UpdateMechanism.ToLower(),
-            ScriptPath = config.UpdateScriptPath
+            // Only the new tick. The old UpdateAutomatically did nothing.
+            AutomaticUpdates = config.AutomaticUpdates,
+            // Sportarr finds the method. The page only shows it.
+            Mechanism = updateMethod.Mechanism.ToLowerInvariant(),
+            AutomaticAvailable = updateMethod.AutomaticAvailable,
+            AutomaticUnavailableReason = updateMethod.AutomaticUnavailableReason,
+            ScriptPath = updateMethod.ScriptPath
         }, jsonOptions),
 
         UISettings = System.Text.Json.JsonSerializer.Serialize(new UISettings
@@ -208,7 +213,7 @@ app.MapGet("/api/settings", async (ConfigService configService, SportarrDbContex
         RedownloadFailedFromInteractiveSearch = config.RedownloadFailedFromInteractiveSearch,
         StalledDownloadTimeoutMinutes = config.StalledDownloadTimeoutMinutes,
 
-        // Search Queue Management (Huntarr-style)
+        // Search Queue Management (pause searches at a queue threshold)
         MaxDownloadQueueSize = config.MaxDownloadQueueSize,
         SearchSleepDuration = config.SearchSleepDuration,
 
@@ -509,9 +514,12 @@ app.MapPut("/api/settings", async (AppSettings updatedSettings, ConfigService co
         if (updateSettingsObj != null)
         {
             config.Branch = updateSettingsObj.Branch;
-            config.UpdateAutomatically = updateSettingsObj.Automatic;
-            config.UpdateMechanism = updateSettingsObj.Mechanism;
-            config.UpdateScriptPath = updateSettingsObj.ScriptPath;
+            // A block without the new field, as from a v4.1.12 page, keeps
+            // the stored tick.
+            if (updateSettingsObj.AutomaticUpdates is bool automaticUpdates)
+                config.AutomaticUpdates = automaticUpdates;
+            // The method is not a setting, and only config.xml sets the
+            // script. A save ignores both.
         }
 
         if (uiSettings != null)
@@ -579,7 +587,7 @@ app.MapPut("/api/settings", async (AppSettings updatedSettings, ConfigService co
         config.RedownloadFailedFromInteractiveSearch = updatedSettings.RedownloadFailedFromInteractiveSearch;
         config.StalledDownloadTimeoutMinutes = Math.Clamp(updatedSettings.StalledDownloadTimeoutMinutes, 0, 1440);
 
-        // Search Queue Management (Huntarr-style)
+        // Search Queue Management (pause searches at a queue threshold)
         config.MaxDownloadQueueSize = updatedSettings.MaxDownloadQueueSize;
         config.SearchSleepDuration = updatedSettings.SearchSleepDuration;
 

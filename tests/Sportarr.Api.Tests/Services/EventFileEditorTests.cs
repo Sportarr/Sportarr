@@ -145,7 +145,8 @@ public class EventFileEditorTests
         response.Id.Should().Be(1);
         response.EventId.Should().Be(100);
         response.Quality.Should().Be("WEBDL-1080p");
-        response.Codec.Should().Be("x264");
+        // The response gives one name for each codec. "x264" reads as "H.264".
+        response.Codec.Should().Be("H.264");
         response.ReleaseGroup.Should().Be("OLDGROUP");
         response.Languages.Should().Equal("English");
         response.IndexerFlags.Should().Be("Internal");

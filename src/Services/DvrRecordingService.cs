@@ -2,9 +2,11 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
 using Sportarr.Api.Data;
 using Sportarr.Api.Helpers;
 using Sportarr.Api.Models;
+using Sportarr.Api.Services.MotorsportLive;
 
 namespace Sportarr.Api.Services;
 
@@ -30,9 +32,62 @@ public class DvrRecordingService
     // writing the same output file.
     private static readonly ConcurrentDictionary<int, byte> _startsInFlight = new();
 
-    // Scoped scheduler calls share the extension budget. Restarting resets it.
-    private static readonly ConcurrentDictionary<int, int> _overtimeExtensions = new();
     private const int OvertimeStepMinutes = 10;
+
+    // Time limit for one series timing lookup in the early finish checks.
+    private static readonly TimeSpan SeriesTimingBudget = TimeSpan.FromSeconds(5);
+
+    // Time limit for one series timing lookup at the scheduled end. A cold
+    // MotoGP lookup reads the calendar and then the event page, each with a
+    // 4 second limit. A shorter limit would stop a live race.
+    private static readonly TimeSpan OvertimeSeriesTimingBudget = TimeSpan.FromSeconds(9);
+
+    // Time limit for all series timing checks in one scheduler pass. It is
+    // separate from the livescore checks.
+    private static readonly TimeSpan SeriesTimingTickBudget = TimeSpan.FromSeconds(10);
+
+    // Time limit for all series timing lookups at the scheduled end in one
+    // scheduler pass. The scheduler makes a new instance for each pass. Two
+    // cold lookups fit. Hanging sources then delay the other stops of the
+    // pass by this limit at most. Only the time in the lookups counts,
+    // because a stop can take minutes.
+    private static readonly TimeSpan OvertimeSeriesTimingPassBudget = TimeSpan.FromSeconds(18);
+
+    // A lookup with less time than this cannot finish, so it is not started.
+    private static readonly TimeSpan OvertimeSeriesTimingMinimum = TimeSpan.FromMilliseconds(100);
+
+    internal TimeSpan OvertimeSeriesLookupLimit { get; set; } = OvertimeSeriesTimingBudget;
+    internal TimeSpan OvertimeSeriesPassLimit { get; set; } = OvertimeSeriesTimingPassBudget;
+    private TimeSpan _overtimeSeriesSpent;
+
+    // A finish request holds the time at which the scheduler stops a live
+    // recording. Every change to a recording end and the last check before a
+    // scheduled stop run inside the gate. Thus two changes cannot pass the
+    // cap together, and a stop cannot miss an extension that came first.
+    private static readonly ConcurrentDictionary<int, DateTime> _finishRequests = new();
+    private static readonly SemaphoreSlim _endChangeGate = new(1, 1);
+
+    /// <summary>Largest extension one extend call accepts.</summary>
+    public const int MaxExtendMinutesPerCall = 240;
+
+    /// <summary>Largest delay one finish call accepts.</summary>
+    public const int MaxFinishDelayMinutes = 60;
+
+    /// <summary>
+    /// Total extension cap when the overtime ceiling setting is 0. A helper
+    /// that goes wrong cannot keep a recording open longer than this.
+    /// </summary>
+    public const int ExtensionSafetyCapMinutes = 360;
+
+    /// <summary>
+    /// Error of a scheduled stop that did not run, because the end of the
+    /// recording changed after the stop decision.
+    /// </summary>
+    public const string StopSkippedError = "The scheduled stop did not run because the recording changed.";
+
+    // A stream drop this long before the requested finish time can still
+    // lose the end of the event.
+    private static readonly TimeSpan FinishDropMargin = TimeSpan.FromMinutes(1);
 
     // A recorder that stops (naturally or via the watchdog's stall
     // detection) within this fraction of the scheduled duration of the
@@ -57,6 +112,7 @@ public class DvrRecordingService
     private readonly SportarrApiClient _sportarrApiClient;
     private readonly EpisodeNumberResolver _episodeNumberResolver;
     private readonly DvrEarlyFinishGuard _earlyFinishGuard;
+    private readonly IMotorsportLiveStatusService? _motorsportLive;
 
     public DvrRecordingService(
         ILogger<DvrRecordingService> logger,
@@ -69,7 +125,8 @@ public class DvrRecordingService
         NotificationService notificationService,
         SportarrApiClient sportarrApiClient,
         EpisodeNumberResolver episodeNumberResolver,
-        DvrEarlyFinishGuard earlyFinishGuard)
+        DvrEarlyFinishGuard earlyFinishGuard,
+        IMotorsportLiveStatusService? motorsportLive = null)
     {
         _logger = logger;
         _db = db;
@@ -82,6 +139,7 @@ public class DvrRecordingService
         _sportarrApiClient = sportarrApiClient;
         _episodeNumberResolver = episodeNumberResolver;
         _earlyFinishGuard = earlyFinishGuard;
+        _motorsportLive = motorsportLive;
     }
 
     /// <summary>
@@ -428,7 +486,22 @@ public class DvrRecordingService
     /// </summary>
     public async Task<DvrRecording?> UpdateRecordingAsync(int id, ScheduleDvrRecordingRequest request)
     {
-        var recording = await _db.DvrRecordings.FindAsync(id);
+        // An extend call changes the end inside the gate. This edit uses the
+        // gate too, so it cannot write over an extension.
+        await _endChangeGate.WaitAsync();
+        try
+        {
+            return await UpdateRecordingInsideGateAsync(id, request);
+        }
+        finally
+        {
+            _endChangeGate.Release();
+        }
+    }
+
+    private async Task<DvrRecording?> UpdateRecordingInsideGateAsync(int id, ScheduleDvrRecordingRequest request)
+    {
+        var recording = await LoadCurrentRecordingAsync(id, CancellationToken.None);
         if (recording == null)
         {
             return null;
@@ -443,7 +516,13 @@ public class DvrRecordingService
         if (request.ChannelId != recording.ChannelId) recording.ChannelPinned = true;
         recording.ChannelId = request.ChannelId;
         recording.ScheduledStart = request.ScheduledStart;
-        recording.ScheduledEnd = request.ScheduledEnd;
+        // A new end that the user sets is the new plan. The extension budget
+        // then starts again from it. The same end keeps the budget.
+        if (request.ScheduledEnd != recording.ScheduledEnd)
+        {
+            recording.ScheduledEnd = request.ScheduledEnd;
+            recording.OriginalScheduledEnd = null;
+        }
         recording.PrePadding = request.PrePadding;
         recording.PostPadding = request.PostPadding;
         recording.PartName = request.PartName;
@@ -835,6 +914,8 @@ public class DvrRecordingService
             Title = failed.Title,
             ScheduledStart = failed.ScheduledStart,
             ScheduledEnd = failed.ScheduledEnd,
+            // The copy keeps the extension budget of the failed row.
+            OriginalScheduledEnd = failed.OriginalScheduledEnd,
             PrePadding = failed.PrePadding,
             PostPadding = failed.PostPadding,
             PartName = failed.PartName,
@@ -905,6 +986,26 @@ public class DvrRecordingService
     }
 
     /// <summary>
+    /// Whether a recorder exit finalizes as Completed. A pending finish
+    /// request counts as a normal end at any time, but only with data on
+    /// disk. A Completed exit never rotates to a fallback channel.
+    /// </summary>
+    internal static bool ExitCountsAsCompleted(
+        DateTime now, DateTime scheduledStart, DateTime scheduledEnd, int postPaddingMinutes, long fileSize,
+        bool finishRequested)
+        => ExitLooksLikeANormalEnd(now, scheduledStart, scheduledEnd, postPaddingMinutes, fileSize) ||
+           (finishRequested && fileSize > 0);
+
+    /// <summary>
+    /// Whether to warn that a completed recording can miss the end of the
+    /// event. A finish request removes the warning only when the drop came
+    /// close to the requested finish time.
+    /// </summary>
+    internal static bool ExitMayLoseTheEnd(int exitCode, DateTime now, DateTime windowEnd, DateTime? finishAt)
+        => EarlyEndMayHideAFailure(exitCode, now, windowEnd) &&
+           (finishAt == null || now < finishAt.Value - FinishDropMargin);
+
+    /// <summary>
     /// Whether a recorder exit that finalizes as Completed can hide a failed
     /// stream. True for an error exit inside the early-end grace window. The
     /// event can still be live at that time, so the tail can be missing.
@@ -931,7 +1032,7 @@ public class DvrRecordingService
 
         var now = DateTime.UtcNow;
         var windowEnd = recording.ScheduledEnd.AddMinutes(recording.PostPadding);
-        _overtimeExtensions.TryRemove(recordingId, out _);
+        var finishRequested = _finishRequests.TryRemove(recordingId, out var finishAt);
         _earlyFinishGuard.Forget(recordingId);
 
         // Null means "couldn't read it" (missing, or a transient
@@ -967,7 +1068,9 @@ public class DvrRecordingService
         // elapsed, with data on disk: either the stream ran to its
         // scheduled finish, or the live event wrapped up early and the
         // feed dropped - both are completed runs, not failures.
-        if (ExitLooksLikeANormalEnd(now, recording.ScheduledStart, recording.ScheduledEnd, recording.PostPadding, fileSize))
+        // A finish request says that the event is over. Then the feed can
+        // drop before the requested stop, and that drop is not a failure.
+        if (ExitCountsAsCompleted(now, recording.ScheduledStart, recording.ScheduledEnd, recording.PostPadding, fileSize, finishRequested))
         {
             await FinalizeCaptureContainerAsync(recording);
             await ProbeCompletedOutputAsync(recording);
@@ -983,8 +1086,11 @@ public class DvrRecordingService
             await PersistRecordingStatusAsync(recording, "completed");
 
             _logger.LogInformation("[DVR] Recording {Id}: recorder exited {When} (scheduled end {End}); finalized as completed ({Size} bytes)",
-                recordingId, now >= windowEnd.AddSeconds(-30) ? "at the end of its window" : "within the early-end grace window", recording.ScheduledEnd, fileSize);
-            if (EarlyEndMayHideAFailure(exitCode, now, windowEnd))
+                recordingId,
+                now >= windowEnd.AddSeconds(-30) ? "at the end of its window"
+                    : finishRequested ? "after a finish request" : "within the early-end grace window",
+                recording.ScheduledEnd, fileSize);
+            if (ExitMayLoseTheEnd(exitCode, now, windowEnd, finishRequested ? finishAt : (DateTime?)null))
             {
                 _logger.LogWarning("[DVR] Recording {Id}: recorder exited with code {Code} before the end of its window ({Error}). " +
                     "It is kept as completed, but the end of the event can be missing",
@@ -1136,7 +1242,12 @@ public class DvrRecordingService
         return revealed;
     }
 
-    public async Task<RecordingResult> StopRecordingAsync(int recordingId)
+    /// <summary>
+    /// Stop an active recording. The scheduler gives the end that its stop
+    /// decision saw. When the end changed since that decision, the stop
+    /// does not run and the result carries StopSkippedError.
+    /// </summary>
+    public async Task<RecordingResult> StopRecordingAsync(int recordingId, DateTime? expectedScheduledEnd = null)
     {
         var recording = await _db.DvrRecordings.FindAsync(recordingId);
         if (recording == null)
@@ -1152,9 +1263,17 @@ public class DvrRecordingService
         if (finalizing == null)
             return new RecordingResult { Success = false, Error = "Recording is already being finalized." };
 
+        if (expectedScheduledEnd.HasValue &&
+            await StopBlockerAsync(recording, expectedScheduledEnd.Value) is { } blocker)
+        {
+            _logger.LogInformation("[DVR] Recording {Id}: the scheduled stop did not run because {Reason} (end {End:o})",
+                recordingId, blocker, recording.ScheduledEnd);
+            return new RecordingResult { Success = false, Error = StopSkippedError };
+        }
+
         var result = await _ffmpegRecorder.StopRecordingAsync(recordingId);
 
-        _overtimeExtensions.TryRemove(recordingId, out _);
+        _finishRequests.TryRemove(recordingId, out _);
         _earlyFinishGuard.Forget(recordingId);
 
         // The watchdog or the recorder's exit callback may have finalized
@@ -1410,29 +1529,64 @@ public class DvrRecordingService
 
         _earlyFinishGuard.RetainOnly(config.DvrEarlyFinishGuardEnabled
             ? recordings.Select(r => r.Id) : Array.Empty<int>());
-        var ready = recordings.Where(r => r.ScheduledEnd.AddMinutes(r.PostPadding) <= now).ToList();
+        var ready = recordings
+            .Where(r => r.ScheduledEnd.AddMinutes(r.PostPadding) <= now || FinishRequestIsDue(r.Id, now))
+            .ToList();
         if (!config.DvrEarlyFinishGuardEnabled)
             return ready;
 
+        // Livescore recordings come first. A slow series timing source then
+        // cannot use their time or reset their confirmations.
+        var pending = recordings.Except(ready).ToList();
+        var seriesTimed = pending.Where(r => r.Event != null && UsesSeriesTiming(config, r.Event)).ToList();
+
         // Optional status checks must not hold the scheduler through an outage.
-        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        budget.CancelAfter(TimeSpan.FromSeconds(10));
-        foreach (var recording in recordings.Except(ready))
+        using (var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
         {
-            if (_ffmpegRecorder.IsFinalizing(recording.Id))
+            budget.CancelAfter(TimeSpan.FromSeconds(10));
+            foreach (var recording in pending.Except(seriesTimed))
             {
-                _earlyFinishGuard.Forget(recording.Id);
-                continue;
+                if (_ffmpegRecorder.IsFinalizing(recording.Id))
+                {
+                    _earlyFinishGuard.Forget(recording.Id);
+                    continue;
+                }
+                try
+                {
+                    if (await ShouldStopEarlyAsync(recording, budget.Token))
+                        ready.Add(recording);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    _earlyFinishGuard.RetainOnly(seriesTimed.Select(r => r.Id));
+                    break;
+                }
             }
-            try
+        }
+
+        using (var seriesBudget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+        {
+            seriesBudget.CancelAfter(SeriesTimingTickBudget);
+            foreach (var recording in seriesTimed)
             {
-                if (await ShouldStopEarlyAsync(recording, budget.Token))
-                    ready.Add(recording);
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-                _earlyFinishGuard.RetainOnly(Array.Empty<int>());
-                break;
+                if (_ffmpegRecorder.IsFinalizing(recording.Id))
+                {
+                    _earlyFinishGuard.Forget(recording.Id);
+                    continue;
+                }
+                try
+                {
+                    if (await ShouldStopEarlyAsync(recording, seriesBudget.Token))
+                        ready.Add(recording);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    // Only the series timed recordings lose their state. The
+                    // next pass asks again.
+                    foreach (var skipped in seriesTimed)
+                        _earlyFinishGuard.Forget(skipped.Id);
+                    break;
+                }
             }
         }
         return ready;
@@ -1445,6 +1599,11 @@ public class DvrRecordingService
         if (_ffmpegRecorder.IsFinalizing(recording.Id) || _db.Entry(recording).State == EntityState.Detached ||
             recording.Status != DvrRecordingStatus.Recording || recording.Method != DvrRecordingMethod.Live)
             return false;
+        if (FinishRequestIsDue(recording.Id, DateTime.UtcNow))
+        {
+            _logger.LogInformation("[DVR] Recording {Id}: the requested finish time arrived; stopping it as finished", recording.Id);
+            return true;
+        }
         if (recording.ScheduledEnd.AddMinutes(recording.PostPadding) <= DateTime.UtcNow)
         {
             if (await ShouldExtendForOvertimeAsync(recording, cancellationToken))
@@ -1454,11 +1613,15 @@ public class DvrRecordingService
                 recording.Status == DvrRecordingStatus.Recording && recording.Method == DvrRecordingMethod.Live &&
                 recording.ScheduledEnd.AddMinutes(recording.PostPadding) <= DateTime.UtcNow;
         }
+        // A pending finish sets the stop time. An early stop from the feed
+        // would only be skipped at the last check, on every pass.
+        if (_finishRequests.ContainsKey(recording.Id))
+            return false;
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         budget.CancelAfter(TimeSpan.FromSeconds(10));
         try
         {
-            return await ShouldStopEarlyAsync(recording, budget.Token);
+            return await ShouldStopEarlyAsync(recording, budget.Token, logDecision: true);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -1467,7 +1630,8 @@ public class DvrRecordingService
         }
     }
 
-    private async Task<bool> ShouldStopEarlyAsync(DvrRecording recording, CancellationToken cancellationToken)
+    private async Task<bool> ShouldStopEarlyAsync(DvrRecording recording, CancellationToken cancellationToken,
+        bool logDecision = false)
     {
         var config = await _configService.GetConfigAsync();
         if (!config.DvrEarlyFinishGuardEnabled || !recording.EventId.HasValue)
@@ -1479,7 +1643,9 @@ public class DvrRecordingService
         var evt = await _db.Events.AsNoTracking().Include(e => e.League)
             .FirstOrDefaultAsync(e => e.Id == recording.EventId.Value, cancellationToken);
         var leagueId = evt?.League?.ExternalId;
-        if (string.IsNullOrWhiteSpace(evt?.ExternalId) || string.IsNullOrWhiteSpace(leagueId))
+        var hasLivescoreIdentity = !string.IsNullOrWhiteSpace(evt?.ExternalId) && !string.IsNullOrWhiteSpace(leagueId);
+        var seriesTiming = evt != null && UsesSeriesTiming(config, evt);
+        if (evt == null || (!hasLivescoreIdentity && !seriesTiming))
         {
             _earlyFinishGuard.Forget(recording.Id);
             return false;
@@ -1487,7 +1653,20 @@ public class DvrRecordingService
 
         var eventId = recording.EventId;
         var actualStart = recording.ActualStart;
-        var scores = await _sportarrApiClient.GetDvrLivescoreByLeagueAsync(leagueId, cancellationToken);
+        var scores = hasLivescoreIdentity
+            ? await _sportarrApiClient.GetDvrLivescoreByLeagueAsync(leagueId!, cancellationToken)
+            : null;
+        var matches = scores?.Where(score => score.EventId == evt.ExternalId && score.LeagueId == leagueId).ToList();
+        var score = matches?.Count == 1 ? matches[0] : null;
+        if (score?.RequestOrigin != _sportarrApiClient.DvrLiveSourceOrigin)
+            score = null;
+
+        // The livescore feed has no motorsport. Ask the series timing source
+        // only when the feed has nothing usable for this event.
+        MotorsportLiveStatus? series = null;
+        if (seriesTiming && (score == null || !score.IsFresh(DateTimeOffset.UtcNow)))
+            series = await GetSeriesStatusAsync(evt, recording, cancellationToken);
+
         config = await _configService.GetConfigAsync();
         await _db.Entry(recording).ReloadAsync(cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
@@ -1510,13 +1689,56 @@ public class DvrRecordingService
             _earlyFinishGuard.Forget(recording.Id);
             return false;
         }
-        var matches = scores?.Where(score => score.EventId == evt.ExternalId && score.LeagueId == leagueId).ToList();
-        var score = matches?.Count == 1 ? matches[0] : null;
-        if (score?.RequestOrigin != _sportarrApiClient.DvrLiveSourceOrigin)
-            score = null;
-        return _earlyFinishGuard.Observe(recording, score, evt.ExternalId, leagueId,
-            DateTimeOffset.UtcNow, config.DvrEarlyFinishBufferMinutes);
+
+        if (series == null)
+            return _earlyFinishGuard.Observe(recording, score, evt.ExternalId ?? "", leagueId ?? "",
+                DateTimeOffset.UtcNow, config.DvrEarlyFinishBufferMinutes);
+
+        _earlyFinishGuard.Forget(recording.Id);
+        if (!config.DvrMotorsportSeriesTimingEnabled || series.Phase != MotorsportLivePhase.Finished ||
+            !series.Confirmed || !series.FinishedDuringRecording || series.FinishedAt == null)
+            return false;
+
+        var buffer = Math.Clamp(config.DvrEarlyFinishBufferMinutes, 0, 60);
+        if (DateTimeOffset.UtcNow < series.FinishedAt.Value.AddMinutes(buffer))
+            return false;
+
+        if (logDecision)
+        {
+            _logger.LogInformation(
+                "[DVR] Early finish guard: series timing ({Source}) shows '{Session}' finished at {FinishedAt:o} ({Basis}); " +
+                "stopping recording {Id} for '{Title}' after the {Buffer}m buffer",
+                series.Source, series.SessionName, series.FinishedAt.Value,
+                series.FinishedAtReported ? "reported by the source" : "first seen", recording.Id, evt.Title, buffer);
+        }
+        return true;
     }
+
+    /// <summary>
+    /// Ask the series timing source, inside its own time limit. A slow source
+    /// then cannot use the time of the checks for other recordings.
+    /// </summary>
+    private async Task<MotorsportLiveStatus?> GetSeriesStatusAsync(
+        Event evt, DvrRecording recording, CancellationToken cancellationToken, TimeSpan? limit = null)
+    {
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        budget.CancelAfter(limit ?? SeriesTimingBudget);
+        try
+        {
+            return await _motorsportLive!.GetStatusAsync(evt, recording, budget.Token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// True when the series timing setting is on and a timing source covers
+    /// the league of the event.
+    /// </summary>
+    private bool UsesSeriesTiming(Config config, Event evt) =>
+        config.DvrMotorsportSeriesTimingEnabled && _motorsportLive?.ResolveSeries(evt.League) != null;
 
     /// <summary>
     /// Overtime guard: before an event-linked live recording is stopped at
@@ -1535,14 +1757,17 @@ public class DvrRecordingService
         if (recording.EventId == null || recording.Method != DvrRecordingMethod.Live)
             return false;
 
+        // A finish request says that the event is over. Do not extend past it.
+        if (_finishRequests.ContainsKey(recording.Id))
+            return false;
+
         try
         {
             var config = await _configService.GetConfigAsync();
             if (!config.DvrOvertimeGuardEnabled || config.DvrOvertimeMaxExtensionMinutes <= 0)
                 return false;
 
-            var extendedSoFar = _overtimeExtensions.GetValueOrDefault(recording.Id);
-            if (extendedSoFar >= config.DvrOvertimeMaxExtensionMinutes)
+            if (ExtensionRoomMinutes(recording, config.DvrOvertimeMaxExtensionMinutes) <= 0)
             {
                 _logger.LogWarning(
                     "[DVR] Recording {Id} hit the overtime extension ceiling ({Max}m); stopping at current end",
@@ -1553,35 +1778,88 @@ public class DvrRecordingService
             var evt = await _db.Events
                 .Include(e => e.League)
                 .FirstOrDefaultAsync(e => e.Id == recording.EventId.Value, cancellationToken);
-            if (evt?.ExternalId == null || evt.League?.ExternalId == null)
+            var hasLivescoreIdentity = evt?.ExternalId != null && evt.League?.ExternalId != null;
+            var seriesTiming = evt != null && UsesSeriesTiming(config, evt);
+            if (evt == null || (!hasLivescoreIdentity && !seriesTiming))
                 return false;
 
             var eventId = recording.EventId;
-            var livescore = await _sportarrApiClient.GetDvrLivescoreByLeagueAsync(evt.League.ExternalId, cancellationToken);
-            config = await _configService.GetConfigAsync();
-            await _db.Entry(recording).ReloadAsync(cancellationToken);
-            if (_db.Entry(recording).State == EntityState.Detached ||
-                recording.Status != DvrRecordingStatus.Recording || recording.Method != DvrRecordingMethod.Live ||
-                recording.EventId != eventId || recording.ScheduledEnd.AddMinutes(recording.PostPadding) > DateTime.UtcNow)
-                return true;
-            if (!config.DvrOvertimeGuardEnabled)
-                return false;
-            var matches = livescore?.Where(l => l.EventId == evt.ExternalId && l.LeagueId == evt.League.ExternalId).ToList();
+            var livescore = hasLivescoreIdentity
+                ? await _sportarrApiClient.GetDvrLivescoreByLeagueAsync(evt.League!.ExternalId!, cancellationToken)
+                : null;
+            var matches = livescore?.Where(l => l.EventId == evt.ExternalId && l.LeagueId == evt.League?.ExternalId).ToList();
             var liveEntry = matches?.Count == 1 ? matches[0] : null;
-            if (liveEntry == null || liveEntry.RequestOrigin != _sportarrApiClient.DvrLiveSourceOrigin ||
-                !liveEntry.IsFresh(DateTimeOffset.UtcNow) || !liveEntry.IsInProgress)
-                return false;
+            if (liveEntry?.RequestOrigin != _sportarrApiClient.DvrLiveSourceOrigin)
+                liveEntry = null;
 
-            recording.ScheduledEnd = recording.ScheduledEnd.AddMinutes(OvertimeStepMinutes);
-            recording.LastUpdated = DateTime.UtcNow;
-            await _db.SaveChangesAsync(cancellationToken);
-            _overtimeExtensions[recording.Id] = extendedSoFar + OvertimeStepMinutes;
+            // The livescore feed has no motorsport. Ask the series timing source
+            // only when the feed has nothing usable for this event.
+            MotorsportLiveStatus? series = null;
+            if (seriesTiming && (liveEntry == null || !liveEntry.IsFresh(DateTimeOffset.UtcNow)))
+            {
+                var left = OvertimeSeriesPassLimit - _overtimeSeriesSpent;
+                if (left >= OvertimeSeriesTimingMinimum)
+                {
+                    var spent = System.Diagnostics.Stopwatch.StartNew();
+                    try
+                    {
+                        series = await GetSeriesStatusAsync(evt, recording, cancellationToken,
+                            left < OvertimeSeriesLookupLimit ? left : OvertimeSeriesLookupLimit);
+                    }
+                    finally
+                    {
+                        _overtimeSeriesSpent += spent.Elapsed;
+                    }
+                }
+            }
+            config = await _configService.GetConfigAsync();
 
-            _logger.LogInformation(
-                "[DVR] Overtime guard: '{Title}' is still in progress ({Status}); extended recording {Id} by {Step}m ({Total}m/{Max}m used)",
-                evt.Title, liveEntry.Status, recording.Id, OvertimeStepMinutes,
-                extendedSoFar + OvertimeStepMinutes, config.DvrOvertimeMaxExtensionMinutes);
-            return true;
+            // An extend call can land while the feed request runs. Read the
+            // row again inside the gate and check the cap again there.
+            await _endChangeGate.WaitAsync(cancellationToken);
+            try
+            {
+                await _db.Entry(recording).ReloadAsync(cancellationToken);
+                if (_db.Entry(recording).State == EntityState.Detached ||
+                    recording.Status != DvrRecordingStatus.Recording || recording.Method != DvrRecordingMethod.Live ||
+                    recording.EventId != eventId || recording.ScheduledEnd.AddMinutes(recording.PostPadding) > DateTime.UtcNow)
+                    return true;
+                if (!config.DvrOvertimeGuardEnabled || config.DvrOvertimeMaxExtensionMinutes <= 0 ||
+                    _finishRequests.ContainsKey(recording.Id))
+                    return false;
+                if (liveEntry == null || !liveEntry.IsFresh(DateTimeOffset.UtcNow) || !liveEntry.IsInProgress)
+                {
+                    return series != null && config.DvrMotorsportSeriesTimingEnabled &&
+                        await ExtendForSeriesTimingInsideGateAsync(recording, evt, series, config, cancellationToken);
+                }
+
+                var extension = await ExtendInsideGateAsync(recording, OvertimeStepMinutes,
+                    config.DvrOvertimeMaxExtensionMinutes, cancellationToken);
+                if (extension.RowChanged)
+                {
+                    // Another writer changed the row. Decide again on the next pass.
+                    _logger.LogInformation("[DVR] Overtime guard: recording {Id} not extended because {Reason}",
+                        recording.Id, extension.Reason);
+                    return true;
+                }
+                if (extension.Applied <= 0)
+                {
+                    _logger.LogWarning(
+                        "[DVR] Recording {Id} hit the overtime extension ceiling ({Max}m); stopping at current end",
+                        recording.Id, config.DvrOvertimeMaxExtensionMinutes);
+                    return false;
+                }
+
+                _logger.LogInformation(
+                    "[DVR] Overtime guard: '{Title}' is still in progress ({Status}); extended recording {Id} by {Step}m ({Total}m/{Max}m used)",
+                    evt.Title, liveEntry.Status, recording.Id, extension.Applied,
+                    extension.Used, config.DvrOvertimeMaxExtensionMinutes);
+                return true;
+            }
+            finally
+            {
+                _endChangeGate.Release();
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1591,6 +1869,335 @@ public class DvrRecordingService
         {
             _logger.LogWarning(ex, "[DVR] Overtime check failed for recording {Id}; stopping as scheduled", recording.Id);
             return false;
+        }
+    }
+
+    /// <summary>
+    /// Overtime guard for a motorsport session that the series timing source
+    /// reports. A live session extends the recording one step, and so does a
+    /// session whose start time passed before it began. When the Early Finish
+    /// Guard is on, a session that finished during the recording keeps the
+    /// recording until the buffer after the finish ends. Call this only
+    /// inside the gate.
+    /// </summary>
+    /// <returns>True when the recording must not stop now.</returns>
+    private async Task<bool> ExtendForSeriesTimingInsideGateAsync(
+        DvrRecording recording, Event evt, MotorsportLiveStatus series, Config config, CancellationToken cancellationToken)
+    {
+        int minutes;
+        string state;
+        if (series.Phase == MotorsportLivePhase.Live)
+        {
+            minutes = OvertimeStepMinutes;
+            state = "is live";
+        }
+        else if (series.Phase == MotorsportLivePhase.NotStarted && series.SessionStart.HasValue &&
+                 series.SessionStart.Value <= DateTimeOffset.UtcNow)
+        {
+            // The start time passed, but the session has not begun. The
+            // start is late, so the session still runs after the end.
+            minutes = OvertimeStepMinutes;
+            state = $"has not started, but its start time {series.SessionStart.Value:o} has passed";
+        }
+        else if (series.Phase == MotorsportLivePhase.Finished && config.DvrEarlyFinishGuardEnabled &&
+                 series.FinishedDuringRecording && series.FinishedAt.HasValue)
+        {
+            // The buffer after a finish belongs to the Early Finish Guard.
+            // When that guard is off, its buffer setting is hidden and unused.
+            var buffer = Math.Clamp(config.DvrEarlyFinishBufferMinutes, 0, 60);
+            var remaining = (series.FinishedAt.Value.AddMinutes(buffer) - DateTimeOffset.UtcNow).TotalMinutes;
+            if (remaining <= 0)
+                return false;
+            minutes = (int)Math.Ceiling(remaining);
+            state = $"finished at {series.FinishedAt.Value:o}; keeping the {buffer}m buffer";
+        }
+        else
+        {
+            return false;
+        }
+
+        var extension = await ExtendInsideGateAsync(recording, minutes, config.DvrOvertimeMaxExtensionMinutes, cancellationToken);
+        if (extension.RowChanged)
+        {
+            _logger.LogInformation("[DVR] Overtime guard: recording {Id} not extended because {Reason}",
+                recording.Id, extension.Reason);
+            return true;
+        }
+        if (extension.Applied <= 0)
+        {
+            _logger.LogWarning(
+                "[DVR] Recording {Id} hit the overtime extension ceiling ({Max}m); stopping at current end",
+                recording.Id, config.DvrOvertimeMaxExtensionMinutes);
+            return false;
+        }
+
+        _logger.LogInformation(
+            "[DVR] Overtime guard: series timing ({Source}) shows '{Session}' {State}; extended recording {Id} for '{Title}' " +
+            "by {Step}m ({Total}m/{Max}m used)",
+            series.Source, series.SessionName, state, recording.Id, evt.Title, extension.Applied,
+            extension.Used, config.DvrOvertimeMaxExtensionMinutes);
+        return true;
+    }
+
+    private readonly record struct ExtensionChange(int Applied, int Used, bool RowChanged)
+    {
+        /// <summary>Why nothing was applied, or null when the end moved.</summary>
+        public string? Reason => Applied > 0 ? null : RowChanged ? "the row changed during the check" : "the extension cap is reached";
+    }
+
+    /// <summary>
+    /// Move the end of a recording later. Call this only inside the gate,
+    /// with a row that was read inside the gate. The scheduler and the
+    /// watchdog read ScheduledEnd from the row on each tick, so a running
+    /// recorder keeps going until the new end. The cap counts from
+    /// OriginalScheduledEnd, which the row keeps, so the cap holds after a
+    /// restart. When less room is left than asked, the room left is used.
+    /// </summary>
+    private async Task<ExtensionChange> ExtendInsideGateAsync(
+        DvrRecording recording, int minutes, int capMinutes, CancellationToken cancellationToken)
+    {
+        var room = ExtensionRoomMinutes(recording, capMinutes);
+        if (room <= 0)
+            return new ExtensionChange(0, UsedExtensionMinutes(recording), false);
+
+        var applied = Math.Min(minutes, room);
+        var oldEnd = recording.ScheduledEnd;
+        var newEnd = oldEnd.AddMinutes(applied);
+        var original = recording.OriginalScheduledEnd ?? oldEnd;
+        var status = recording.Status;
+        var updatedAt = DateTime.UtcNow;
+
+        // Write only when the row still holds the values read in the gate.
+        // A writer outside the gate, such as a status change, then wins.
+        var changed = await _db.DvrRecordings
+            .Where(r => r.Id == recording.Id && r.ScheduledEnd == oldEnd && r.Status == status)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(r => r.ScheduledEnd, newEnd)
+                .SetProperty(r => r.OriginalScheduledEnd, original)
+                .SetProperty(r => r.LastUpdated, updatedAt), cancellationToken);
+        await _db.Entry(recording).ReloadAsync(cancellationToken);
+        if (changed != 1)
+            return new ExtensionChange(0, UsedExtensionMinutes(recording), true);
+        return new ExtensionChange(applied, UsedExtensionMinutes(recording), false);
+    }
+
+    /// <summary>
+    /// Whole minutes the end moved past the end before the first extension.
+    /// </summary>
+    internal static int UsedExtensionMinutes(DvrRecording recording)
+    {
+        if (recording.OriginalScheduledEnd == null)
+            return 0;
+        var used = (recording.ScheduledEnd - recording.OriginalScheduledEnd.Value).TotalMinutes;
+        return used <= 0 ? 0 : (int)Math.Ceiling(used - 0.001);
+    }
+
+    /// <summary>
+    /// Whole minutes left before the end reaches the original end plus the cap.
+    /// </summary>
+    internal static int ExtensionRoomMinutes(DvrRecording recording, int capMinutes)
+    {
+        var limit = (recording.OriginalScheduledEnd ?? recording.ScheduledEnd).AddMinutes(capMinutes);
+        var room = (limit - recording.ScheduledEnd).TotalMinutes;
+        return room <= 0 ? 0 : (int)Math.Floor(room + 0.001);
+    }
+
+    /// <summary>
+    /// Total extension cap for a recording. The overtime ceiling setting is
+    /// the cap when it is above 0. Otherwise the fixed safety cap applies.
+    /// </summary>
+    public static int ExtensionCapMinutes(Config config) =>
+        config.DvrOvertimeMaxExtensionMinutes > 0 ? config.DvrOvertimeMaxExtensionMinutes : ExtensionSafetyCapMinutes;
+
+    private static bool FinishRequestIsDue(int recordingId, DateTime now) =>
+        _finishRequests.TryGetValue(recordingId, out var finishAt) && finishAt <= now;
+
+    /// <summary>
+    /// Last check before a scheduled stop, after the finalizing hold is in
+    /// place. It runs inside the gate. An extend call that finished before
+    /// this check moved the end, so the stop does not run. An extend call
+    /// after this check sees the finalizing hold and is refused.
+    /// </summary>
+    /// <returns>Why the stop must not run, or null when it can run.</returns>
+    private async Task<string?> StopBlockerAsync(DvrRecording recording, DateTime expectedScheduledEnd)
+    {
+        await _endChangeGate.WaitAsync();
+        try
+        {
+            await _db.Entry(recording).ReloadAsync();
+            if (_db.Entry(recording).State == EntityState.Detached)
+                return "the row is gone";
+            if (recording.Status != DvrRecordingStatus.Recording)
+                return $"the status changed to {recording.Status}";
+            if (recording.ScheduledEnd != expectedScheduledEnd)
+                return "the end changed";
+
+            // A newer finish call can ask for a later stop than the decision saw.
+            var now = DateTime.UtcNow;
+            if (_finishRequests.TryGetValue(recording.Id, out var finishAt) && finishAt > now &&
+                recording.ScheduledEnd.AddMinutes(recording.PostPadding) > now)
+                return "a later finish is pending";
+            return null;
+        }
+        finally
+        {
+            _endChangeGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Why the end of this recording cannot change, or null when it can.
+    /// </summary>
+    private string? EndChangeBlocker(DvrRecording recording)
+    {
+        if (recording.Status == DvrRecordingStatus.Scheduled)
+            return null;
+        if (recording.Status != DvrRecordingStatus.Recording)
+            return $"The recording is {recording.Status}. Only a scheduled or running recording can change its end.";
+        if (recording.Method != DvrRecordingMethod.Live)
+            return "A catchup download is running. Its end cannot change.";
+        if (_ffmpegRecorder.IsFinalizing(recording.Id))
+            return "The recording is being finalized.";
+        return null;
+    }
+
+    private async Task<DvrRecording?> LoadCurrentRecordingAsync(int id, CancellationToken cancellationToken)
+    {
+        var recording = await _db.DvrRecordings.FirstOrDefaultAsync(r => r.Id == id, cancellationToken);
+        if (recording == null)
+            return null;
+        // The context can already track this row. Read the stored values again.
+        await _db.Entry(recording).ReloadAsync(cancellationToken);
+        return _db.Entry(recording).State == EntityState.Detached ? null : recording;
+    }
+
+    /// <summary>
+    /// Extend a scheduled or running recording by the given minutes. The
+    /// extension uses the same path as the Overtime Guard and the same
+    /// budget. When the budget has less room than the request, the call
+    /// uses the room that is left. A pending finish request is dropped,
+    /// because the caller says that the event goes on.
+    /// </summary>
+    public async Task<DvrEndChangeResult> ExtendRecordingAsync(
+        int id, int minutes, string caller, CancellationToken cancellationToken = default)
+    {
+        if (minutes < 1 || minutes > MaxExtendMinutesPerCall)
+            return DvrEndChangeResult.Fail(DvrEndChangeOutcome.Invalid,
+                $"minutes must be a whole number from 1 to {MaxExtendMinutesPerCall}.");
+
+        await _endChangeGate.WaitAsync(cancellationToken);
+        try
+        {
+            var recording = await LoadCurrentRecordingAsync(id, cancellationToken);
+            if (recording == null)
+                return DvrEndChangeResult.Fail(DvrEndChangeOutcome.NotFound, "Recording not found.");
+            var blocker = EndChangeBlocker(recording);
+            if (blocker != null)
+                return DvrEndChangeResult.Fail(DvrEndChangeOutcome.NotChangeable, blocker);
+
+            var config = await _configService.GetConfigAsync();
+            var cap = ExtensionCapMinutes(config);
+            var previousEnd = recording.ScheduledEnd;
+            var extension = await ExtendInsideGateAsync(recording, minutes, cap, cancellationToken);
+            if (extension.RowChanged)
+                return DvrEndChangeResult.Fail(DvrEndChangeOutcome.NotChangeable,
+                    "The recording changed during the request. Try again.");
+            if (extension.Applied <= 0)
+            {
+                _logger.LogInformation(
+                    "[DVR] Extend request from {Caller} for recording {Id} refused: the extension cap of {Cap}m is reached",
+                    caller, id, cap);
+                return DvrEndChangeResult.Fail(DvrEndChangeOutcome.CapReached,
+                    $"The extension cap of {cap} minutes is reached. The recording ends at its current end.",
+                    recording.ScheduledEnd, extension.Used, cap);
+            }
+
+            var applied = extension.Applied;
+            var total = extension.Used;
+            var droppedFinish = _finishRequests.TryRemove(id, out _);
+
+            _logger.LogInformation(
+                "[DVR] Extend request from {Caller}: recording {Id} ({Status}) end moved from {OldEnd:o} to {NewEnd:o} " +
+                "(+{Applied}m of {Requested}m asked, {Total}m/{Cap}m used){Dropped}",
+                caller, id, recording.Status, previousEnd, recording.ScheduledEnd, applied, minutes, total, cap,
+                droppedFinish ? "; the pending finish request is dropped" : "");
+
+            return new DvrEndChangeResult(DvrEndChangeOutcome.Changed, null, recording.Status,
+                previousEnd, recording.ScheduledEnd, null, applied, total, cap);
+        }
+        finally
+        {
+            _endChangeGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Finish a recording because the event is over. A running recording
+    /// stops after the given delay through the same scheduler stop as the
+    /// Early Finish Guard, so it completes and is imported, and no fallback
+    /// channel takes over. A scheduled recording gets its end set to now
+    /// plus the delay. The finish never moves an end later.
+    /// </summary>
+    public async Task<DvrEndChangeResult> FinishRecordingAsync(
+        int id, int afterMinutes, string caller, CancellationToken cancellationToken = default)
+    {
+        if (afterMinutes < 0 || afterMinutes > MaxFinishDelayMinutes)
+            return DvrEndChangeResult.Fail(DvrEndChangeOutcome.Invalid,
+                $"afterMinutes must be a whole number from 0 to {MaxFinishDelayMinutes}.");
+
+        await _endChangeGate.WaitAsync(cancellationToken);
+        try
+        {
+            var recording = await LoadCurrentRecordingAsync(id, cancellationToken);
+            if (recording == null)
+                return DvrEndChangeResult.Fail(DvrEndChangeOutcome.NotFound, "Recording not found.");
+            var blocker = EndChangeBlocker(recording);
+            if (blocker != null)
+                return DvrEndChangeResult.Fail(DvrEndChangeOutcome.NotChangeable, blocker);
+
+            var cap = ExtensionCapMinutes(await _configService.GetConfigAsync());
+            var used = UsedExtensionMinutes(recording);
+            var now = DateTime.UtcNow;
+            var finishAt = now.AddMinutes(afterMinutes);
+            var previousEnd = recording.ScheduledEnd;
+
+            if (recording.Status == DvrRecordingStatus.Recording)
+            {
+                // The window end can come first. Then the normal stop applies.
+                var windowEnd = NormalizeToUtc(recording.ScheduledEnd).AddMinutes(recording.PostPadding);
+                if (finishAt > windowEnd)
+                    finishAt = windowEnd;
+                _finishRequests[id] = finishAt;
+                _logger.LogInformation(
+                    "[DVR] Finish request from {Caller}: recording {Id} stops as finished at {FinishAt:o} " +
+                    "(in {After}m; scheduled end {End:o} stays)",
+                    caller, id, finishAt, afterMinutes, previousEnd);
+                return new DvrEndChangeResult(DvrEndChangeOutcome.Changed, null, recording.Status,
+                    previousEnd, recording.ScheduledEnd, finishAt, 0, used, cap);
+            }
+
+            // The recording has not started. Its padding still applies when it runs.
+            var newEnd = finishAt < NormalizeToUtc(recording.ScheduledEnd) ? finishAt : NormalizeToUtc(recording.ScheduledEnd);
+            if (newEnd <= NormalizeToUtc(recording.ScheduledStart) ||
+                (recording.Method == DvrRecordingMethod.Live && newEnd.AddMinutes(recording.PostPadding) <= now))
+            {
+                return DvrEndChangeResult.Fail(DvrEndChangeOutcome.NotChangeable,
+                    "The recording has not started, and this end leaves nothing to record. Cancel it instead.");
+            }
+
+            recording.ScheduledEnd = newEnd;
+            recording.LastUpdated = now;
+            await _db.SaveChangesAsync(cancellationToken);
+            _logger.LogInformation(
+                "[DVR] Finish request from {Caller}: scheduled recording {Id} end moved from {OldEnd:o} to {NewEnd:o}",
+                caller, id, previousEnd, newEnd);
+            // The recorder stops after the post padding, so that is the real finish time.
+            return new DvrEndChangeResult(DvrEndChangeOutcome.Changed, null, recording.Status,
+                previousEnd, newEnd, newEnd.AddMinutes(recording.PostPadding), 0, used, cap);
+        }
+        finally
+        {
+            _endChangeGate.Release();
         }
     }
 
@@ -1636,10 +2243,15 @@ public class DvrRecordingService
             throw new ArgumentException($"Event {eventId} not found or has no league");
         }
 
-        // Find the mapped channel: the event's team preference first,
-        // then the league preference.
-        var channel = await _iptvService.GetPreferredChannelForEventAsync(
-            evt.HomeTeamId, evt.AwayTeamId, evt.League.Id);
+        // A per-event channel named for the event comes first. Then the
+        // team preference and the league preference follow. A per-event slot
+        // that names another match is skipped, as on the other paths.
+        var config = await _configService.GetConfigAsync();
+        var picker = new EventChannelPicker(
+            _db, _iptvService,
+            new EventChannelResolverService(_db, NullLogger<EventChannelResolverService>.Instance, _configService),
+            config.TimeZone);
+        var channel = await picker.PickAsync(evt);
 
         if (channel == null)
         {
@@ -2463,4 +3075,33 @@ public class DvrRecordingService
             $"Cannot schedule recording: {reason}. " +
             $"Either cancel a conflicting recording, raise the cap, or change DvrConflictPolicy to Queue or Preempt.");
     }
+}
+
+public enum DvrEndChangeOutcome
+{
+    Changed,
+    Invalid,
+    NotFound,
+    NotChangeable,
+    CapReached,
+}
+
+/// <summary>
+/// Result of an extend or finish call. ScheduledEnd is the end after the
+/// call. FinishAt is when a finish takes effect. Minutes are whole minutes.
+/// </summary>
+public sealed record DvrEndChangeResult(
+    DvrEndChangeOutcome Outcome,
+    string? Error,
+    DvrRecordingStatus? Status,
+    DateTime? PreviousEnd,
+    DateTime? ScheduledEnd,
+    DateTime? FinishAt,
+    int AppliedMinutes,
+    int TotalExtensionMinutes,
+    int ExtensionCapMinutes)
+{
+    public static DvrEndChangeResult Fail(DvrEndChangeOutcome outcome, string error,
+        DateTime? scheduledEnd = null, int totalExtensionMinutes = 0, int extensionCapMinutes = 0) =>
+        new(outcome, error, null, null, scheduledEnd, null, 0, totalExtensionMinutes, extensionCapMinutes);
 }
