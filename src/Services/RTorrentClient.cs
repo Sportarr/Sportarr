@@ -357,9 +357,10 @@ public class RTorrentClient
                 var dirMatches = !string.IsNullOrWhiteSpace(filterDir) &&
                                   torrent.Directory.StartsWith(filterDir, StringComparison.OrdinalIgnoreCase);
 
-                if (!labelMatches && !dirMatches && (!string.IsNullOrEmpty(torrent.Label) || !string.IsNullOrWhiteSpace(filterDir)))
+                // An unlabelled torrent with no directory configured matches neither
+                // identifier, so it belongs to something else on a shared client.
+                if (!labelMatches && !dirMatches)
                 {
-                    // Either label or directory was set somewhere and didn't match → skip
                     continue;
                 }
 
