@@ -241,6 +241,7 @@ export interface League {
   progressPercent?: number; // 0-100 download completion
   progressStatus?: 'complete' | 'continuing' | 'partial' | 'missing' | 'unmonitored';
   tags?: number[];
+  sessionTypeRetentionDays?: string | null;
 }
 
 export interface Team {

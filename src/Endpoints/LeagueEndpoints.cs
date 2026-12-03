@@ -214,6 +214,7 @@ app.MapGet("/api/leagues/{id:int}", async (int id, SportarrDbContext db, FileNam
         league.MonitoredEventTypes,
         league.MonitoredFacets,
         league.SessionTypeQualityProfiles,
+        league.SessionTypeRetentionDays,
         // The edit modal initializes its checkboxes from this response, so
         // every flag it can save must round-trip here - omitting one means
         // the modal re-saves it as false/default every time.
@@ -975,6 +976,30 @@ app.MapPut("/api/leagues/{id:int}", async (int id, JsonElement body, SportarrDbC
             logger.LogInformation("[LEAGUES] RetentionDays changing from {Old} to {New} (0 = keep forever)",
                 league.RetentionDays, newRetentionDays);
             league.RetentionDays = newRetentionDays;
+        }
+    }
+
+    // Per-session-type retention overrides (JSON map of type name to days).
+    // Sent as an object by the UI; stored as its JSON string.
+    if (body.TryGetProperty("sessionTypeRetentionDays", out var sessionRetentionProp))
+    {
+        string? newMap = sessionRetentionProp.ValueKind switch
+        {
+            JsonValueKind.Null => null,
+            JsonValueKind.String => sessionRetentionProp.GetString(),
+            // Numbers, booleans and arrays fall through as raw text so
+            // TryNormalize rejects them instead of storing a silent null.
+            _ => sessionRetentionProp.GetRawText()
+        };
+        if (!SessionTypeRetentionResolver.TryNormalize(newMap, out var normalizedMap, out var retentionError))
+        {
+            return Results.BadRequest(new { error = retentionError });
+        }
+        if (league.SessionTypeRetentionDays != normalizedMap)
+        {
+            logger.LogInformation("[LEAGUES] SessionTypeRetentionDays changing from '{Old}' to '{New}'",
+                league.SessionTypeRetentionDays ?? "(none)", normalizedMap ?? "(none)");
+            league.SessionTypeRetentionDays = normalizedMap;
         }
     }
 
@@ -1962,6 +1987,13 @@ app.MapPost("/api/leagues", async (HttpContext context, LeagueAddService leagueA
         logger.LogError(ex, "[LEAGUES] JSON deserialization error: {Message}", ex.Message);
         return Results.BadRequest(new { error = $"Invalid JSON: {ex.Message}" });
     }
+
+    // Validate the per-session-type retention map before the league is added.
+    if (!SessionTypeRetentionResolver.TryNormalize(request.SessionTypeRetentionDays, out var normalizedSessionRetention, out var sessionRetentionError))
+    {
+        return Results.BadRequest(new { error = sessionRetentionError });
+    }
+    request.SessionTypeRetentionDays = normalizedSessionRetention;
 
     // Core add-league logic (dedup, root-folder/quality-profile cascade,
     // teamless-sport detection, team monitoring setup, initial sync

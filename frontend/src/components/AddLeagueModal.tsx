@@ -66,6 +66,14 @@ interface RootFolder {
   defaultDownloadClientCategory?: string | null;
 }
 
+// A keep-days entry keeps its key only for a non-empty, non-negative number.
+function parseKeepDaysInput(value: string): number | null {
+  if (value.trim() === '') return null;
+  const days = parseInt(value, 10);
+  if (Number.isNaN(days) || days < 0) return null;
+  return days;
+}
+
 interface AddLeagueModalProps {
   league: League | null;
   isOpen: boolean;
@@ -96,7 +104,8 @@ interface AddLeagueModalProps {
     sessionTypeQualityProfiles: string | null,
     enableDvr: boolean,
     keepAllEvents: boolean,
-    monitoredFacets: string | null
+    monitoredFacets: string | null,
+    sessionTypeRetentionDays: string | null
   ) => void;
   isAdding: boolean;
   editMode?: boolean;
@@ -150,6 +159,17 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
   // fight cards the profile applies to the whole event, so every part of a
   // mapped PPV grabs at the same profile.
   const [sessionTypeQualityProfiles, setSessionTypeQualityProfiles] = useState<Record<string, number>>({});
+  // Per-type retention overrides. A missing key means "use the league
+  // window", 0 means keep forever, N means N days.
+  const [sessionTypeRetentionDays, setSessionTypeRetentionDays] = useState<Record<string, number>>({});
+  const setTypeRetentionDays = (typeName: string, days: number | null) => {
+    setSessionTypeRetentionDays(prev => {
+      const next = { ...prev };
+      if (days == null) delete next[typeName];
+      else next[typeName] = days;
+      return next;
+    });
+  };
   const setTypeQualityProfile = (typeName: string, profileId: number) => {
     setSessionTypeQualityProfiles(prev => {
       const next = { ...prev };
@@ -485,6 +505,8 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
         keepAllEvents: existingLeague.keepAllEvents,
         allowHighlights: existingLeague.allowHighlights,
         searchQueryTemplate: existingLeague.searchQueryTemplate,
+        sessionTypeQualityProfiles: existingLeague.sessionTypeQualityProfiles,
+        sessionTypeRetentionDays: existingLeague.sessionTypeRetentionDays,
         tags: existingLeague.tags,
         availableSessionTypesCount: availableSessionTypes.length, // Include to re-run when session types load
         availableEventTypesCount: availableEventTypes.length, // Include to re-run when event types load
@@ -589,6 +611,16 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
       } catch {
         setSessionTypeQualityProfiles({});
       }
+
+      // Per-type retention overrides (stored as a JSON map)
+      try {
+        const parsed = existingLeague.sessionTypeRetentionDays
+          ? JSON.parse(existingLeague.sessionTypeRetentionDays)
+          : {};
+        setSessionTypeRetentionDays(parsed && typeof parsed === 'object' ? parsed : {});
+      } catch {
+        setSessionTypeRetentionDays({});
+      }
     }
   }, [editMode, isOpen, existingLeague, league?.strSport, league?.strLeague, availableSessionTypes, availableEventTypes]);
 
@@ -641,6 +673,7 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
       setSearchTemplatePreview(null);
       setSelectedTags([]);
       setSessionTypeQualityProfiles({});
+      setSessionTypeRetentionDays({});
       setMonitoredFacets(null);
 
       // For fighting sports: default to all parts selected
@@ -837,6 +870,11 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
     const sessionTypeQualityString = Object.keys(prunedOverrides).length > 0
       ? JSON.stringify(prunedOverrides)
       : null;
+    // Keep entries for types that are no longer monitored (a deselected type
+    // may come back), so this is not pruned like the quality map.
+    const sessionTypeRetentionString = Object.keys(sessionTypeRetentionDays).length > 0
+      ? JSON.stringify(sessionTypeRetentionDays)
+      : null;
 
     onAdd(
       league,
@@ -865,7 +903,8 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
       enableDvr,
       keepAllEvents,
       // A league without facets keeps what it has stored.
-      facetSchema ? serializeFacetRules(monitoredFacets) : (existingLeague?.monitoredFacets ?? null)
+      facetSchema ? serializeFacetRules(monitoredFacets) : (existingLeague?.monitoredFacets ?? null),
+      sessionTypeRetentionString
     );
   };
 
@@ -1283,6 +1322,18 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
                                 {isSelected && <CheckIcon className="w-4 h-4 text-white" />}
                               </div>
                             </button>
+                            <div className="mt-2 flex items-center gap-2">
+                              <span className="text-xs text-gray-400">Keep (days)</span>
+                              <input
+                                type="number"
+                                min="0"
+                                placeholder="League default"
+                                value={sessionTypeRetentionDays[sessionType] ?? ''}
+                                onChange={(e) => setTypeRetentionDays(sessionType, parseKeepDaysInput(e.target.value))}
+                                onClick={(e) => e.stopPropagation()}
+                                className="w-24 min-w-0 rounded-lg border border-gray-700 bg-gray-800 px-2 py-1.5 text-sm text-white focus:border-red-600 focus:outline-none"
+                              />
+                            </div>
                             {isSelected && (
                               <div className="mt-2 flex items-center gap-2">
                                 <span className="text-xs text-gray-400">Quality</span>
@@ -1384,6 +1435,18 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
                                 {isSelected && <CheckIcon className="w-4 h-4 text-white" />}
                               </div>
                             </button>
+                            <div className="mt-2 flex items-center gap-2">
+                              <span className="text-xs text-gray-400">Keep (days)</span>
+                              <input
+                                type="number"
+                                min="0"
+                                placeholder="League default"
+                                value={sessionTypeRetentionDays[eventType.id] ?? ''}
+                                onChange={(e) => setTypeRetentionDays(eventType.id, parseKeepDaysInput(e.target.value))}
+                                onClick={(e) => e.stopPropagation()}
+                                className="w-24 min-w-0 rounded-lg border border-gray-700 bg-gray-800 px-2 py-1.5 text-sm text-white focus:border-red-600 focus:outline-none"
+                              />
+                            </div>
                             {isSelected && (
                               <div className="mt-2 flex items-center gap-2">
                                 <span className="text-xs text-gray-400">Quality</span>

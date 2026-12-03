@@ -2369,6 +2369,9 @@ namespace Sportarr.Api.Migrations
                     b.Property<string>("SessionTypeQualityProfiles")
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("SessionTypeRetentionDays")
+                        .HasColumnType("TEXT");
+
                     b.Property<int>("SpecialEventsMonitorType")
                         .HasColumnType("INTEGER");
 

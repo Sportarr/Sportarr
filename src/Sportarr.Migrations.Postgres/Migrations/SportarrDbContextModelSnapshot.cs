@@ -2431,6 +2431,9 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
                     b.Property<string>("SessionTypeQualityProfiles")
                         .HasColumnType("text");
 
+                    b.Property<string>("SessionTypeRetentionDays")
+                        .HasColumnType("text");
+
                     b.Property<int>("SpecialEventsMonitorType")
                         .HasColumnType("integer");
 
