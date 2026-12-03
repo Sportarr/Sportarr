@@ -42,7 +42,8 @@ public class LeagueEventSyncService
         FileRenameService fileRenameService,
         IMetadataWriterService metadataWriterService,
         EventStreamService eventStream,
-        ILogger<LeagueEventSyncService> logger)
+        ILogger<LeagueEventSyncService> logger,
+        EpgSchedulingService epgSchedulingService)
     {
         _db = db;
         _sportarrApiClient = sportarrApiClient;
@@ -50,7 +51,10 @@ public class LeagueEventSyncService
         _metadataWriterService = metadataWriterService;
         _eventStream = eventStream;
         _logger = logger;
+        _epgSchedulingService = epgSchedulingService;
     }
+
+    private readonly EpgSchedulingService _epgSchedulingService;
 
     private readonly EventStreamService _eventStream;
 
@@ -884,7 +888,7 @@ public class LeagueEventSyncService
             {
                 try
                 {
-                    ProcessEvent(apiEvent, league, result, currentSeason, latestSeasonWithData, apiEpisodeMap,
+                    await ProcessEventAsync(apiEvent, league, result, currentSeason, latestSeasonWithData, apiEpisodeMap,
                         existingByExternalId, teamsByExternalId, scheduledRecordingsByEventId,
                         localByDateTitle, apiIds, adoptedLocalEventIds, cupStageSizes, monitoredTeamIds,
                         existingByTsdbId, staleByDateTitle, repeatedSignatures);
@@ -2292,21 +2296,20 @@ public class LeagueEventSyncService
     }
 
     /// <summary>
-    /// Move a scheduled recording to a new start and keep its length. The
-    /// end and the extension baseline move by the same amount, so a time
-    /// change does not count as an extension. The write runs only when the
-    /// row still holds the times that were read, so it cannot undo an
-    /// extension that came in the meantime. Returns false when the row
-    /// changed. The tracked row gets the new times as saved values, so a
-    /// later save does not write them again.
+    /// Move a scheduled recording to new start and end times. The extension
+    /// baseline moves by the same amount as the end, so a time change does
+    /// not count as an extension. The write runs only when the row still
+    /// holds the times that were read, so it cannot undo an extension that
+    /// came in the meantime. Returns false when the row changed. The tracked
+    /// row gets the new times as saved values, so a later save does not
+    /// write them again.
     /// </summary>
-    internal static bool TryRealignScheduledRecording(SportarrDbContext db, DvrRecording rec, DateTime newStart)
+    internal static bool TryMoveScheduledRecording(SportarrDbContext db, DvrRecording rec, DateTime newStart, DateTime newEnd)
     {
         var oldStart = rec.ScheduledStart;
         var oldEnd = rec.ScheduledEnd;
-        var drift = newStart - oldStart;
-        var newEnd = oldEnd + drift;
-        var newOriginal = rec.OriginalScheduledEnd + drift;
+        var endDrift = newEnd - oldEnd;
+        var newOriginal = rec.OriginalScheduledEnd + endDrift;
         var changed = db.DvrRecordings
             .Where(r => r.Id == rec.Id && r.Status == DvrRecordingStatus.Scheduled &&
                         r.ScheduledStart == oldStart && r.ScheduledEnd == oldEnd)
@@ -2329,6 +2332,28 @@ public class LeagueEventSyncService
             property.OriginalValue = value;
             property.IsModified = false;
         }
+    }
+
+    /// <summary>
+    /// Move a scheduled recording to a new start and keep its length.
+    /// </summary>
+    internal static bool TryRealignScheduledRecording(SportarrDbContext db, DvrRecording rec, DateTime newStart)
+        => TryMoveScheduledRecording(db, rec, newStart, rec.ScheduledEnd + (newStart - rec.ScheduledStart));
+
+    /// <summary>
+    /// Whether the guide lists the event on this recording's channel. The
+    /// recording row does not carry its channel, so it is loaded fresh.
+    /// </summary>
+    private async Task<bool> GuideListsEventAsync(DvrRecording rec, Event evt)
+    {
+        var channel = await _db.IptvChannels
+            .AsNoTracking()
+            .FirstOrDefaultAsync(c => c.Id == rec.ChannelId);
+        if (channel == null)
+        {
+            return false;
+        }
+        return await _epgSchedulingService.FindMatchingEpgProgramAsync(evt, channel) != null;
     }
 
     internal static (bool Changed, bool DateChanged) ApplyBroadcastDate(Event existingEvent, Event apiEvent)
@@ -2357,7 +2382,7 @@ public class LeagueEventSyncService
     /// Process a single event from Sportarr API API
     /// </summary>
     /// <param name="apiEpisodeMap">Episode numbers from sportarr.net API (ExternalId -> EpisodeNumber). If null, falls back to local calculation.</param>
-    private void ProcessEvent(Event apiEvent, League league, LeagueEventSyncResult result, string currentSeason, string latestSeasonWithData,
+    private async Task ProcessEventAsync(Event apiEvent, League league, LeagueEventSyncResult result, string currentSeason, string latestSeasonWithData,
         Dictionary<string, int>? apiEpisodeMap,
         Dictionary<string, Event> existingByExternalId,
         Dictionary<string, Team> teamsByExternalId,
@@ -2542,6 +2567,15 @@ public class LeagueEventSyncService
             {
                 if (rec.ScheduledStart == existingEvent.EventDate)
                 {
+                    continue;
+                }
+                // The guide is evidence: a recording that follows it keeps
+                // its times when the event time did not change in this sync.
+                if (!dateChanged && await GuideListsEventAsync(rec, existingEvent))
+                {
+                    _logger.LogInformation(
+                        "[League Event Sync] Recording {RecordingId} follows the guide; its times stay",
+                        rec.Id);
                     continue;
                 }
                 var drift = existingEvent.EventDate - rec.ScheduledStart;

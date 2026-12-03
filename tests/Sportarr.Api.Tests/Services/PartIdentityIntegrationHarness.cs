@@ -89,7 +89,7 @@ internal sealed class PartIdentityIntegrationHarness : IAsyncDisposable
             typeof(EventQueryService), typeof(DelayProfileService), typeof(ReleaseMatchingService), typeof(ReleaseCacheService),
             typeof(ReleaseMatchScorer), typeof(SearchResultCache), typeof(ReleaseProfileService), typeof(QualityDetectionService),
             typeof(IndexerStatusService), typeof(IndexerSearchService), typeof(AutomaticSearchService),
-            typeof(ReleaseVerdictService), typeof(ReleaseChoiceReporter)
+            typeof(ReleaseVerdictService), typeof(ReleaseChoiceReporter), typeof(EpgSchedulingService)
         }) services.AddSingleton(type);
         // A later registration replaces a default above.
         configureServices?.Invoke(services);

@@ -86,6 +86,75 @@ public class DvrAutoSchedulerService : BackgroundService, IManualPassService
             _logger.LogInformation("[DVR Auto-Scheduler] EPG-based scheduling: Scheduled {Count} additional recordings",
                 epgResult.RecordingsScheduled);
         }
+
+        await FollowGuideTimesAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Move default-window recordings onto the guide's times once the guide
+    /// lists the event. A booking made before the guide reached its date
+    /// keeps the 3-hour default window, so without this the times stay at
+    /// the default long after the guide covers them.
+    /// </summary>
+    internal async Task<int> FollowGuideTimesAsync(CancellationToken cancellationToken = default)
+    {
+        using var scope = _serviceProvider.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<SportarrDbContext>();
+        var epgSchedulingService = scope.ServiceProvider.GetRequiredService<EpgSchedulingService>();
+
+        var now = DateTime.UtcNow;
+        var rows = await db.DvrRecordings
+            .Include(r => r.Event)
+            .Include(r => r.Channel)
+            .Where(r => r.Status == DvrRecordingStatus.Scheduled && r.EventId != null && r.ScheduledStart > now)
+            .ToListAsync(cancellationToken);
+
+        var updated = 0;
+        foreach (var rec in rows)
+        {
+            var evt = rec.Event;
+            var channel = rec.Channel;
+            if (evt == null || channel == null)
+            {
+                continue;
+            }
+            var defaultWindow = rec.ScheduledStart == evt.EventDate &&
+                                rec.ScheduledEnd == evt.EventDate.AddHours(EpgSchedulingService.DefaultDurationHours);
+            if (!defaultWindow)
+            {
+                continue;
+            }
+
+            var times = await epgSchedulingService.GetOptimizedRecordingTimesAsync(
+                evt, channel, rec.PrePadding, rec.PostPadding, cancellationToken);
+            if (!times.UsedEpgData)
+            {
+                continue;
+            }
+
+            var newStart = times.OptimizedStartTime.AddMinutes(rec.PrePadding);
+            var newEnd = times.OptimizedEndTime.AddMinutes(-rec.PostPadding);
+            if (newStart == rec.ScheduledStart && newEnd == rec.ScheduledEnd)
+            {
+                continue;
+            }
+
+            var oldStart = rec.ScheduledStart;
+            var oldEnd = rec.ScheduledEnd;
+            if (!LeagueEventSyncService.TryMoveScheduledRecording(db, rec, newStart, newEnd))
+            {
+                continue;
+            }
+            updated++;
+            _logger.LogInformation("[DVR Auto-Scheduler] Recording {RecordingId} follows the guide: {OldStart}-{OldEnd} to {NewStart}-{NewEnd}",
+                rec.Id, oldStart, oldEnd, newStart, newEnd);
+        }
+
+        if (updated > 0)
+        {
+            _logger.LogInformation("[DVR Auto-Scheduler] Moved {Count} default-window recording(s) to guide times", updated);
+        }
+        return updated;
     }
 
     /// <summary>
