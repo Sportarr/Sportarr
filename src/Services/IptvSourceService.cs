@@ -1,3 +1,4 @@
+using System.Net;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Sportarr.Api.Data;
@@ -752,6 +753,17 @@ public class IptvSourceService
 
             return (false, "Connection timed out");
         }
+        catch (Exception ex) when (FindSsrfRefusal(ex) is { } refusal)
+        {
+            // Point the user at the setting that allows a LAN stream source.
+            var error = SsrfRefusalMessage(refusal);
+            channel.Status = IptvChannelStatus.Error;
+            channel.LastChecked = DateTime.UtcNow;
+            channel.LastError = error;
+            await _db.SaveChangesAsync();
+
+            return (false, error);
+        }
         catch (Exception ex)
         {
             channel.Status = IptvChannelStatus.Error;
@@ -761,6 +773,28 @@ public class IptvSourceService
 
             return (false, ex.Message);
         }
+    }
+
+    private static string SsrfRefusalMessage(SsrfRefusedException refusal)
+    {
+        if (IPAddress.TryParse(refusal.Host, out _))
+            return $"Refused to connect to {refusal.Host} because it is a private network address. To allow it, add it to Trusted Stream Networks under IPTV settings > Recording > Advanced.";
+
+        var ips = string.Join(", ", refusal.ResolvedAddresses.Select(a => a.ToString()));
+        if (ips.Length == 0)
+            return $"Refused to connect to {refusal.Host} because it resolves to no public address. To allow it, add the address it resolves to to Trusted Stream Networks under IPTV settings > Recording > Advanced.";
+
+        return $"Refused to connect to {refusal.Host} ({ips}) because it resolves to a private network address. To allow it, add {ips} to Trusted Stream Networks under IPTV settings > Recording > Advanced.";
+    }
+
+    private static SsrfRefusedException? FindSsrfRefusal(Exception ex)
+    {
+        for (var current = ex; current != null; current = current.InnerException)
+        {
+            if (current is SsrfRefusedException refusal)
+                return refusal;
+        }
+        return null;
     }
 
     /// <summary>
