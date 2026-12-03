@@ -1595,6 +1595,18 @@ public class EventPartDetector
         ("Grid Show",         new Regex(@"\bla\s+grille\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
         ("Practice",          new Regex(@"\bessais\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
         ("Race",              new Regex(@"(?<!road\s+)(?<!street\s+)(?<!race\s+)\b(?:la\s+)?course\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        // --- Russian (ru) ---
+        // Гран-при (Grand Prix) is the event name, not a session word. It is
+        // deliberately absent from the rows below: a title that names no
+        // session must not detect one from it.
+        ("Practice 3",        new Regex(@"\bпрактика\s*3\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("Practice 2",        new Regex(@"\bпрактика\s*2\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("Practice 1",        new Regex(@"\bпрактика\s*1\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("Sprint Qualifying", new Regex(@"\bспринт\s*квалификация\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("Sprint",            new Regex(@"\bспринт\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("Qualifying",        new Regex(@"\bквалификация\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("Practice",          new Regex(@"\bпрактика\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)), // bare "практика" -> Practice, normalized to Practice 1
+        ("Race",              new Regex(@"\bгонка\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
         // --- add other languages (it, es, ...) below ---
     };
 

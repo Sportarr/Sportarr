@@ -188,6 +188,8 @@ public class ReleaseMatchingService
         new Regex(@"(?<![0-9A-Za-z])Rd[\s\._\-]*(\d+)(?![0-9A-Za-z])", RegexOptions.Compiled | RegexOptions.IgnoreCase),
         // German release names write "Runde 5" (issue #443).
         new Regex(@"(?<![0-9A-Za-z])Runde[\s\._\-]*(\d+)(?![0-9A-Za-z])", RegexOptions.Compiled | RegexOptions.IgnoreCase),
+        // Russian release names write "Этап 21" for round 21.
+        new Regex(@"(?<![\p{L}\p{N}])Этап[\s\._\-]*(\d+)(?![\p{L}\p{N}])", RegexOptions.Compiled | RegexOptions.IgnoreCase),
         new Regex(@"(?<![0-9A-Za-z])R(\d{1,2})(?![0-9A-Za-z])", RegexOptions.Compiled | RegexOptions.IgnoreCase),
         // Year X can identify rounds outside Formula 1. Check explicit tokens first.
         new Regex(@"(?<![0-9A-Za-z])20[12]\dx(\d{1,2})(?![0-9A-Za-z])", RegexOptions.Compiled | RegexOptions.IgnoreCase), // 2026x02
