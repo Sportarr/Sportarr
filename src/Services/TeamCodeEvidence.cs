@@ -284,12 +284,16 @@ public static class TeamCodeEvidence
             aliases?.Add(trimmed);
     }
 
-    private static IEnumerable<string> SplitAliases(string? value) =>
+    internal static IEnumerable<string> SplitAliases(string? value) =>
         string.IsNullOrWhiteSpace(value)
             ? Array.Empty<string>()
             : value.Split(new[] { ',', '|', '/' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
-    private static bool IsCandidateCode(string token) =>
+    /// <summary>
+    /// Whether the token stands as an upper-case whole word a team code could
+    /// be, with the quality/language/broadcaster tokens ruled out.
+    /// </summary>
+    internal static bool IsCandidateCode(string token) =>
         ReleaseMatchingService.IsShortCode(token) && !NonCodeTokens.Contains(token);
 
     /// <summary>
