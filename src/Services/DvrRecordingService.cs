@@ -1190,56 +1190,52 @@ public class DvrRecordingService
     }
 
     /// <summary>
-    /// Reveal a finished capture and remux it to the configured container.
-    /// Live recordings and catch-up downloads both end here. Returns the path
-    /// the file has afterwards.
+    /// Remux a finished capture to the configured container. A capture keeps
+    /// its hidden name until it has its final one, so a media server never
+    /// sees the transport stream or the intermediate container. Live
+    /// recordings and catch-up downloads both end here. Returns the path the
+    /// file has afterwards.
     /// </summary>
     public async Task<string> FinalizeCapturePathAsync(string? path)
     {
-        // Nothing writes to the capture past this point, so let a media server
-        // see it. This runs before the container check below, because a
-        // recording that keeps its transport stream still has to be revealed,
-        // and before the remux, so the remux writes a visible name.
-        var revealed = await RevealFinishedCaptureAsync(path);
-
-        if (string.IsNullOrEmpty(revealed) ||
-            !revealed.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) ||
-            !File.Exists(revealed))
-            return revealed;
+        if (string.IsNullOrEmpty(path) ||
+            !path.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) ||
+            !File.Exists(path))
+            return path ?? string.Empty;
 
         try
         {
             var config = await _configService.GetConfigAsync();
             var desired = (config.DvrContainer ?? "mp4").TrimStart('.').ToLowerInvariant();
             if (!ContainersCapturedAsTransportStream.Contains(desired))
-                return revealed;
+                return path;
 
             // Never write over a file that already has this name.
-            var target = Path.ChangeExtension(revealed, "." + desired);
+            var target = Path.ChangeExtension(path, "." + desired);
             if (File.Exists(target))
                 target = BuildUnusedCapturePath(target);
 
-            SelfMoveTracker.Register(revealed, target);
-            if (await _ffmpegRecorder.RemuxAsync(revealed, target))
+            SelfMoveTracker.Register(path, target);
+            if (await _ffmpegRecorder.RemuxAsync(path, target))
             {
-                try { File.Delete(revealed); }
+                try { File.Delete(path); }
                 catch (IOException ex)
                 {
-                    _logger.LogWarning(ex, "[DVR] Could not delete capture file {Path} after remux", revealed);
+                    _logger.LogWarning(ex, "[DVR] Could not delete capture file {Path} after remux", path);
                 }
                 return target;
             }
 
             _logger.LogWarning("[DVR] Keeping transport-stream capture {Path}; remux to {Container} failed",
-                revealed, desired);
+                path, desired);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            // The capture is already revealed. Keep its new path so the
+            // The capture keeps its hidden name. Keep the path so the
             // import still finds it.
-            _logger.LogWarning(ex, "[DVR] Could not convert capture {Path} to the configured container", revealed);
+            _logger.LogWarning(ex, "[DVR] Could not convert capture {Path} to the configured container", path);
         }
-        return revealed;
+        return path;
     }
 
     /// <summary>
@@ -2330,9 +2326,28 @@ public class DvrRecordingService
 
     /// <summary>
     /// Rename a direct completed recording after the media probe replaces the
-    /// channel's assumed quality with the file's detected quality.
+    /// channel's assumed quality with the file's detected quality. Also gives
+    /// the finished capture its visible name.
     /// </summary>
     public async Task RenameCompletedOutputAsync(DvrRecording recording)
+    {
+        try
+        {
+            await RenameToDetectedQualityAsync(recording);
+        }
+        finally
+        {
+            // A capture the rename did not move still has to become visible.
+            var revealed = await RevealFinishedCaptureAsync(recording.OutputPath);
+            if (!string.IsNullOrEmpty(revealed))
+                recording.OutputPath = revealed;
+        }
+    }
+
+    /// <summary>
+    /// Rename the capture to its detected-quality name.
+    /// </summary>
+    private async Task RenameToDetectedQualityAsync(DvrRecording recording)
     {
         if (!string.IsNullOrWhiteSpace(recording.ImportMode)
             || !recording.EventId.HasValue

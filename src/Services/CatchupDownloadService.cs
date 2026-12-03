@@ -452,9 +452,8 @@ public class CatchupDownloadService : BackgroundService, IManualPassService
         var dvrService = scoped.GetRequiredService<DvrRecordingService>();
 
         // The download is written under a hidden name so a media server
-        // scan passes over it while it grows. Give it its real name now
-        // that nothing is writing to it. A transport-stream capture also
-        // becomes the container the user configured.
+        // scan passes over it while it grows. The finalize only changes
+        // the container; the rename that follows gives the visible name.
         recording.OutputPath = await dvrService.FinalizeCapturePathAsync(outputPath);
 
         // The post-recording command must get the detected-quality name,
