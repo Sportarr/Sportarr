@@ -91,10 +91,6 @@ public static class MotorsportSeriesMap
         return null;
     }
 
-    private static readonly Regex MotoGpPracticeWord = new(@"\bpractice\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
-    private static readonly Regex NumberedOrFreePractice = new(
-        @"\bfree\s*practice\b|\bfp\s*\d|\bpractice\s*(?:\d|one|two|three)\b",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex RaceNumber = new(@"\brace\s*#?\s*(?<n>[1-3])\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex WarmUpNumber = new(@"\bwarm\s*up\s*(?<n>[1-3])\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex TrailingNumber = new(@"\s(?<n>\d{1,2})$", RegexOptions.Compiled);
@@ -143,12 +139,6 @@ public static class MotorsportSeriesMap
         var normalized = Regex.Replace(title, @"[._-]+", " ");
         if (NamesOtherClass(series, normalized))
             return null;
-
-        // MotoGP runs a session called "Practice" next to "Free Practice 1".
-        // The detector reads a bare "Practice" as Practice 1, so read it here.
-        if (IsGrandPrixSeries(series) && MotoGpPracticeWord.IsMatch(normalized) &&
-            !NumberedOrFreePractice.IsMatch(normalized))
-            return new MotorsportSessionQuery(series, MotorsportSessionKind.Practice, null, anchor, location);
 
         var identity = EventPartDetector.DetectMotorsportSessionIdentity(
             normalized, DetectorLeagueName(series), releaseTitle: false);

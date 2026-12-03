@@ -61,7 +61,7 @@ public class MotorsportSessionRoundTripTests
         var eventSession = EventPartDetector.DetectMotorsportSessionType(eventTitle, league);
         eventSession.Should().NotBeNull("the event names a session");
 
-        var releaseSession = EventPartDetector.DetectMotorsportSessionFromFilename(releaseFile);
+        var releaseSession = EventPartDetector.DetectMotorsportSessionFromFilename(releaseFile, league);
 
         var normalizedEvent = EventPartDetector.NormalizeMotorsportSession(eventSession);
         var normalizedRelease = EventPartDetector.NormalizeMotorsportSession(releaseSession);

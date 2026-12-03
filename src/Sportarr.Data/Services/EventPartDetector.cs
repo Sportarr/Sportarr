@@ -420,10 +420,11 @@ public class EventPartDetector
             new("Test 1", new[] { @"(?<!shakedown[\s._-]?)(?<!pre[\s._-]?season[\s._-]?)\btest[\s._-]*(1|one)\b", @"\btest[\s._-]*day[\s._-]*(1|one)\b", @"\btest[\s._-]*pt[\s._-]*1\b" }),
             new("Test 2", new[] { @"(?<!shakedown[\s._-]?)(?<!pre[\s._-]?season[\s._-]?)\btest[\s._-]*(2|two)\b", @"\btest[\s._-]*day[\s._-]*(2|two)\b", @"\btest[\s._-]*pt[\s._-]*2\b" }),
             new("Test 3", new[] { @"(?<!shakedown[\s._-]?)(?<!pre[\s._-]?season[\s._-]?)\btest[\s._-]*(3|three)\b", @"\btest[\s._-]*day[\s._-]*(3|three)\b", @"\btest[\s._-]*pt[\s._-]*3\b" }),
-            // Practice sessions (most specific first — bare "Practice" falls through to Practice 1)
+            // MotoGP runs a Practice session apart from FP1
             new("Practice 3", new[] { @"\b(free\s*)?practice\s*(3|three)\b", @"\bfp3\b" }),
             new("Practice 2", new[] { @"\b(free\s*)?practice\s*(2|two)\b", @"\bfp2\b" }),
-            new("Practice 1", new[] { @"\b(free\s*)?practice\s*(1|one)?\b", @"\bfp1\b" }),  // Catches bare "Practice"
+            new("Practice 1", new[] { @"\b(free\s*)?practice\s*(1|one)\b", @"\bfree\s*practice\b", @"\bfp1\b" }),
+            new("Practice", new[] { @"\bpractice\b" }),
             new("Warm Up", new[] { @"\bwarm\s*up\b" }),
             // Sprint MUST come before Qualifying (Sprint already has negative lookahead)
             new("Sprint", new[] { @"(?<!qualifying\s)(?<!quali\s)\bsprint\b(?!\s*(qualifying|quali))" }),
@@ -1773,15 +1774,17 @@ public class EventPartDetector
         if (!lower.Contains("shakedown") && IsMotorsportMatch(lower, @"\btest\s*(2|two)\b")) return "Test 2";
         if (!lower.Contains("shakedown") && IsMotorsportMatch(lower, @"\btest\s*(1|one)\b")) return "Test 1";
 
-        // Practice sessions - most specific first, bare "practice" falls through to Practice 1
+        // Practice sessions - most specific first, a bare "practice" is its own session
         if (lower.Contains("practice 3") || lower.Contains("practice three") || lower.Contains("fp3") || lower.Contains("free practice 3"))
             return "Practice 3";
         if (lower.Contains("practice 2") || lower.Contains("practice two") || lower.Contains("fp2") || lower.Contains("free practice 2"))
             return "Practice 2";
         if (lower.Contains("practice 1") || lower.Contains("practice one") || lower.Contains("fp1") || lower.Contains("free practice 1"))
             return "Practice 1";
-        if (lower == "practice" || lower == "free practice")
+        if (lower == "free practice")
             return "Practice 1";
+        if (lower == "practice")
+            return "Practice";
 
         // Sprint sessions (Sprint Qualifying MUST come before Sprint and Qualifying)
         if (lower.Contains("sprint qualifying") || lower.Contains("sprint shootout") || lower.Contains("sprint quali"))
