@@ -423,6 +423,33 @@ public class DvrRecordingService
             {
                 throw new ArgumentException($"Event {request.EventId} not found");
             }
+
+            // A manual schedule replaces the event's own Scheduled rows.
+            // Internal schedulers each create their own row and must not cancel each other.
+            if (request.IsManual)
+            {
+                var windowStart = request.ScheduledStart.AddMinutes(-request.PrePadding);
+                var windowEnd = request.ScheduledEnd.AddMinutes(request.PostPadding);
+
+                var scheduled = await _db.DvrRecordings
+                    .Where(r => r.EventId == request.EventId && r.Status == DvrRecordingStatus.Scheduled)
+                    .ToListAsync();
+                var replaced = scheduled.Where(r => IsReplacementRow(r, windowStart, windowEnd)).ToList();
+                if (replaced.Count > 0)
+                {
+                    foreach (var row in replaced)
+                    {
+                        row.Status = DvrRecordingStatus.Cancelled;
+                        row.LastUpdated = DateTime.UtcNow;
+                        var note = $"Replaced by a manual schedule at {DateTime.UtcNow:o}.";
+                        row.ErrorMessage = string.IsNullOrEmpty(row.ErrorMessage)
+                            ? note
+                            : $"{row.ErrorMessage.TrimEnd()} {note}";
+                    }
+                    _logger.LogInformation("[DVR] Replaced scheduled recording(s) {Ids} for event {EventId}",
+                        string.Join(", ", replaced.Select(r => r.Id)), request.EventId.Value);
+                }
+            }
         }
 
         // Generate title if not provided
@@ -472,6 +499,12 @@ public class DvrRecordingService
             recording.Title, channel.Name, recording.ScheduledStart, recording.ScheduledEnd);
 
         return recording;
+    }
+
+    private static bool IsReplacementRow(DvrRecording row, DateTime windowStart, DateTime windowEnd)
+    {
+        return row.ScheduledStart.AddMinutes(-row.PrePadding) < windowEnd
+            && row.ScheduledEnd.AddMinutes(row.PostPadding) > windowStart;
     }
 
     private static DateTime NormalizeToUtc(DateTime value) => value.Kind switch
@@ -3021,13 +3054,20 @@ public class DvrRecordingService
         var windowStart = request.ScheduledStart.AddMinutes(-request.PrePadding);
         var windowEnd = request.ScheduledEnd.AddMinutes(request.PostPadding);
 
-        // Only Scheduled and Recording rows compete for a slot.
+        // Manual schedules skip the event's own Scheduled rows, which they replace.
         var overlapping = await _db.DvrRecordings
             .Include(r => r.Channel).ThenInclude(c => c!.Source)
             .Where(r => r.Status == DvrRecordingStatus.Scheduled || r.Status == DvrRecordingStatus.Recording)
             .Where(r => r.ScheduledStart.AddMinutes(-r.PrePadding) < windowEnd
                      && r.ScheduledEnd.AddMinutes(r.PostPadding) > windowStart)
             .ToListAsync();
+
+        if (request.IsManual && request.EventId.HasValue)
+        {
+            overlapping = overlapping
+                .Where(r => r.EventId != request.EventId || r.Status != DvrRecordingStatus.Scheduled)
+                .ToList();
+        }
 
         // Per-source MaxStreams check.
         var sameSourceCount = channel.SourceId == 0
