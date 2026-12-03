@@ -255,7 +255,8 @@ public class RssSyncService : BackgroundService
                     knownLeagues,
                     datePeers,
                     roundRaceNumbersByRound,
-                    nascarVenues);
+                    nascarVenues,
+                    config.AcceptAnyMonitoredPart);
 
                 if (matchedEvent == null)
                 {
@@ -278,7 +279,9 @@ public class RssSyncService : BackgroundService
                     EvaluateMatchedRelease(
                         release, matchedEvent, qualityProfile, customFormats, qualityDefinitions, releaseProfiles,
                         releaseEvaluator, releaseProfileService, config.EnableMultiPartEpisodes,
-                        config.DefaultSportsRuntimeMinutes);
+                        config.DefaultSportsRuntimeMinutes,
+                        matchedEvent.MonitoredParts ?? matchedEvent.League?.MonitoredParts,
+                        config.AcceptAnyMonitoredPart);
                     await LiftRejectionsWhenReplacingIptvRecordingAsync(
                         db, release, matchedEvent, config, partDetector, cancellationToken);
 
@@ -486,7 +489,9 @@ public class RssSyncService : BackgroundService
         ReleaseEvaluator releaseEvaluator,
         ReleaseProfileService releaseProfileService,
         bool enableMultiPartEpisodes,
-        int defaultRuntimeMinutes)
+        int defaultRuntimeMinutes,
+        string? monitoredParts = null,
+        bool acceptAnyMonitoredPart = false)
     {
         var isPack = PackImportBoundary.IsPackRelease(
             release.Title, release.IsPack, release.SportarrLeagueId, release.SportarrEventId);
@@ -502,7 +507,9 @@ public class RssSyncService : BackgroundService
             runtimeMinutes: defaultRuntimeMinutes,
             allowHighlights: matchedEvent.League?.AllowHighlights ?? false,
             isSizeExemptPack: isPack,
-            leagueName: matchedEvent.League?.Name);
+            leagueName: matchedEvent.League?.Name,
+            monitoredParts: monitoredParts,
+            acceptAnyMonitoredPart: acceptAnyMonitoredPart);
 
         // Apply evaluation results to release (same as IndexerSearchService does)
         release.Quality = evaluation.Quality;
@@ -655,7 +662,8 @@ public class RssSyncService : BackgroundService
             knownLeagues,
             datePeers,
             roundRaceNumbersByRound,
-            nascarVenues);
+            nascarVenues,
+            config.AcceptAnyMonitoredPart);
 
         if (matchedEvent == null)
         {
@@ -675,7 +683,9 @@ public class RssSyncService : BackgroundService
             EvaluateMatchedRelease(
                 release, matchedEvent, qualityProfile, customFormats, qualityDefinitions, releaseProfiles,
                 releaseEvaluator, releaseProfileService, config.EnableMultiPartEpisodes,
-                config.DefaultSportsRuntimeMinutes);
+                config.DefaultSportsRuntimeMinutes,
+                matchedEvent.MonitoredParts ?? matchedEvent.League?.MonitoredParts,
+                config.AcceptAnyMonitoredPart);
             await LiftRejectionsWhenReplacingIptvRecordingAsync(
                 db, release, matchedEvent, config, partDetector, cancellationToken);
 
@@ -797,7 +807,8 @@ public class RssSyncService : BackgroundService
         IReadOnlyCollection<League> knownLeagues,
         IReadOnlyCollection<Event> datePeers,
         IReadOnlyDictionary<(int? LeagueId, string? Season, string? Round), List<int>> roundRaceNumbersByRound,
-        IReadOnlyDictionary<(int? LeagueId, string? Season), NascarVenueMatchContext> nascarVenues)
+        IReadOnlyDictionary<(int? LeagueId, string? Season), NascarVenueMatchContext> nascarVenues,
+        bool acceptAnyMonitoredPart = false)
     {
         Event? bestMatch = null;
         int bestConfidence = int.MinValue;
@@ -835,7 +846,8 @@ public class RssSyncService : BackgroundService
             roundRaceNumbersByRound.TryGetValue((evt.LeagueId, evt.Season, evt.Round), out var roundRaceNumbers);
             var matchResult = matchingService.ValidateRelease(release, evt, requestedPart, eventUsesParts, preParsed,
                 earlyReleaseLimitDays: earlyLimit, roundRaceNumbers: roundRaceNumbers,
-                knownLeagues: knownLeagues, datePeers: datePeers);
+                knownLeagues: knownLeagues, datePeers: datePeers,
+                acceptAnyMonitoredPart: acceptAnyMonitoredPart);
             if (!matchResult.IsMatch || matchResult.IsHardRejection)
                 continue;
 
@@ -990,6 +1002,22 @@ public class RssSyncService : BackgroundService
         Regex.Replace(text.Replace('.', ' ').Replace('-', ' ').Replace('_', ' '), @"\s+", " ").Trim();
 
     /// <summary>
+    /// The monitored part a release fills when the accept-any-monitored-part
+    /// toggle is on: the part the release is read as, when a monitored part,
+    /// otherwise the first monitored part the release names. Null when nothing
+    /// monitored is named.
+    /// </summary>
+    private static string? MonitoredFillPart(ReleaseSearchResult release, Event evt, EventPartDetector partDetector,
+        IReadOnlyCollection<string> partsArray)
+    {
+        var detected = partDetector.DetectPart(release.Title, evt.Sport ?? string.Empty, evt.Title, evt.League?.Name)?.SegmentName;
+        if (detected != null && EventPartDetector.IsMonitored(partsArray, detected))
+            return detected;
+        var named = PartIdentityResolver.NamedPartNames(release.Title, evt.Sport, evt.Title, evt.League?.Name);
+        return named.FirstOrDefault(name => EventPartDetector.IsMonitored(partsArray, name));
+    }
+
+    /// <summary>
     /// Check if we should grab this release for the matched event.
     /// The profile rank wins before revision and custom format score.
     /// A preferred release can replace a queued item.
@@ -1056,7 +1084,16 @@ public class RssSyncService : BackgroundService
                 {
                     var partsArray = monitoredParts.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
                     if (!EventPartDetector.IsMonitored(partsArray, releasePart))
-                        return (false, $"Part '{releasePart}' not monitored", null);
+                    {
+                        // With the accept-any-monitored-part toggle on, a release that
+                        // names any monitored part is accepted and queued as that part.
+                        var filled = config.AcceptAnyMonitoredPart
+                            ? MonitoredFillPart(release, evt, partDetector, partsArray)
+                            : null;
+                        if (filled == null)
+                            return (false, $"Part '{releasePart}' not monitored", null);
+                        releasePart = filled;
+                    }
                 }
             }
             else

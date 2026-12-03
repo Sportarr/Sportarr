@@ -143,6 +143,14 @@ internal sealed class PartIdentityIntegrationHarness : IAsyncDisposable
         PublishDate = new DateTime(2020, 9, 2, 0, 0, 0, DateTimeKind.Utc), Seeders = 20
     };
 
+    public async Task SetAcceptAnyMonitoredPart(bool on)
+    {
+        var configService = Services.GetRequiredService<ConfigService>();
+        var config = await configService.GetConfigAsync();
+        config.AcceptAnyMonitoredPart = on;
+        await configService.SaveConfigAsync(config);
+    }
+
     public async Task GrabAsync(ReleaseSearchResult release, string? pickedFrom = null)
     {
         var payload = System.Text.Json.JsonSerializer.SerializeToNode(release)!.AsObject();
@@ -196,6 +204,7 @@ internal sealed class PartIdentityIntegrationHarness : IAsyncDisposable
         public string? CompletedDownloadId { get; set; }
         public string? CompletedDownloadPath { get; set; }
         public string? RssResponse { get; set; }
+        public IEnumerable<ReleaseSearchResult>? SearchResults { get; set; }
         public System.Collections.Concurrent.ConcurrentQueue<Uri> SourceRequests { get; } = new();
         public List<string> UnexpectedRequests { get; } = new();
         public System.Collections.Concurrent.ConcurrentQueue<string> ReleaseChoiceBodies { get; } = new();
@@ -220,6 +229,21 @@ internal sealed class PartIdentityIntegrationHarness : IAsyncDisposable
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {
                     Content = new StringContent("{\"episode_number\":1,\"episode_number_authoritative\":true}", Encoding.UTF8, "application/json") });
             if (uri.Host == "part-source.invalid") SourceRequests.Enqueue(uri);
+            if (uri.Host == "part-source.invalid" && SearchResults != null && uri.Query.Contains("t=search"))
+            {
+                var items = SearchResults.Select(r => new System.Xml.Linq.XElement("item",
+                    new System.Xml.Linq.XElement("title", r.Title),
+                    new System.Xml.Linq.XElement("guid", r.Guid ?? ""),
+                    new System.Xml.Linq.XElement("enclosure",
+                        new System.Xml.Linq.XAttribute("url", r.DownloadUrl),
+                        new System.Xml.Linq.XAttribute("length", r.Size),
+                        new System.Xml.Linq.XAttribute("type", "application/x-nzb")),
+                    new System.Xml.Linq.XElement("pubDate", r.PublishDate.ToString("R"))));
+                var doc = new System.Xml.Linq.XDocument(new System.Xml.Linq.XElement("rss",
+                    new System.Xml.Linq.XElement("channel", items)));
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {
+                    Content = new StringContent(doc.ToString(), Encoding.UTF8, "application/rss+xml") });
+            }
             if (uri.Host == "part-source.invalid" && uri.AbsolutePath == "/api" && RssResponse != null)
             {
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {

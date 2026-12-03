@@ -52,7 +52,8 @@ public interface IIndexerSearchService
         bool interactiveSearch = true,
         bool forceRefresh = false,
         bool cacheSuccessfulSources = false,
-        string? leagueName = null);
+        string? leagueName = null,
+        string? monitoredParts = null);
 
     /// <summary>
     /// Search a single indexer

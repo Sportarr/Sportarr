@@ -328,6 +328,24 @@ public class ReleaseMatchingService
         => _sportsParser.Parse(releaseTitle);
 
     /// <summary>
+    /// True when a release names any part that matches the requested part or a
+    /// monitored part. Used only when the accept-any-monitored-part setting is on.
+    /// </summary>
+    private static bool NamesAnyMonitoredPart(string? releaseTitle, Event evt, string requestedPart)
+    {
+        var named = Helpers.PartIdentityResolver.NamedPartNames(releaseTitle, evt.Sport, evt.Title, evt.League?.Name);
+        if (named.Any(name => EventPartDetector.PartNamesMatch(name, requestedPart)))
+            return true;
+        // Null/empty monitored parts means every part is monitored.
+        var monitoredParts = evt.MonitoredParts ?? evt.League?.MonitoredParts;
+        if (string.IsNullOrWhiteSpace(monitoredParts))
+            return named.Count > 0;
+        var monitored = monitoredParts.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return named.Any(name => EventPartDetector.IsMonitored(monitored, name));
+    }
+
+    /// <summary>
     /// Look up the per-indexer EarlyReleaseLimit (days) for a given release.
     /// Returns null if the release has no indexer id, the lookup is missing,
     /// or the indexer doesn't have a limit configured. Callers thread the dict
@@ -351,7 +369,8 @@ public class ReleaseMatchingService
         int? earlyReleaseLimitDays = null,
         IReadOnlyList<int>? roundRaceNumbers = null,
         IReadOnlyCollection<League>? knownLeagues = null,
-        IReadOnlyCollection<Event>? datePeers = null)
+        IReadOnlyCollection<Event>? datePeers = null,
+        bool acceptAnyMonitoredPart = false)
     {
         var result = new ReleaseMatchResult
         {
@@ -1334,6 +1353,11 @@ public class ReleaseMatchingService
                     {
                         result.Confidence += 20;
                         result.MatchReasons.Add($"Part matches: {requestedPart}");
+                    }
+                    else if (acceptAnyMonitoredPart && NamesAnyMonitoredPart(release.Title, evt, requestedPart))
+                    {
+                        result.Confidence += 20;
+                        result.MatchReasons.Add($"Part matches: {requestedPart} (named part)");
                     }
                     else
                     {

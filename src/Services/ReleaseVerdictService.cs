@@ -68,7 +68,8 @@ public class ReleaseVerdictService
 
         var validation = _releaseMatchingService.ValidateRelease(release, evt, part, usesParts,
             earlyReleaseLimitDays: ReleaseMatchingService.ResolveEarlyReleaseLimit(release, earlyReleaseLimits),
-            roundRaceNumbers: roundRaceNumbers, knownLeagues: knownLeagues, datePeers: datePeers);
+            roundRaceNumbers: roundRaceNumbers, knownLeagues: knownLeagues, datePeers: datePeers,
+            acceptAnyMonitoredPart: config.AcceptAnyMonitoredPart);
         var score = _releaseMatchScorer.CalculateMatchScore(
             release.Title, evt, knownLeagues, part, usesParts,
             roundRaceNumbers, venueContext, release.SportarrEventId);
