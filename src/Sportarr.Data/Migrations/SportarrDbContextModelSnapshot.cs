@@ -623,6 +623,9 @@ namespace Sportarr.Api.Migrations
                     b.Property<int>("PostImportMode")
                         .HasColumnType("INTEGER");
 
+                    b.Property<bool>("PreserveOnReplacement")
+                        .HasColumnType("INTEGER");
+
                     b.Property<int>("Priority")
                         .HasColumnType("INTEGER");
 

@@ -1436,16 +1436,24 @@ public class RssSyncService : BackgroundService
 
             if (downloadClient != null && !string.IsNullOrEmpty(current.DownloadId))
             {
-                try
+                if (downloadClient.PreserveOnReplacement)
                 {
-                    await downloadClientService.RemoveDownloadAsync(downloadClient, current.DownloadId, deleteFiles: true);
-                    _logger.LogInformation("[RSS Sync] Cancelled download {DownloadId} to upgrade to better release",
+                    _logger.LogInformation("[RSS Sync] Kept download {DownloadId} in the client while replacing it with a better release",
                         current.DownloadId);
                 }
-                catch (Exception ex)
+                else
                 {
-                    _logger.LogWarning(ex, "[RSS Sync] Failed to cancel download {DownloadId}, proceeding anyway",
-                        current.DownloadId);
+                    try
+                    {
+                        await downloadClientService.RemoveDownloadAsync(downloadClient, current.DownloadId, deleteFiles: true);
+                        _logger.LogInformation("[RSS Sync] Cancelled download {DownloadId} to upgrade to better release",
+                            current.DownloadId);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "[RSS Sync] Failed to cancel download {DownloadId}, proceeding anyway",
+                            current.DownloadId);
+                    }
                 }
 
                 // Complete local cleanup after the client removal attempt.

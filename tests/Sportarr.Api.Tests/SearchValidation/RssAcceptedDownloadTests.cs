@@ -134,6 +134,76 @@ public class RssAcceptedDownloadTests
         }
     }
 
+    [Fact]
+    public async Task PreservingClient_KeepsDownloadAndDropsQueueRow()
+    {
+        var dataPath = Path.Combine(Path.GetTempPath(), "sportarr-rss-preserve-" + Guid.NewGuid());
+        Directory.CreateDirectory(dataPath);
+        try
+        {
+            using var handler = new RecordingClientHandler();
+            using var http = new HttpClient(handler);
+            var httpFactory = Mock.Of<IHttpClientFactory>(f => f.CreateClient(It.IsAny<string>()) == http);
+            var databaseName = Guid.NewGuid().ToString();
+            var services = new ServiceCollection();
+            services.AddDbContext<SportarrDbContext>(o => o.UseInMemoryDatabase(databaseName));
+            using var provider = services.BuildServiceProvider();
+            using var scope = provider.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<SportarrDbContext>();
+            var client = new DownloadClient
+            {
+                Name = "Preserving torrent fixture", Type = DownloadClientType.QBittorrent,
+                Host = "client.invalid", Port = 8080, ApiKey = "fixture", Enabled = true, Category = "sportarr"
+            };
+            // Reflection, not the object initializer, so the flag-on assertion is exercised against the old code too.
+            typeof(DownloadClient).GetProperty("PreserveOnReplacement")?.SetValue(client, true);
+            var evt = new Event { Title = "UFC 9999", Sport = "Fighting", EventDate = DateTime.UtcNow.AddDays(-1) };
+            db.DownloadClients.Add(client);
+            db.Events.Add(evt);
+            await db.SaveChangesAsync();
+            var queued = new DownloadQueueItem
+            {
+                EventId = evt.Id, DownloadClientId = client.Id, DownloadId = "preserve-job-1",
+                Title = "UFC.9999.Main.Card.720p.WEB-DL", Part = "Main Card", Protocol = "Torrent"
+            };
+            db.DownloadQueue.Add(queued);
+            await db.SaveChangesAsync();
+            var config = new ConfigService(new ConfigurationBuilder().AddInMemoryCollection(
+                new Dictionary<string, string?> { ["Sportarr:DataPath"] = dataPath }).Build(),
+                NullLogger<ConfigService>.Instance);
+            using var cache = new MemoryCache(new MemoryCacheOptions());
+            var downloads = new DownloadClientService(httpFactory, NullLoggerFactory.Instance,
+                NullLogger<DownloadClientService>.Instance, cache, config, Mock.Of<IRemotePathMappingService>(), new DownloadOwnershipCoordinator());
+            using var sync = new RssSyncService(provider, NullLogger<RssSyncService>.Instance);
+            var method = typeof(RssSyncService).GetMethod("RemoveAndCancelQueueItemAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var removal = (Task)method.Invoke(sync, new object[] { db, queued, downloads, CancellationToken.None })!;
+
+            await removal;
+
+            handler.Requests.Should().BeEmpty();
+            db.ChangeTracker.Clear();
+            (await db.DownloadQueue.AnyAsync()).Should().BeFalse();
+        }
+        finally
+        {
+            Directory.Delete(dataPath, recursive: true);
+        }
+    }
+
+    private sealed class RecordingClientHandler : HttpMessageHandler
+    {
+        public List<string> Requests { get; } = new();
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Requests.Add(request.RequestUri!.AbsolutePath);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("[]")
+            });
+        }
+    }
+
     private sealed class RemovingClientHandler(CancellationTokenSource cancellation) : HttpMessageHandler
     {
         public bool Deleted { get; private set; }

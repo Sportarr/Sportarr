@@ -645,6 +645,9 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
                     b.Property<int>("PostImportMode")
                         .HasColumnType("integer");
 
+                    b.Property<bool>("PreserveOnReplacement")
+                        .HasColumnType("boolean");
+
                     b.Property<int>("Priority")
                         .HasColumnType("integer");
 
