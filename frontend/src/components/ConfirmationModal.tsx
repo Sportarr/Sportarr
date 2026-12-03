@@ -44,7 +44,7 @@ export default function ConfirmationModal({
         });
       }}
     >
-      <Dialog as="div" className="relative z-50" onClose={onClose}>
+      <Dialog as="div" className="relative z-[70]" onClose={onClose}>
         <Transition.Child
           as={Fragment}
           enter="ease-out duration-300"
@@ -68,7 +68,7 @@ export default function ConfirmationModal({
               leaveFrom="opacity-100 scale-100"
               leaveTo="opacity-0 scale-95"
             >
-              <Dialog.Panel className={`w-full transform bg-gradient-to-br from-gray-900 to-black border border-red-900/30 text-left align-middle shadow-xl transition-all ${mobileFullScreen ? 'flex max-h-dvh flex-col overflow-hidden rounded-t-xl sm:mx-4 sm:max-h-[calc(100vh-2rem)] sm:max-w-md sm:rounded-lg' : 'max-w-md mx-4 max-h-[calc(100vh-2rem)] overflow-y-auto rounded-lg'}`}>
+              <Dialog.Panel className={`w-full transform bg-gradient-to-br from-gray-900 to-black border border-red-900/30 text-left align-middle shadow-xl transition-all ${mobileFullScreen ? 'flex max-h-dvh flex-col overflow-hidden rounded-t-xl sm:mx-4 sm:max-h-[calc(100vh-2rem)] sm:max-w-md sm:rounded-lg' : 'max-w-md mx-4 max-h-[calc(100dvh-2rem)] overflow-y-auto rounded-lg'}`}>
                 <div className={`p-4 md:p-6 ${mobileFullScreen ? 'min-h-0 overflow-y-auto' : ''}`}>
                   <div className="flex items-start gap-3 md:gap-4">
                     <div className="flex-shrink-0 w-10 h-10 md:w-12 md:h-12 rounded-full bg-red-600/20 flex items-center justify-center">

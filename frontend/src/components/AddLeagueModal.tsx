@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useRef, Fragment } from 'react';
 import { toast } from 'sonner';
 import { Dialog, Transition } from '@headlessui/react';
-import { MagnifyingGlassIcon, XMarkIcon, CheckIcon, InformationCircleIcon, ChevronDownIcon } from '@heroicons/react/24/outline';
+import { MagnifyingGlassIcon, XMarkIcon, CheckIcon, ChevronDownIcon } from '@heroicons/react/24/outline';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiDelete, apiGet, apiPost } from '../utils/api';
 import { BUTTON_PRIMARY, BUTTON_SECONDARY } from '../utils/designTokens';
@@ -135,8 +135,7 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
   const [searchForCutoffUnmetEvents, setSearchForCutoffUnmetEvents] = useState(false);
   // For fighting sports: default to all parts selected
   const [monitoredParts, setMonitoredParts] = useState<Set<string>>(new Set());
-  const [selectAllParts, setSelectAllParts] = useState(false);
-  const [applyMonitoredPartsToEvents, setApplyMonitoredPartsToEvents] = useState(true);
+  const [applyMonitoredPartsToEvents] = useState(true);
   // For motorsports: session types to monitor (default to all selected)
   // Note: selectAllSessionTypes starts false to match empty Set, will be set true when availableSessionTypes loads
   const [monitoredSessionTypes, setMonitoredSessionTypes] = useState<Set<string>>(new Set());
@@ -526,20 +525,16 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
         if (isFullEventOnly(existingLeague.monitoredParts)) {
           // Full Event = one whole file, no parts
           setMonitoredParts(new Set([FULL_EVENT_PART]));
-          setSelectAllParts(false);
         } else if (existingLeague.monitoredParts === null || existingLeague.monitoredParts === undefined) {
           // null = all parts selected (default)
           setMonitoredParts(new Set(availableParts));
-          setSelectAllParts(true);
         } else if (existingLeague.monitoredParts === '') {
           // Empty string = no parts selected
           setMonitoredParts(new Set());
-          setSelectAllParts(false);
         } else {
           // Specific parts string
           const parts = existingLeague.monitoredParts.split(',').filter((p: string) => p.trim());
           setMonitoredParts(new Set(parts));
-          setSelectAllParts(parts.length === availableParts.length);
         }
       }
 
@@ -653,10 +648,8 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
       if (isFightingSport(league.strSport)) {
         const defaultParts = getPartOptions(league.strSport);
         setMonitoredParts(new Set(defaultParts));
-        setSelectAllParts(defaultParts.length > 0);
       } else {
         setMonitoredParts(new Set());
-        setSelectAllParts(false);
       }
 
       // For motorsports: default to all session types selected
@@ -742,22 +735,8 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
       // choices. Saving them unchanged also restores each event's own parts.
       const availableParts = league?.strSport ? getPartOptions(league.strSport) : [];
       const next = togglePartChoice(prev, part, availableParts, existingLeague?.partsBeforeFullEvent);
-      setSelectAllParts(availableParts.length > 0 && !next.has(FULL_EVENT_PART) && next.size === availableParts.length);
       return next;
     });
-  };
-
-  const handleSelectAllParts = () => {
-    if (!league?.strSport) return;
-    const availableParts = getPartOptions(league.strSport);
-
-    if (selectAllParts) {
-      setMonitoredParts(new Set());
-      setSelectAllParts(false);
-    } else {
-      setMonitoredParts(new Set(availableParts));
-      setSelectAllParts(true);
-    }
   };
 
   const handleSessionTypeToggle = (sessionType: string) => {
@@ -948,7 +927,6 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
   const selectedCount = selectedTeamIds.size;
   const logoUrl = league?.strBadge || league?.strLogo;
   const availableParts = league ? getPartOptions(league.strSport) : [];
-  const selectedPartsCount = monitoredParts.size;
   // Full Event and the parts exclude each other. Lock the side that cannot apply.
   const fullEventChosen = monitoredParts.has(FULL_EVENT_PART);
   const fullEventLocked = !fullEventChosen &&
@@ -987,7 +965,7 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
         });
       }}
     >
-      <Dialog as="div" className="relative z-50" onClose={onClose}>
+      <Dialog as="div" className="relative z-[60]" onClose={onClose}>
         <Transition.Child
           as={Fragment}
           enter="ease-out duration-300"
@@ -1015,7 +993,7 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
               leaveFrom="opacity-100 scale-100"
               leaveTo="opacity-0 scale-95"
             >
-              <Dialog.Panel className="w-full max-w-4xl mx-2 md:mx-4 transform max-h-[calc(100vh-2rem)] overflow-y-auto rounded-lg bg-gradient-to-br from-gray-900 to-black border border-red-900/30 text-left align-middle shadow-xl transition-all">
+              <Dialog.Panel className="w-full max-w-4xl mx-2 md:mx-4 transform max-h-[calc(100dvh-2rem)] overflow-y-auto rounded-lg bg-gradient-to-br from-gray-900 to-black border border-red-900/30 text-left align-middle shadow-xl transition-all">
                 {/* Header */}
                 <div className="border-b border-red-900/30 p-4 md:p-6">
                   <div className="flex items-start justify-between">
