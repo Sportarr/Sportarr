@@ -1698,6 +1698,10 @@ public class EventPartDetector
         // Clean the filename for matching (replace dots/underscores with spaces)
         var cleanFilename = filename.Replace('.', ' ').Replace('_', ' ').Replace('-', ' ').ToLowerInvariant();
 
+        // Gear Up is the MotoGP pre-show. The file name parser reads it the same way.
+        if (IsMotorsportMatch(cleanFilename, @"\bgear[\s\-_.]*up\b", RegexOptions.IgnoreCase))
+            return "Pre-Show";
+
         // Exclude bonus/recap content and partial-day splits from session detection
         // e.g., "Ted's Sprint Race Notebook" contains "Sprint" but is NOT a Sprint session
         // e.g., "Test Two Day Two Morning" is a partial file — prefer full-day releases
