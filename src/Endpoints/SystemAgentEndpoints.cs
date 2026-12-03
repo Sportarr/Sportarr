@@ -46,6 +46,14 @@ public static class SystemAgentEndpoints
                     // dynamic-lookup scraper addon instead.
                     downloadUrl = "/api/system/agents/kodi/download",
                     repositoryUrl = "https://raw.githubusercontent.com/Sportarr/Sportarr/main/agents/kodi/repo/addons.xml"
+                },
+                new
+                {
+                    name = "Silo",
+                    type = "silo",
+                    available = true,
+                    downloadUrl = "/api/system/agents/silo/download",
+                    repositoryUrl = "https://github.com/Silo-Server/silo-plugin-metadata-sportarr"
                 }
             };
 
@@ -103,6 +111,9 @@ public static class SystemAgentEndpoints
             logger.LogWarning("Could not find Kodi addon asset in GitHub releases, redirecting to releases page");
             context.Response.Redirect("https://github.com/Sportarr/Sportarr/releases/latest", permanent: false);
         });
+
+        // Silo-Server builds and releases this plugin, so the link goes to their releases.
+        app.MapGet("/api/system/agents/silo/download", (HttpContext context) => context.Response.Redirect("https://github.com/Silo-Server/silo-plugin-metadata-sportarr/releases/latest", permanent: false));
 
         return app;
     }
