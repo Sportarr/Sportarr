@@ -68,6 +68,16 @@ public class MissingFileStampTests
     }
 
     [Fact]
+    public void MarkPresent_ClearsTheUnmonitoredPartFlag()
+    {
+        var file = new EventFile { FilePath = "/media/a.mkv", Exists = false, PartUnmonitoredByScan = true };
+
+        file.MarkPresent();
+
+        file.PartUnmonitoredByScan.Should().BeFalse("a later deletion must unmonitor the part again");
+    }
+
+    [Fact]
     public async Task TheDiskScan_StampsOlderMissingRows_AndQueuesFilesWithoutValues()
     {
         var root = Path.Combine(Path.GetTempPath(), "sportarr-missing-stamp-" + Guid.NewGuid());

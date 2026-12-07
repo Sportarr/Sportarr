@@ -1420,6 +1420,9 @@ namespace Sportarr.Api.Migrations
                     b.Property<int?>("PartNumber")
                         .HasColumnType("INTEGER");
 
+                    b.Property<bool>("PartUnmonitoredByScan")
+                        .HasColumnType("INTEGER");
+
                     b.Property<string>("Quality")
                         .HasMaxLength(200)
                         .HasColumnType("TEXT");

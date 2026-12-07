@@ -529,6 +529,13 @@ public class EventFile
     public DateTime? MissingSince { get; set; }
 
     /// <summary>
+    /// True when the disk scan unmonitored this file's part after the file
+    /// was deleted. Later scans skip a flagged part, so a manual re-monitor
+    /// of the part survives. The flag clears when the file is found again.
+    /// </summary>
+    public bool PartUnmonitoredByScan { get; set; }
+
+    /// <summary>
     /// Mark the file missing, but do not start the grace-period clock. Only
     /// the disk scan starts it, because only the scan checks whether the
     /// root folder looks like a share that is down. A file that stays
@@ -541,11 +548,15 @@ public class EventFile
         Exists = false;
     }
 
-    /// <summary>Mark the file present and stop the grace-period clock.</summary>
+    /// <summary>
+    /// Mark the file present, stop the grace-period clock, and clear the
+    /// unmonitored-part flag, so a later deletion unmonitors the part again.
+    /// </summary>
     public void MarkPresent()
     {
         Exists = true;
         MissingSince = null;
+        PartUnmonitoredByScan = false;
     }
 
     /// <summary>

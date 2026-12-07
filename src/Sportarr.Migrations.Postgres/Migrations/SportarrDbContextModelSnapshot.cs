@@ -1458,6 +1458,9 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
                     b.Property<int?>("PartNumber")
                         .HasColumnType("integer");
 
+                    b.Property<bool>("PartUnmonitoredByScan")
+                        .HasColumnType("boolean");
+
                     b.Property<string>("Quality")
                         .HasMaxLength(200)
                         .HasColumnType("character varying(200)");

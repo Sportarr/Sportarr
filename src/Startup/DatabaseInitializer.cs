@@ -2763,6 +2763,7 @@ public static class DatabaseInitializer
         EnsureColumn(db, "Leagues", "PartsBeforeFullEvent", "TEXT NULL");
         EnsureColumn(db, "Events", "PartsBeforeFullEvent", "TEXT NULL");
         EnsureColumn(db, "EventFiles", "IsParked", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(db, "EventFiles", "PartUnmonitoredByScan", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "IptvSources", "DetectedCatchupMode", "TEXT");
         EnsureColumn(db, "IptvSources", "FfmpegInputArgs", "TEXT");
         EnsureColumn(db, "EpgSources", "Priority", "INTEGER NOT NULL DEFAULT 25");
