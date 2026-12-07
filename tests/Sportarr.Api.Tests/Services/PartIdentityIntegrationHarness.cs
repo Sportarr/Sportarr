@@ -91,6 +91,7 @@ internal sealed class PartIdentityIntegrationHarness : IAsyncDisposable
             typeof(IndexerStatusService), typeof(IndexerSearchService), typeof(AutomaticSearchService),
             typeof(ReleaseVerdictService), typeof(ReleaseChoiceReporter), typeof(EpgSchedulingService)
         }) services.AddSingleton(type);
+        services.AddSingleton<INotificationService>(sp => sp.GetRequiredService<NotificationService>());
         // A later registration replaces a default above.
         configureServices?.Invoke(services);
         var app = builder.Build();

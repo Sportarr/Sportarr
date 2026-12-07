@@ -1458,8 +1458,9 @@ public class TaskService : ITaskService
                         {
                             throw new Exception(gapResult.Message ?? "Missing-season sync failed");
                         }
-                        await onProgress(100,
-                            $"{summary}; recovered {gapResult.NewCount} event(s) from season(s) {string.Join(", ", missing)}");
+                        await onProgress(100, WithSeasonLimitNote(
+                            $"{summary}; recovered {gapResult.NewCount} event(s) from season(s) {string.Join(", ", missing)}",
+                            gapResult));
                         return;
                     }
                 }
@@ -1492,8 +1493,18 @@ public class TaskService : ITaskService
 
         // An empty result needs a reason in the task row. The league page
         // shows this text when it has no events to list.
-        await onProgress(100, result.DescribeNothingSynced() ??
+        await onProgress(100, WithSeasonLimitNote(
+            result.DescribeNothingSynced() ??
             $"Refresh complete: {result.NewCount} new, {result.UpdatedCount} updated, " +
-            $"{result.RemovedCount} removed, {result.FailedCount} failed");
+            $"{result.RemovedCount} removed, {result.FailedCount} failed",
+            result));
+    }
+
+    // A season the data source answered short may be missing events.
+    // The note joins the refresh summary in the task row.
+    internal static string WithSeasonLimitNote(string summary, LeagueEventSyncResult result)
+    {
+        var note = result.DescribePossiblyTruncatedSeasons();
+        return note == null ? summary : $"{summary.TrimEnd('.')}. {note}";
     }
 }

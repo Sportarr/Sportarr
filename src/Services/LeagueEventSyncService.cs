@@ -15,6 +15,7 @@ public class LeagueEventSyncService
     private readonly SportarrApiClient _sportarrApiClient;
     private readonly FileRenameService _fileRenameService;
     private readonly IMetadataWriterService _metadataWriterService;
+    private readonly INotificationService _notificationService;
     private readonly ILogger<LeagueEventSyncService> _logger;
 
     // Track seasons that need episode renumbering due to date changes
@@ -24,6 +25,12 @@ public class LeagueEventSyncService
     // limits the events one sync asks about. The events past the cap stay
     // as they are until a later sync.
     private const int MaxStaleEventLookups = 50;
+
+    // TheSportsDB answers one season with at most this many events on its
+    // premium tier, and the hub seeds a season from that answer. This is
+    // the fallback count only: with no episode map to measure against, a
+    // season arriving at exactly this count may be missing events.
+    internal const int SeasonEventLimit = 3000;
 
     // Moves the lookup window on each sync in this process.
     private static int _lookupRound;
@@ -36,12 +43,22 @@ public class LeagueEventSyncService
     // Forgets the ids the hub answered with no event.
     internal static void ForgetEmptyLookups() => _emptyLookups.Clear();
 
+    // League-season pairs already announced as short, and when to
+    // announce them again. A season that stays short is announced at
+    // most once per TTL, not on every sync.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _shortSeasonNotices = new();
+    private static readonly TimeSpan ShortSeasonNoticeTtl = TimeSpan.FromHours(24);
+
+    // Forgets the short-season announcements.
+    internal static void ForgetShortSeasonNotices() => _shortSeasonNotices.Clear();
+
     public LeagueEventSyncService(
         SportarrDbContext db,
         SportarrApiClient sportarrApiClient,
         FileRenameService fileRenameService,
         IMetadataWriterService metadataWriterService,
         EventStreamService eventStream,
+        INotificationService notificationService,
         ILogger<LeagueEventSyncService> logger,
         EpgSchedulingService epgSchedulingService)
     {
@@ -50,6 +67,7 @@ public class LeagueEventSyncService
         _fileRenameService = fileRenameService;
         _metadataWriterService = metadataWriterService;
         _eventStream = eventStream;
+        _notificationService = notificationService;
         _logger = logger;
         _epgSchedulingService = epgSchedulingService;
     }
@@ -691,6 +709,22 @@ public class LeagueEventSyncService
                     season);
             }
 
+            // A season the source answered short of the events the hub holds
+            // is cut. The hub numbers a season sequentially, so the highest
+            // episode number is the count the hub holds, and an answer below
+            // it is short at any size. The source limit is the fallback when
+            // no episode map arrives.
+            var seasonIsShort = apiEpisodeMap is { Count: > 0 }
+                ? events.Count < apiEpisodeMap.Values.Max()
+                : events.Count == SeasonEventLimit;
+            if (seasonIsShort)
+            {
+                result.PossiblyTruncatedSeasons.Add(season);
+                _logger.LogWarning(
+                    "[League Event Sync] Season {Season}: the data source answered with {Answered} events. The season may be missing events; a later sync may bring more.",
+                    season, events.Count);
+            }
+
             // Filter events by monitored teams if team-based filtering is enabled.
             // Finals and playoff rounds can bypass the filter when the league
             // opts in (MonitorFinals / MonitorPlayoffs) — users who follow one
@@ -936,10 +970,19 @@ public class LeagueEventSyncService
                 processingFailedSeasons.Add(season);
             }
 
+            // A short answer is not a complete season: the events the
+            // answer left out can still be local. Record the season as
+            // failed so the removal pass holds those rows until a sync
+            // gets the whole season.
+            //
             // An empty answer, or one with no ids, is not proof that the
-            // season holds nothing. The stale cleanup checks these seasons
-            // again below.
-            if (originalEventCount > 0 && apiExternalIds.Count > 0)
+            // season holds nothing either. The stale cleanup checks these
+            // seasons again below.
+            if (seasonIsShort)
+            {
+                failedSeasons.Add(season);
+            }
+            else if (originalEventCount > 0 && apiExternalIds.Count > 0)
             {
                 completeSeasons.Add(season);
             }
@@ -1851,6 +1894,45 @@ public class LeagueEventSyncService
         result.Success = true;
         result.Message = $"Synced {result.NewCount} new events, updated {result.UpdatedCount} events, skipped {result.SkippedCount} duplicates";
         _logger.LogInformation("[League Event Sync] Completed: {Message}", result.Message);
+
+        // The system notification. The scheduled sync passes discard the
+        // result, so the note goes out from here, naming every season the
+        // source answered short. A season that stays short is announced
+        // once per TTL, not on every sync.
+        var noticeNow = DateTime.UtcNow;
+        var unannouncedSeasons = result.PossiblyTruncatedSeasons
+            .Where(s => !_shortSeasonNotices.TryGetValue($"{league.Id}|{s}", out var announced) || announced <= noticeNow)
+            .ToList();
+        if (unannouncedSeasons.Count > 0)
+        {
+            try
+            {
+                var delivered = await _notificationService.SendNotificationAsync(
+                    NotificationTrigger.OnHealthIssue,
+                    $"Incomplete season: {league.Name}",
+                    result.DescribePossiblyTruncatedSeasons()!,
+                    new NotificationEventData
+                    {
+                        League = league.Name,
+                        LeagueId = league.Id,
+                        Sport = league.Sport,
+                    },
+                    league.Tags);
+                // Remember only a delivered announcement, so a season
+                // nobody was told about is announced again next sync.
+                if (delivered)
+                {
+                    foreach (var s in result.PossiblyTruncatedSeasons)
+                    {
+                        _shortSeasonNotices[$"{league.Id}|{s}"] = noticeNow + ShortSeasonNoticeTtl;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "[League Event Sync] Failed to send the short-season notification for '{League}'", league.Name);
+            }
+        }
 
         // Baseline/proof line. eventsProcessed is the work the per-event
         // loop actually touched; dbCommands divided by eventsProcessed is
@@ -3466,6 +3548,11 @@ public class LeagueEventSyncResult
     // events that involve none of the followed teams.
     public int FilteredOutCount { get; set; }
 
+    // Seasons the data source answered short of the events the hub
+    // holds. A short season may be missing events the source has not
+    // sent yet.
+    public List<string> PossiblyTruncatedSeasons { get; } = new();
+
     /// <summary>
     /// A plain sentence that says why a sync found nothing, or null when it
     /// found, changed or removed at least one event. A sync with an empty
@@ -3490,5 +3577,24 @@ public class LeagueEventSyncResult
             return "Sportarr's data source did not return any events for this league. It may be busy or offline. Try Sync again later.";
 
         return "Sportarr's data source has no events for this league yet. Try Sync again later.";
+    }
+
+    /// <summary>
+    /// Names the seasons the data source answered short, or null when
+    /// none were. A short season may hold more events; the rest can
+    /// arrive on a later sync.
+    /// </summary>
+    public string? DescribePossiblyTruncatedSeasons()
+    {
+        if (PossiblyTruncatedSeasons.Count == 0)
+            return null;
+
+        var seasons = string.Join(", ", PossiblyTruncatedSeasons);
+        if (PossiblyTruncatedSeasons.Count == 1)
+        {
+            return $"The data source answered season {seasons} with fewer events than the hub holds. The season may have more events. Try Sync again later.";
+        }
+
+        return $"The data source answered seasons {seasons} with fewer events than the hub holds. These seasons may have more events. Try Sync again later.";
     }
 }
