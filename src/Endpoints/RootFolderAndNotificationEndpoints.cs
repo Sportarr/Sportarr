@@ -12,6 +12,9 @@ namespace Sportarr.Api.Endpoints;
 
 public static class RootFolderAndNotificationEndpoints
 {
+    // At the root these hold only kernel and device entries, never user files.
+    private static readonly string[] KernelFolders = { "/proc", "/sys", "/dev" };
+
     public static IEndpointRouteBuilder MapRootFolderAndNotificationEndpoints(this IEndpointRouteBuilder app)
     {
 // API: Root Folders Management
@@ -220,7 +223,13 @@ app.MapGet("/api/filesystem", (string? path, bool? includeFiles) =>
 {
     try
     {
-        // Default to root drives if no path provided
+        // On Unix the drive list holds every mount point, so the browser
+        // lists the folders of the root instead.
+        if (string.IsNullOrEmpty(path) && !OperatingSystem.IsWindows())
+        {
+            path = "/";
+        }
+
         if (string.IsNullOrEmpty(path))
         {
             var drives = DriveInfo.GetDrives()
@@ -251,9 +260,12 @@ app.MapGet("/api/filesystem", (string? path, bool? includeFiles) =>
         var directoryInfo = new DirectoryInfo(path);
         var parent = directoryInfo.Parent?.FullName;
 
+        var hideKernelFolders = !OperatingSystem.IsWindows() && directoryInfo.Parent is null;
+
         // Get subdirectories
         var directories = directoryInfo.GetDirectories()
             .Where(d => !d.Attributes.HasFlag(FileAttributes.System) && !d.Attributes.HasFlag(FileAttributes.Hidden))
+            .Where(d => !hideKernelFolders || !KernelFolders.Contains(d.FullName))
             .Select(d => new
             {
                 type = "folder",
