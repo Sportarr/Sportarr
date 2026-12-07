@@ -784,16 +784,16 @@ public class ReleaseMatchingService
             var hasExactPreseasonDate = SearchNormalizationService.HasExactDatedPreseasonIdentity(
                 release.Title, parseResult.EventDate, evt);
             if (releaseRoundMatch.Success &&
-                int.TryParse(releaseRoundMatch.Groups[1].Value, out var releaseRound) &&
+                int.TryParse(releaseRoundMatch.Groups[1].Value, out var scheduleRound) &&
                 int.TryParse(evt.Round, out var eventRound) &&
-                releaseRound != eventRound &&
+                scheduleRound != eventRound &&
                 !(isTeamPack && TeamScheduleRoundRangeIncludesEvent(release.Title, releaseRoundMatch,
-                    releaseRound, eventRound)) &&
+                    scheduleRound, eventRound)) &&
                 !(eventRound == 500 && hasExactPreseasonDate))
             {
                 result.Confidence = 0;
                 result.IsHardRejection = true;
-                result.Rejections.Add($"Round mismatch: release is round {releaseRound}, event is round {eventRound}");
+                result.Rejections.Add($"Round mismatch: release is round {scheduleRound}, event is round {eventRound}");
                 return result;
             }
         }
@@ -1416,6 +1416,9 @@ public class ReleaseMatchingService
         // For motorsport events, each session (FP1, FP2, Qualifying, Race) is a separate event
         // We need to ensure "FP1" releases match "Free Practice 1" events, not "Race" events
         var isMotorsport = EventPartDetector.IsMotorsport(evt.Sport ?? "");
+        // A country-only F1 release carries its round only in the year-x token.
+        var sharedCountry = formulaOne ? GetSharedCountryOnly(normalizedRelease) : null;
+        int? releaseRound = null;
         if (isMotorsport)
         {
             // Detect session type from both event title and release filename
@@ -1494,7 +1497,16 @@ public class ReleaseMatchingService
             // For motorsport events, Round 20 release should NOT match Round 22 event
             // Extract round from release title and compare to event's Round field
             // F1 uploader numbers do not reliably identify championship rounds.
-            var releaseRound = ExtractRoundNumber(release.Title, includeYearX: !formulaOne);
+            releaseRound = ExtractRoundNumber(release.Title, includeYearX: !formulaOne);
+            if (releaseRound == null && sharedCountry != null)
+            {
+                // A country-only release has no explicit round token. Read the
+                // round from the year-x token, dropping season-wide indices such
+                // as 2026x98, which are not rounds.
+                var yearXRound = ExtractRoundNumber(release.Title, includeYearX: true);
+                if (yearXRound.HasValue && yearXRound.Value <= MaxFormulaOneRound)
+                    releaseRound = yearXRound.Value;
+            }
             var eventRound = !string.IsNullOrEmpty(evt.Round) ? ExtractRoundNumber($"Round {evt.Round}") : null;
 
             if (releaseRound.HasValue && eventRound.HasValue)
@@ -1588,8 +1600,14 @@ public class ReleaseMatchingService
         // containing a DIFFERENT known location (e.g., "Thailand")
         if (isMotorsport && motoGpIdentity == MotoGpGrandPrixMatch.NotApplicable)
         {
+            // A shared country does not say which of its races a release is.
+            // The round number fixes the event, so the location check does not.
+            var roundIdentifiesRace = sharedCountry != null &&
+                result.MatchReasons.Contains($"Round number matches: Round {releaseRound}") &&
+                EventIsInCountry(normalizedEvent, sharedCountry);
+
             var conflictingLocation = DetectConflictingLocation(release.Title, evt.Title, out var namesEventLocation);
-            if (conflictingLocation != null)
+            if (conflictingLocation != null && !roundIdentifiesRace)
             {
                 result.Confidence -= 100;
                 result.IsHardRejection = true;
@@ -1607,7 +1625,7 @@ public class ReleaseMatchingService
                 result.MatchReasons.Add("Release names the event location");
             }
 
-            if (ambiguousFormulaOneYearX && !result.IsHardRejection)
+            if (ambiguousFormulaOneYearX && !result.IsHardRejection && !roundIdentifiesRace)
             {
                 var selectedRace = GetPrimaryMotorsportLocation(normalizedEvent);
                 var namedRace = GetPrimaryMotorsportLocation(normalizedRelease, releaseTitle: true);
@@ -3347,6 +3365,28 @@ public class ReleaseMatchingService
         { "Morocco", new(StringComparer.OrdinalIgnoreCase) { "Moroccan", "Marrakech" } },
     };
 
+    // A country that hosts more than one Grand Prix does not say which of its
+    // races a release is; the round number decides.
+    private static readonly Dictionary<string, string> SharedCountryNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["United States"] = "United States",
+        ["USA"] = "United States",
+        ["America"] = "United States",
+        ["American"] = "United States",
+        ["Etats Unis"] = "United States",
+        ["Vereinigte Staaten"] = "United States",
+        ["Stati Uniti"] = "United States",
+        ["Estados Unidos"] = "United States",
+        ["Italy"] = "Italy",
+        ["Italian"] = "Italy",
+        ["Italie"] = "Italy",
+        ["Italien"] = "Italy",
+        ["Italia"] = "Italy",
+    };
+
+    // Groups that number every session write "2026x98". No season has 30 rounds.
+    private const int MaxFormulaOneRound = 30;
+
     // These place names are also broadcaster names: "Sky Sport Italia",
     // "Sky Deutschland", "DAZN Espana", "ESPN Brasil". Such a name counts as
     // a place only after a race name, as in "GP Italia" or "Grosser Preis
@@ -3398,6 +3438,47 @@ public class ReleaseMatchingService
     private static bool IsRaceOfItsOwn(string child, string parent) =>
         GetOwnRace(child, parent) != null;
 
+    // The country a country-only release names, or null when the release names
+    // a race of its own. Lengthy non-shared names (Las Vegas, Miami, Austin,
+    // COTA, Monza, Imola, Brazil) are races, not the country alone.
+    private static string? GetSharedCountryOnly(string normalizedRelease)
+    {
+        foreach (var (name, country) in SharedCountryNames)
+        {
+            if (!NamesPlace(normalizedRelease, name)) continue;
+
+            foreach (var (location, aliases) in MotorsportLocations)
+            {
+                foreach (var other in aliases.Append(location))
+                {
+                    if (other.Length > 2 && !SharedCountryNames.ContainsKey(other) &&
+                        NamesPlace(normalizedRelease, other))
+                        return null;
+                }
+            }
+
+            return country;
+        }
+
+        return null;
+    }
+
+    // True when the event names the country itself, or one of its circuits.
+    private static bool EventIsInCountry(string normalizedEvent, string country)
+    {
+        if (HasMotorsportLocation(normalizedEvent, country)) return true;
+        if (!LocationHierarchy.TryGetValue(country, out var children)) return false;
+
+        foreach (var child in children)
+        {
+            var race = GetOwnRace(child, country);
+            if (race != null && HasMotorsportLocation(normalizedEvent, race)) return true;
+            if (HasMotorsportLocation(normalizedEvent, child)) return true;
+        }
+
+        return false;
+    }
+
     private static string? GetOwnRace(string child, string parent)
     {
         if (MotorsportLocations.ContainsKey(child))
@@ -3439,7 +3520,12 @@ public class ReleaseMatchingService
 
     private static bool HasMotorsportLocation(string normalizedTitle, string location)
     {
-        var names = MotorsportLocations[location].Append(location);
+        // A location child such as Monza or Austin is an alias, not a key.
+        // Match the child itself when it has no entry.
+        var aliases = MotorsportLocations.TryGetValue(location, out var found)
+            ? found
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var names = aliases.Append(location);
         return names.Any(name => !SearchNormalizationService.SceneLanguageTags.Contains(name) &&
             (BroadcasterPlaceNames.Contains(name)
                 ? FindBroadcasterPlace(normalizedTitle, name) != null
