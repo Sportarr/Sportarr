@@ -8,12 +8,12 @@
     "category": "Metadata",
     "versions": [
       {
-        "version": "4.1.12.1122",
-        "changelog": "See https://github.com/Sportarr/Sportarr/releases/tag/v4.1.12.1122",
+        "version": "4.1.13.1123",
+        "changelog": "See https://github.com/Sportarr/Sportarr/releases/tag/v4.1.13.1123",
         "targetAbi": "10.10.0.0",
-        "sourceUrl": "https://github.com/Sportarr/Sportarr/releases/download/v4.1.12.1122/sportarr-jellyfin-plugin_4.1.12.1122.zip",
-        "checksum": "46c5762c50aa8391146d2deccf125c37",
-        "timestamp": "2026-11-10T02:59:55Z"
+        "sourceUrl": "https://github.com/Sportarr/Sportarr/releases/download/v4.1.13.1123/sportarr-jellyfin-plugin_4.1.13.1123.zip",
+        "checksum": "b73b2c687987e5fe4a5c38ae778c7e18",
+        "timestamp": "2026-12-08T00:43:36Z"
       }
     ]
   }
