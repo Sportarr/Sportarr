@@ -94,7 +94,7 @@ public static class SsrfGuard
         var target = addresses.FirstOrDefault(a => IsPublicAddress(a) || IsTrustedAddress(a, trusted));
         if (target == null)
         {
-            throw new IOException("SSRF guard: refused connection to a non-public address.");
+            throw new SsrfRefusedException(endpoint.Host, addresses);
         }
 
         var socket = new Socket(target.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
@@ -281,4 +281,23 @@ public static class SsrfGuard
         // Unknown address family — reject.
         return false;
     }
+}
+
+/// <summary>
+/// Thrown when the guard refuses a connection because no resolved address is public or
+/// trusted. Carries the host and every resolved address so the caller can tell the user
+/// exactly what to allow.
+/// </summary>
+public sealed class SsrfRefusedException : IOException
+{
+    public SsrfRefusedException(string host, IReadOnlyList<IPAddress> resolvedAddresses)
+        : base("SSRF guard: refused connection to a non-public address.")
+    {
+        Host = host;
+        ResolvedAddresses = resolvedAddresses ?? Array.Empty<IPAddress>();
+    }
+
+    public string Host { get; }
+
+    public IReadOnlyList<IPAddress> ResolvedAddresses { get; }
 }

@@ -161,6 +161,7 @@ export default function OnboardingWizard({ onClose, onComplete, isFirstRunGuide 
   const [dcHost, setDcHost] = useState('localhost');
   const [dcFormTouched, setDcFormTouched] = useState(false);
   const [dcPort, setDcPort] = useState(8080);
+  const [dcUseSsl, setDcUseSsl] = useState(false);
   const [dcUser, setDcUser] = useState('');
   const [dcPass, setDcPass] = useState('');
   const [dcApiKey, setDcApiKey] = useState('');
@@ -169,7 +170,7 @@ export default function OnboardingWizard({ onClose, onComplete, isFirstRunGuide 
   const [editingClientId, setEditingClientId] = useState<number | null>(null);
 
   // Indexer form plus the editable list of saved indexers. The API key is
-  // shown for the Prowlarr instructions so the user can copy it straight in.
+  // shown for the indexer manager instructions so the user can copy it straight in.
   const [ixProtocol, setIxProtocol] = useState<'usenet' | 'torrent'>('usenet');
   const [ixName, setIxName] = useState('');
   const [ixUrl, setIxUrl] = useState('');
@@ -330,7 +331,7 @@ export default function OnboardingWizard({ onClose, onComplete, isFirstRunGuide 
     return () => { cancelled = true; clearTimeout(timer); };
   }, [rootPath, stepKey]);
 
-  // Sportarr's own API key (bootstrapped on window), handed to the Prowlarr
+  // Sportarr's own API key (bootstrapped on window), handed to the indexer manager
   // instructions with a copy button so the user never leaves the wizard.
   useEffect(() => {
     if (stepKey !== 'indexer' || sportarrApiKey) return;
@@ -395,16 +396,37 @@ export default function OnboardingWizard({ onClose, onComplete, isFirstRunGuide 
     }
   };
 
+  // Pasted URLs carry the scheme and port, so the checkbox and port box track the URL.
+  const handleHostChange = (raw: string) => {
+    setDcFormTouched(true);
+    setDcHost(raw);
+    const hadScheme = /^https?:\/\//i.test(raw);
+    if (hadScheme) setDcUseSsl(/^https:\/\//i.test(raw));
+    const value = raw.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    const portMatch = value.match(/:(\d+)$/);
+    if (portMatch) {
+      setDcPort(parseInt(portMatch[1], 10));
+    } else if (/^https:\/\//i.test(raw)) {
+      setDcPort(443);
+    }
+  };
+
+  const cleanHost = (raw: string) => raw.trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/+$/, '')
+    .replace(/:(\d+)$/, '')
+    .trim();
+
   const buildClientPayload = () => ({
     name: CLIENT_TYPES.find((c) => c.value === dcType)?.label ?? 'Download Client',
     type: dcType,
-    host: dcHost.trim(),
+    host: cleanHost(dcHost),
     port: dcPort,
     username: clientAuth === 'userpass' ? dcUser.trim() : '',
     password: clientAuth === 'userpass' ? dcPass : '',
     apiKey: clientAuth === 'apikey' ? dcApiKey.trim() : '',
     category: 'sportarr',
-    useSsl: false,
+    useSsl: dcUseSsl,
     enabled: true,
     priority: 1,
     tags: [] as number[],
@@ -467,7 +489,7 @@ export default function OnboardingWizard({ onClose, onComplete, isFirstRunGuide 
       // with no client at all.
       setDcFormTouched(true);
     } catch (err: any) {
-      setDcTest({ ok: false, msg: err?.response?.data?.error || err?.message || 'Could not connect' });
+      setDcTest({ ok: false, msg: err?.response?.data?.message || err?.response?.data?.error || err?.message || 'Could not connect' });
     } finally {
       setBusy(false);
     }
@@ -572,6 +594,7 @@ export default function OnboardingWizard({ onClose, onComplete, isFirstRunGuide 
     setDcUser('');
     setDcPass('');
     setDcApiKey('');
+    setDcUseSsl(false);
     setDcTest(null);
     setEditingClientId(null);
   };
@@ -579,7 +602,7 @@ export default function OnboardingWizard({ onClose, onComplete, isFirstRunGuide 
   // Create when the form is fresh, update when an existing entry was
   // loaded via its Edit button.
   const saveClient = async (): Promise<boolean> => {
-    if (!dcHost.trim()) {
+    if (!cleanHost(dcHost)) {
       toast.error('Enter the download client host');
       return false;
     }
@@ -624,6 +647,7 @@ export default function OnboardingWizard({ onClose, onComplete, isFirstRunGuide 
     setDcUser(c.username ?? '');
     setDcPass(c.password ?? '');
     setDcApiKey(c.apiKey ?? '');
+    setDcUseSsl(!!c.useSsl);
     setDcTest(null);
     setEditingClientId(entry.id);
   };
@@ -867,12 +891,12 @@ export default function OnboardingWizard({ onClose, onComplete, isFirstRunGuide 
     if (stepKey === 'client') {
       // An untouched form is not a client the user asked for, whether or not
       // one was already added.
-      if (!dcFormTouched || !dcHost.trim()) { goTo(nextKey()); return; }
+      if (!dcFormTouched || !cleanHost(dcHost)) { goTo(nextKey()); return; }
       if (await saveClient()) goTo(nextKey());
       return;
     }
     if (stepKey === 'indexer') {
-      // Skippable: Prowlarr users add indexers from there, so an empty URL just
+      // Skippable: indexer manager users add indexers from there, so an empty URL just
       // moves on rather than blocking the step.
       if (!ixUrl.trim()) { goTo(nextKey()); return; }
       if (await saveIndexer()) goTo(nextKey());
@@ -1292,13 +1316,22 @@ export default function OnboardingWizard({ onClose, onComplete, isFirstRunGuide 
                 <div className="grid grid-cols-3 gap-4">
                   <div className="col-span-2">
                     <label className={labelCls}>Host</label>
-                    <input type="text" value={dcHost} onChange={(e) => { setDcFormTouched(true); setDcHost(e.target.value); }} placeholder="localhost" className={inputCls} />
+                    <input type="text" value={dcHost} onChange={(e) => handleHostChange(e.target.value)} placeholder="localhost" className={inputCls} />
                   </div>
                   <div>
                     <label className={labelCls}>Port</label>
                     <input type="number" value={dcPort} onChange={(e) => { setDcFormTouched(true); setDcPort(parseInt(e.target.value, 10) || 0); }} className={inputCls} />
                   </div>
                 </div>
+                <label className="flex items-center space-x-3 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={dcUseSsl}
+                    onChange={(e) => { setDcFormTouched(true); setDcUseSsl(e.target.checked); setDcTest(null); }}
+                    className="w-4 h-4 rounded border-gray-600 bg-gray-800 text-red-600 focus:ring-red-600"
+                  />
+                  <span className="text-sm font-medium text-gray-300">Use SSL</span>
+                </label>
                 {clientAuth === 'apikey' ? (
                   <div>
                     <label className={labelCls}>API Key</label>
@@ -1351,9 +1384,9 @@ export default function OnboardingWizard({ onClose, onComplete, isFirstRunGuide 
                 Where Sportarr searches for releases. There are two ways to do this.
               </p>
 
-              {/* Prowlarr-first recommendation with the exact steps, since
-                  Sportarr isn't in Prowlarr's app list yet and the Sonarr
-                  option is the non-obvious trick. */}
+              {/* Indexer-manager-first recommendation with the exact steps.
+                  Sportarr is not in the manager's app list yet, and the TV
+                  app option is the non-obvious trick. */}
               <div className="mb-5 rounded-lg border border-gray-800 bg-gray-900/60 p-4">
                 <div className="mb-1 text-sm font-semibold text-white">
                   Using Prowlarr? <span className="rounded bg-green-600/20 px-1.5 py-0.5 text-[10px] font-medium text-green-400">recommended</span>

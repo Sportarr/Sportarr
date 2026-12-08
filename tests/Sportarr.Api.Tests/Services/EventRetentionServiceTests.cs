@@ -86,6 +86,22 @@ public class EventRetentionServiceTests : IDisposable
         RetentionDays = retentionDays,
     };
 
+    private static League MakeF1League(int id, int retentionDays, string? map)
+    {
+        var league = new League
+        {
+            Id = id,
+            Name = "Formula 1",
+            Sport = "Motorsport",
+            RetentionDays = retentionDays,
+        };
+        // The map is set when the property exists, so this test still runs on
+        // the pre-fix league, where the map is simply absent and the
+        // session-specific window is not applied.
+        typeof(League).GetProperty("SessionTypeRetentionDays")?.SetValue(league, map);
+        return league;
+    }
+
     private EventRetentionService CreateService() =>
         new(_provider, Microsoft.Extensions.Logging.Abstractions.NullLogger<EventRetentionService>.Instance);
 
@@ -466,5 +482,135 @@ public class EventRetentionServiceTests : IDisposable
         using var scope = _provider.CreateScope();
         var config = await scope.ServiceProvider.GetRequiredService<ConfigService>().GetConfigAsync();
         config.EnableEventRetention.Should().BeFalse(because: "the seed must run exactly once");
+    }
+
+    [Fact]
+    public async Task PerTypeWindowExpiresQualifyingButKeepsRace()
+    {
+        var qualifyingFile = Path.Combine(_tempDataPath, "qualifying.mkv");
+        var raceFile = Path.Combine(_tempDataPath, "race.mkv");
+        await File.WriteAllTextAsync(qualifyingFile, "qualifying");
+        await File.WriteAllTextAsync(raceFile, "race");
+
+        await SeedAsync(db =>
+        {
+            db.Leagues.Add(MakeF1League(1, retentionDays: 30, map: "{\"Qualifying\":14}"));
+            db.Events.Add(new Event
+            {
+                Id = 1, LeagueId = 1, Title = "Monaco Grand Prix - Qualifying", Sport = "Motorsport",
+                Monitored = true, HasFile = true, EventDate = DateTime.UtcNow.AddDays(-20)
+            });
+            db.Events.Add(new Event
+            {
+                Id = 2, LeagueId = 1, Title = "Monaco Grand Prix - Race", Sport = "Motorsport",
+                Monitored = true, HasFile = true, EventDate = DateTime.UtcNow.AddDays(-20)
+            });
+            db.EventFiles.Add(new EventFile { Id = 1, EventId = 1, FilePath = qualifyingFile });
+            db.EventFiles.Add(new EventFile { Id = 2, EventId = 2, FilePath = raceFile });
+        });
+
+        var processed = await CreateService().RunRetentionPassAsync(CancellationToken.None);
+
+        processed.Should().Be(1);
+        File.Exists(qualifyingFile).Should().BeFalse(because: "20 days is past the mapped 14-day Qualifying window");
+        File.Exists(raceFile).Should().BeTrue(because: "Race has no mapped window and the league window is 30 days");
+        using var db = await OpenDbAsync();
+        (await db.Events.FindAsync(1))!.Monitored.Should().BeFalse();
+        (await db.Events.FindAsync(2))!.Monitored.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task PerTypeZeroKeepsForever()
+    {
+        await SeedAsync(db =>
+        {
+            db.Leagues.Add(MakeF1League(1, retentionDays: 30, map: "{\"Race\":0}"));
+            db.Events.Add(new Event
+            {
+                Id = 1, LeagueId = 1, Title = "Monaco Grand Prix - Race", Sport = "Motorsport",
+                Monitored = true, EventDate = DateTime.UtcNow.AddDays(-90)
+            });
+        });
+
+        var processed = await CreateService().RunRetentionPassAsync(CancellationToken.None);
+
+        processed.Should().Be(0);
+        using var db = await OpenDbAsync();
+        (await db.Events.FindAsync(1))!.Monitored.Should().BeTrue(because: "a mapped 0 keeps the type forever");
+    }
+
+    [Fact]
+    public async Task PerTypeOverrideAppliesWhenLeagueRetentionIsOff()
+    {
+        await SeedAsync(db =>
+        {
+            db.Leagues.Add(MakeF1League(1, retentionDays: 0, map: "{\"Practice 1\":14}"));
+            db.Events.Add(new Event
+            {
+                Id = 1, LeagueId = 1, Title = "Monaco Grand Prix - Practice 1", Sport = "Motorsport",
+                Monitored = true, EventDate = DateTime.UtcNow.AddDays(-20)
+            });
+            db.Events.Add(new Event
+            {
+                Id = 2, LeagueId = 1, Title = "Monaco Grand Prix - Race", Sport = "Motorsport",
+                Monitored = true, EventDate = DateTime.UtcNow.AddDays(-200)
+            });
+        });
+
+        var processed = await CreateService().RunRetentionPassAsync(CancellationToken.None);
+
+        processed.Should().Be(1);
+        using var db = await OpenDbAsync();
+        (await db.Events.FindAsync(1))!.Monitored.Should().BeFalse(because: "the mapped 14-day Practice 1 window applies even with the league retention at 0");
+        (await db.Events.FindAsync(2))!.Monitored.Should().BeTrue(because: "Race has no mapped window and the league retention is 0");
+    }
+
+    [Fact]
+    public async Task PerTypeExpiredEventWithoutFilesIsStillUnmonitored()
+    {
+        await SeedAsync(db =>
+        {
+            db.Leagues.Add(MakeF1League(1, retentionDays: 0, map: "{\"Qualifying\":14}"));
+            db.Events.Add(new Event
+            {
+                Id = 1, LeagueId = 1, Title = "Monaco Grand Prix - Qualifying", Sport = "Motorsport",
+                Monitored = true, ManuallyMonitored = true,
+                EventDate = DateTime.UtcNow.AddDays(-20)
+            });
+        });
+
+        var processed = await CreateService().RunRetentionPassAsync(CancellationToken.None);
+
+        processed.Should().Be(1);
+        using var db = await OpenDbAsync();
+        var evt = (await db.Events.FindAsync(1))!;
+        evt.Monitored.Should().BeFalse();
+        evt.ManuallyMonitored.Should().BeFalse(because: "the retention pass releases the manual monitoring claim");
+    }
+
+    [Fact]
+    public async Task NoMapKeepsLeagueBehaviour()
+    {
+        await SeedAsync(db =>
+        {
+            db.Leagues.Add(MakeF1League(1, retentionDays: 30, map: null));
+            db.Events.Add(new Event
+            {
+                Id = 1, LeagueId = 1, Title = "Monaco Grand Prix - Race", Sport = "Motorsport",
+                Monitored = true, EventDate = DateTime.UtcNow.AddDays(-20)
+            });
+            db.Events.Add(new Event
+            {
+                Id = 2, LeagueId = 1, Title = "Monaco Grand Prix - Race", Sport = "Motorsport",
+                Monitored = true, EventDate = DateTime.UtcNow.AddDays(-40)
+            });
+        });
+
+        var processed = await CreateService().RunRetentionPassAsync(CancellationToken.None);
+
+        processed.Should().Be(1);
+        using var db = await OpenDbAsync();
+        (await db.Events.FindAsync(1))!.Monitored.Should().BeTrue();
+        (await db.Events.FindAsync(2))!.Monitored.Should().BeFalse();
     }
 }

@@ -24,6 +24,9 @@ public class SportsFileNameParser
 
     private readonly ILogger<SportsFileNameParser> _logger;
 
+    // The patterns that Parse tries. Only a test gives another list.
+    private readonly IReadOnlyList<SportsPattern> _patterns;
+
     // Memoization cache. Parse() is deterministic on its input and is
     // hit inside hot loops — RssSyncService.FindMatchingEvent calls
     // ValidateRelease once per monitored event, and each ValidateRelease
@@ -34,6 +37,22 @@ public class SportsFileNameParser
     // covers an hour of RSS feeds for a normal install).
     private const int _parseCacheCapacity = 5000;
     private static readonly ConcurrentDictionary<string, SportsParseResult> _parseCache = new();
+
+    // Library names from another database: "Formula 1 - S2024E10 - Round 1: Bahrain (Race)",
+    // "MotoGP - S2024E12 - Qatar Airways Grand Prix of Qatar MotoGP Free Practice Nr. 1".
+    // The episode number is not Sportarr's. The title must carry the match.
+    // This field comes before SportsPatterns, because static fields start in text order.
+    private static readonly SportsPattern LibraryNamePattern = new()
+    {
+        Sport = "Motorsport",
+        Organization = "Formula 1",
+        Pattern = new Regex(@"^(?<org>Formula[\.\-\s]*1|F1|MotoGP)\s*-\s*S\d{2,4}E\d{1,4}\s*-\s*(?:Round\s*(?<round>\d+)\s*:\s*)?(?<name>.+?)\s*(?:\((?<session>[^)]+)\))?$", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout),
+        OrganizationExtractor = LibraryNameOrganization,
+        TitleBuilder = LibraryNameTitle,
+        RoundExtractor = (match) => match.Groups["round"].Success && int.TryParse(match.Groups["round"].Value, out var r) ? r : (int?)null,
+        LocationExtractor = (match) => LibraryNameLocation(match.Groups["name"].Value),
+        SessionExtractor = LibraryNameSession
+    };
 
     // Sports-specific naming patterns
     private static readonly List<SportsPattern> SportsPatterns = new()
@@ -50,15 +69,19 @@ public class SportsFileNameParser
         {
             Sport = "Fighting",
             Organization = "UFC",
-            Pattern = new Regex(@"UFC[\.\-\s]+Fight[\.\-\s]+Night[\.\-\s]+(?<number>\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout),
-            TitleBuilder = (match) => $"UFC Fight Night {match.Groups["number"].Value}"
+            Pattern = new Regex(@"UFC[\.\-\s]+Fight[\.\-\s]+Night[\.\-\s]+(?<number>\d+)(?<tail>.*)$", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout),
+            // The fighters name the card. The hub titles many cards by the
+            // fighters only, so a title without them meets the wrong card.
+            TitleBuilder = (match) => $"UFC Fight Night {match.Groups["number"].Value}{FightNightFighters(match.Groups["tail"].Value)}"
         },
         // UFC with names: UFC.299.OMalley.vs.Vera.2
         new SportsPattern
         {
             Sport = "Fighting",
             Organization = "UFC",
-            Pattern = new Regex(@"UFC[\.\-\s]+(?<number>\d+)[\.\-\s]+(?<fighter1>[A-Za-z]+)[\.\-\s]+vs?[\.\-\s]+(?<fighter2>[A-Za-z]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout),
+            // A fighter name can hold an accented letter, as in Procházka. A
+            // decomposed accent is a separate mark, so the groups take marks too.
+            Pattern = new Regex(@"UFC[\.\-\s]+(?<number>\d+)[\.\-\s]+(?<fighter1>[\p{L}\p{M}]+)[\.\-\s]+vs?[\.\-\s]+(?<fighter2>[\p{L}\p{M}]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout),
             TitleBuilder = (match) => $"UFC {match.Groups["number"].Value}: {match.Groups["fighter1"].Value} vs {match.Groups["fighter2"].Value}"
         },
 
@@ -331,13 +354,16 @@ public class SportsFileNameParser
             SessionExtractor = match => DetectMotorsportSession(match.Groups["name"].Value)
         },
 
+        // MUST come before the release patterns below. They need a year after the series name.
+        LibraryNamePattern,
+
         // F1 Academy: F1.Academy.2026.China.Grand.Prix.Practice, Formula1.Academy.2026.Round03.Miami
         // MUST come before F1 pattern to prevent F1 Academy releases matching as Formula 1
         new SportsPattern
         {
             Sport = "Motorsport",
             Organization = "F1 Academy",
-            Pattern = new Regex(@"(?:F1[\.\-\s]*Academy|Formula[\.\-\s]*1[\.\-\s]*Academy|Formula[\.\-\s]*One[\.\-\s]*Academy)[\.\-\s]+(?<year>\d{4})[\.\-\s]+(?:Round[\.\-\s]*(?<round>\d+)[\.\-\s]*)?(?<name>[A-Za-z]+(?:[\.\-\s]+[A-Za-z]+)*?)(?=[\.\-\s]+(?:\d{3,4}p|WEB|HDTV|BluRay|BDRip|[hx]\.?26[45]|HEVC|AAC|DTS|DD[25P]|SKY|F1TV|F1LIVE|STAR|ESPN|TSN|Multi|English|French|German)\b|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout),
+            Pattern = new Regex(@"(?:F1[\.\-\s]*Academy|Formula[\.\-\s]*1[\.\-\s]*Academy|Formula[\.\-\s]*One[\.\-\s]*Academy|\bFormel[\.\-\s]*1[\.\-\s]*Academy)[\.\-\s]+(?<year>\d{4})[\.\-\s]+(?:Round[\.\-\s]*(?<round>\d+)[\.\-\s]*)?(?<name>[A-Za-z]+(?:[\.\-\s]+[A-Za-z]+)*?)(?=[\.\-\s]+(?:\d{3,4}p|WEB|HDTV|BluRay|BDRip|[hx]\.?26[45]|HEVC|AAC|DTS|DD[25P]|SKY|F1TV|F1LIVE|STAR|ESPN|TSN|Multi|English|French|German)\b|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout),
             TitleBuilder = (match) => match.Groups["round"].Success
                 ? $"F1 Academy {match.Groups["year"].Value} Round {match.Groups["round"].Value}: {match.Groups["name"].Value.Replace(".", " ")} GP"
                 : $"F1 Academy {match.Groups["year"].Value} {match.Groups["name"].Value.Replace(".", " ")} GP",
@@ -351,7 +377,7 @@ public class SportsFileNameParser
         {
             Sport = "Motorsport",
             Organization = "Formula 1",
-            Pattern = new Regex(@"(?:F1|Formula[\.\-\s]*1|Formula[\.\-\s]*One)[\.\-\s]+(?<year>\d{4})[\.\-\s]+(?:Round[\.\-\s]*(?<round>\d+)[\.\-\s]*)?(?<name>[A-Za-z]+(?:[\.\-\s]+[A-Za-z]+)*?)(?=[\.\-\s]+(?:\d{3,4}p|WEB|HDTV|BluRay|BDRip|[hx]\.?26[45]|HEVC|AAC|DTS|DD[25P]|SKY|F1TV|F1LIVE|STAR|ESPN|TSN|Multi|English|French|German)\b|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout),
+            Pattern = new Regex(@"(?:F1|Formula[\.\-\s]*1|Formula[\.\-\s]*One|\bFormel[\.\-\s]*1)[\.\-\s]+(?<year>\d{4})[\.\-\s]+(?:Round[\.\-\s]*(?<round>\d+)[\.\-\s]*)?(?<name>[A-Za-z]+(?:[\.\-\s]+[A-Za-z]+)*?)(?=[\.\-\s]+(?:\d{3,4}p|WEB|HDTV|BluRay|BDRip|[hx]\.?26[45]|HEVC|AAC|DTS|DD[25P]|SKY|F1TV|F1LIVE|STAR|ESPN|TSN|Multi|English|French|German)\b|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout),
             TitleBuilder = (match) => match.Groups["round"].Success
                 ? $"F1 {match.Groups["year"].Value} Round {match.Groups["round"].Value}: {match.Groups["name"].Value.Replace(".", " ")} GP"
                 : $"F1 {match.Groups["year"].Value} {match.Groups["name"].Value.Replace(".", " ")} GP",
@@ -396,7 +422,7 @@ public class SportsFileNameParser
         {
             Sport = "Motorsport",
             Organization = "Formula E",
-            Pattern = new Regex(@"Formula[\.\-\s]+E[\.\-\s]+(?<year>\d{4})[\.\-\s]+(?:Round[\.\-\s]*(?<round>\d+)[\.\-\s]*)?(?<name>[A-Za-z]+(?:[\.\-\s]+[A-Za-z]+)*?)[\.\-\s]+E[\.\-\s]+Prix", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout),
+            Pattern = new Regex(@"(?:Formula|\bFormel)[\.\-\s]+E[\.\-\s]+(?<year>\d{4})[\.\-\s]+(?:Round[\.\-\s]*(?<round>\d+)[\.\-\s]*)?(?<name>[A-Za-z]+(?:[\.\-\s]+[A-Za-z]+)*?)[\.\-\s]+E[\.\-\s]+Prix", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout),
             TitleBuilder = (match) => $"{CleanLocationName(match.Groups["name"].Value)} E Prix",
             RoundExtractor = (match) => match.Groups["round"].Success && int.TryParse(match.Groups["round"].Value, out var r) ? r : (int?)null,
             LocationExtractor = (match) => CleanLocationName(match.Groups["name"].Value),
@@ -407,7 +433,7 @@ public class SportsFileNameParser
         {
             Sport = "Motorsport",
             Organization = "Formula E",
-            Pattern = new Regex(@"Formula[\.\-\s]+E[\.\-\s]+(?<year>\d{4})[\.\-\s]+(?:Round[\.\-\s]*(?<round>\d+)[\.\-\s]*)?(?<name>[A-Za-z]+(?:[\.\-\s]+[A-Za-z0-9]+)*?)(?=[\.\-\s]+(?:\d{3,4}p|WEB|HDTV|BluRay|BDRip|[hx]\.?26[45]|HEVC|AAC|DTS|SKY|Multi|English)\b|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout),
+            Pattern = new Regex(@"(?:Formula|\bFormel)[\.\-\s]+E[\.\-\s]+(?<year>\d{4})[\.\-\s]+(?:Round[\.\-\s]*(?<round>\d+)[\.\-\s]*)?(?<name>[A-Za-z]+(?:[\.\-\s]+[A-Za-z0-9]+)*?)(?=[\.\-\s]+(?:\d{3,4}p|WEB|HDTV|BluRay|BDRip|[hx]\.?26[45]|HEVC|AAC|DTS|SKY|Multi|English)\b|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout),
             TitleBuilder = (match) => $"{CleanLocationName(match.Groups["name"].Value)} E Prix",
             RoundExtractor = (match) => match.Groups["round"].Success && int.TryParse(match.Groups["round"].Value, out var r) ? r : (int?)null,
             LocationExtractor = (match) => CleanLocationName(match.Groups["name"].Value),
@@ -472,7 +498,7 @@ public class SportsFileNameParser
         {
             Sport = "Motorsport",
             Organization = "Formula 2",
-            Pattern = new Regex(@"(?:Formula[\.\-\s]+2|F2)[\.\-\s]+(?<year>\d{4})[\.\-\s]+(?:Round[\.\-\s]*(?<round>\d+)[\.\-\s]*)?(?<name>[A-Za-z]+(?:[\.\-\s]+[A-Za-z0-9]+)*?)(?=[\.\-\s]+(?:\d{3,4}p|WEB|HDTV|BluRay|BDRip|[hx]\.?26[45]|HEVC|AAC|DTS|SKY|Multi|English)\b|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout),
+            Pattern = new Regex(@"(?:Formula[\.\-\s]+2|\bFormel[\.\-\s]+2|F2)[\.\-\s]+(?<year>\d{4})[\.\-\s]+(?:Round[\.\-\s]*(?<round>\d+)[\.\-\s]*)?(?<name>[A-Za-z]+(?:[\.\-\s]+[A-Za-z0-9]+)*?)(?=[\.\-\s]+(?:\d{3,4}p|WEB|HDTV|BluRay|BDRip|[hx]\.?26[45]|HEVC|AAC|DTS|SKY|Multi|English)\b|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout),
             TitleBuilder = (match) => $"{CleanLocationName(match.Groups["name"].Value)} Grand Prix",
             RoundExtractor = (match) => match.Groups["round"].Success && int.TryParse(match.Groups["round"].Value, out var r) ? r : (int?)null,
             LocationExtractor = (match) => CleanLocationName(match.Groups["name"].Value),
@@ -484,7 +510,7 @@ public class SportsFileNameParser
         {
             Sport = "Motorsport",
             Organization = "Formula 3",
-            Pattern = new Regex(@"(?:Formula[\.\-\s]+3|F3)[\.\-\s]+(?<year>\d{4})[\.\-\s]+(?:Round[\.\-\s]*(?<round>\d+)[\.\-\s]*)?(?<name>[A-Za-z]+(?:[\.\-\s]+[A-Za-z0-9]+)*?)(?=[\.\-\s]+(?:\d{3,4}p|WEB|HDTV|BluRay|BDRip|[hx]\.?26[45]|HEVC|AAC|DTS|SKY|Multi|English)\b|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout),
+            Pattern = new Regex(@"(?:Formula[\.\-\s]+3|\bFormel[\.\-\s]+3|F3)[\.\-\s]+(?<year>\d{4})[\.\-\s]+(?:Round[\.\-\s]*(?<round>\d+)[\.\-\s]*)?(?<name>[A-Za-z]+(?:[\.\-\s]+[A-Za-z0-9]+)*?)(?=[\.\-\s]+(?:\d{3,4}p|WEB|HDTV|BluRay|BDRip|[hx]\.?26[45]|HEVC|AAC|DTS|SKY|Multi|English)\b|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout),
             TitleBuilder = (match) => $"{CleanLocationName(match.Groups["name"].Value)} Grand Prix",
             RoundExtractor = (match) => match.Groups["round"].Success && int.TryParse(match.Groups["round"].Value, out var r) ? r : (int?)null,
             LocationExtractor = (match) => CleanLocationName(match.Groups["name"].Value),
@@ -698,6 +724,66 @@ public class SportsFileNameParser
         result.SeasonYearEnd = endYear;
     }
 
+    // A day-first range dates the release to its last day. Keep the range only
+    // when the title carries no season span, or the range lies inside one.
+    // The span regex can also match inside the range ("2026-21" within
+    // "18.11.2026-21.11.2026"), so only a span that sits clear of the range is
+    // applied; the first non-overlapping span whose years contain the range
+    // wins. When a span exists but the range does not lie inside it, the range
+    // is dropped so the season-span block below applies the span, matching
+    // the single-date rule.
+    private static bool AcceptDayFirstDateRange(string cleanName, SportsParseResult result)
+    {
+        Match rangeMatch;
+        MatchCollection spans;
+        try
+        {
+            rangeMatch = DayFirstDateRangePattern.Match(cleanName);
+            spans = SeasonSpanPattern.Matches(cleanName);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return true;
+        }
+        if (!rangeMatch.Success ||
+            !int.TryParse(rangeMatch.Groups["y1"].Value, out var rangeStartYear) ||
+            !int.TryParse(rangeMatch.Groups["y2"].Value, out var rangeEndYear))
+        {
+            return true;
+        }
+
+        var hasNonOverlappingSpan = false;
+        foreach (Match span in spans)
+        {
+            var overlaps = rangeMatch.Index < span.Index + span.Length &&
+                span.Index < rangeMatch.Index + rangeMatch.Length;
+            if (overlaps)
+            {
+                continue;
+            }
+            hasNonOverlappingSpan = true;
+
+            if (!int.TryParse(span.Groups["startYear"].Value, out var startYear) ||
+                !int.TryParse(span.Groups["endYear"].Value, out var endYear))
+            {
+                continue;
+            }
+            if (endYear < 100)
+            {
+                endYear = (startYear / 100) * 100 + endYear;
+            }
+            if (rangeStartYear < startYear || rangeEndYear > endYear)
+            {
+                continue;
+            }
+
+            ApplySeasonSpan(result, span);
+            return true;
+        }
+
+        return !hasNonOverlappingSpan;
+    }
+
     private static readonly Regex DatePattern = new(
         @"(?<!\d)(?<year>\d{4})(?<sep>[\.\-/\s]+)(?<month>\d{1,2})\k<sep>(?<day>\d{1,2})(?!\d)",
         RegexOptions.Compiled);
@@ -710,6 +796,11 @@ public class SportsFileNameParser
     private static readonly Regex DayFirstDatePattern = new(
         @"(?<!\d)(?<day>\d{1,2})[\.\-/\s](?<month>\d{1,2})[\.\-/\s](?<year>20[12]\d)(?!\d)",
         RegexOptions.Compiled);
+    // European day-first date range ("18.11.2026-21.11.2026"). The weekend it
+    // names is the race weekend, not a season span.
+    private static readonly Regex DayFirstDateRangePattern = new(
+        @"(?<!\d)(?<d1>\d{1,2})\.(?<m1>\d{1,2})\.(?<y1>20[12]\d)\s*-\s*(?<d2>\d{1,2})\.(?<m2>\d{1,2})\.(?<y2>20[12]\d)(?!\d)",
+        RegexOptions.Compiled, PatternTimeout);
     private static readonly Regex WrittenMonthDatePattern = new(
         @"(?<![\p{L}\p{N}])(?<day>0?[1-9]|[12]\d|3[01])[\s._-]+(?<month>Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)[\s._-]+(?<year>20[12]\d)(?!\d)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
@@ -767,6 +858,193 @@ public class SportsFileNameParser
 
     private static string NormalizeWrittenMonth(string month) =>
         month.Equals("Sept", StringComparison.OrdinalIgnoreCase) ? "Sep" : month;
+
+    // True when the day-first match sits inside a date range. A date that
+    // belongs to a range is part of the weekend the range names, not the
+    // event date.
+    private static bool DayFirstMatchesInsideRange(Match dayFirstMatch, string cleanName)
+    {
+        if (!dayFirstMatch.Success)
+        {
+            return false;
+        }
+        Match rangeMatch;
+        try
+        {
+            rangeMatch = DayFirstDateRangePattern.Match(cleanName);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return false;
+        }
+        return rangeMatch.Success &&
+            dayFirstMatch.Index < rangeMatch.Index + rangeMatch.Length &&
+            rangeMatch.Index < dayFirstMatch.Index + dayFirstMatch.Length;
+    }
+
+    // The first day-first date that sits outside the range: an explicit date
+    // wins over the weekend the range names. Falls back to the first
+    // overall match when the title carries no date outside the range.
+    private static Match FirstDayFirstMatchOutsideRange(string cleanName)
+    {
+        Match rangeMatch;
+        try
+        {
+            rangeMatch = DayFirstDateRangePattern.Match(cleanName);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return DayFirstDatePattern.Match(cleanName);
+        }
+
+        if (!rangeMatch.Success)
+        {
+            return DayFirstDatePattern.Match(cleanName);
+        }
+
+        foreach (Match match in DayFirstDatePattern.Matches(cleanName))
+        {
+            var overlapsRange = match.Index < rangeMatch.Index + rangeMatch.Length &&
+                rangeMatch.Index < match.Index + match.Length;
+            if (!overlapsRange)
+            {
+                return match;
+            }
+        }
+
+        return DayFirstDatePattern.Match(cleanName);
+    }
+
+    // The first season span that sits clear of the range. A span that
+    // matches inside the range ("2026-21" within "18.11.2026-21.11.2026")
+    // is noise, not a season.
+    private static Match FirstSeasonSpanOutsideRange(string cleanName)
+    {
+        Match rangeMatch;
+        try
+        {
+            rangeMatch = DayFirstDateRangePattern.Match(cleanName);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return SeasonSpanPattern.Match(cleanName);
+        }
+
+        foreach (Match span in SeasonSpanPattern.Matches(cleanName))
+        {
+            var overlaps = rangeMatch.Success &&
+                span.Index < rangeMatch.Index + rangeMatch.Length &&
+                rangeMatch.Index < span.Index + span.Length;
+            if (!overlaps)
+            {
+                return span;
+            }
+        }
+
+        return Match.Empty;
+    }
+
+    // True when a day-first date sits outside the range. An explicit date
+    // wins over the weekend rule: a title that names one day names that day.
+    private static bool HasDayFirstDateOutsideRange(string cleanName)
+    {
+        Match rangeMatch;
+        try
+        {
+            rangeMatch = DayFirstDateRangePattern.Match(cleanName);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return false;
+        }
+        if (!rangeMatch.Success)
+        {
+            return false;
+        }
+        foreach (Match match in DayFirstDatePattern.Matches(cleanName))
+        {
+            var overlapsRange = match.Index < rangeMatch.Index + rangeMatch.Length &&
+                rangeMatch.Index < match.Index + match.Length;
+            if (!overlapsRange)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // A year that sits outside the range is the title's own signal; a year
+    // inside the range belongs to the range. When the title carries no year
+    // outside the range, the range's last day is the event.
+    private static int? ExplicitYearOutsideRange(string cleanName)
+    {
+        Match rangeMatch;
+        try
+        {
+            rangeMatch = DayFirstDateRangePattern.Match(cleanName);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return null;
+        }
+
+        foreach (Match yearMatch in YearOnlyPattern.Matches(cleanName))
+        {
+            var overlapsRange = rangeMatch.Success &&
+                yearMatch.Index < rangeMatch.Index + rangeMatch.Length &&
+                rangeMatch.Index < yearMatch.Index + yearMatch.Length;
+            if (!overlapsRange && int.TryParse(yearMatch.Groups["year"].Value, out var year))
+            {
+                return year;
+            }
+        }
+
+        return null;
+    }
+
+    // The last day of a short weekend range is race day. Up to four days
+    // covers a practice-Thu to race-Mon weekend; a longer range falls through
+    // to the existing year/span logic, so a mid-range event stays inside the
+    // matcher's grace or the pre-existing fallback.
+    internal static DateTime? ParseDayFirstDateRange(string title)
+    {
+        Match match;
+        try
+        {
+            match = DayFirstDateRangePattern.Match(title);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return null;
+        }
+
+        if (!match.Success
+            || !int.TryParse(match.Groups["d1"].Value, out var d1)
+            || !int.TryParse(match.Groups["m1"].Value, out var m1)
+            || !int.TryParse(match.Groups["y1"].Value, out var y1)
+            || !int.TryParse(match.Groups["d2"].Value, out var d2)
+            || !int.TryParse(match.Groups["m2"].Value, out var m2)
+            || !int.TryParse(match.Groups["y2"].Value, out var y2)
+            || !IsPlausibleReleaseYear(y1)
+            || !IsPlausibleReleaseYear(y2))
+            return null;
+
+        DateTime start, end;
+        try
+        {
+            start = new DateTime(y1, m1, d1);
+            end = new DateTime(y2, m2, d2);
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return null;
+        }
+
+        if (end < start || (end - start).TotalDays > 4)
+            return null;
+
+        return end;
+    }
     // Trailing day-month pair with the year elsewhere in the title
     // ("NBA Finals 2026 Knicks vs Spurs Game 5 13 06 1080p..."). The pair is
     // only trusted when it sits directly before the quality/source token (or
@@ -790,7 +1068,7 @@ public class SportsFileNameParser
     private static readonly Regex SeasonSpanPattern = new(
         @"\b(?<startYear>20[12]\d)(?:[\-/](?<endYear>20[12]\d|[12]\d)|\.(?<endYear>20[12]\d))\b",
         RegexOptions.Compiled);
-    // Sonarr-style season-episode marker where the year is encoded as the
+    // TV-style season-episode marker where the year is encoded as the
     // season number (e.g. "S2026E34"). YearOnlyPattern misses this because
     // the surrounding 'S' and 'E' are word characters, so the \b boundary
     // never fires. Sports releases use this format heavily -- F1 races,
@@ -798,22 +1076,59 @@ public class SportsFileNameParser
     // and without pulling the year out, match confidence caps below the
     // threshold and RSS sync silently drops the release.
     private static readonly Regex SeasonEpisodeYearPattern = new(@"[Ss](?<year>20[12]\d)[Ee]\d+", RegexOptions.Compiled);
-    // {Year}x{Round} season marker where the season is the year and a round
-    // follows immediately after an 'x' (e.g. "2026x02" = 2026 season, round 2).
-    // Scene releases use it for round-based sports -- Sky's Formula 1 feed is
-    // one example (Formula.1.2026x02.China.Race.SkyF1HD.1080p). YearOnlyPattern
-    // misses it because the 'x' joining the year and round is a word character,
-    // so the \b after the year never fires -- the year stays unextracted, the
-    // year-match bonus is lost, and the release scores below the confidence
-    // threshold and gets dropped. Only the year is captured; the round digits
-    // are matched (to anchor the format) but intentionally not surfaced -- see
-    // the extraction site below.
-    private static readonly Regex SeasonRoundYearPattern = new(@"\b(?<year>20[12]\d)x\d{1,2}\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    // {Year}x{Number} season marker. The season is the year, and a number
+    // follows the 'x'. One feed writes the round ("2026x02" is round 2).
+    // Another feed writes a season-wide session index ("2026x109" is the
+    // 109th session of 2026). The pattern accepts one to three digits. A
+    // four-digit number is a resolution. YearOnlyPattern misses this marker
+    // because the 'x' is a word character, so the \b after the year never
+    // fires. Without the year, the release loses the year-match bonus and
+    // RSS sync drops it. The parser takes only the year. The number is not
+    // surfaced, as the extraction site below explains.
+    private static readonly Regex SeasonRoundYearPattern = new(@"\b(?<year>20[12]\d)x\d{1,3}\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    // This pattern reads a Formula 1 name with a year index, such as
+    // "Formula.1.2026x109.Brazil.Race". An "R14" round token can follow the
+    // index. The name group holds the words after them.
+    private static readonly Regex FormulaOneYearIndexName = new(
+        @"^(?:F1|Formula[\.\-\s]*1|Formula[\.\-\s]*One|\bFormel[\.\-\s]*1)[\.\-\s]+20[12]\dx\d{1,3}[\.\-\s]+(?:(?:Round|Rd|R)[\.\-\s]*\d{1,2}[\.\-\s]+)?(?<name>.+)$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout);
+
+    // The place ends at a session word, a show word or a release tag.
+    private static readonly Regex YearIndexPlaceEnd = new(
+        @"(?<![A-Za-z0-9])(?:race|sprint|qualifying|quali|shootout|(?:free\s+)?practice|fp\d|warm\s*up|pre|post|test(?:ing)?|" +
+        @"show|notebook|highlights|" +
+        MediaFileParser.QualityTokens + "|" + MediaFileParser.GenericQualityTokens + "|" + MediaFileParser.SourceTokens +
+        @"|[xh]\s?26[45]|hevc|avc|av1|aac|ddp?\d*|eac3|atmos|english|german|french|multi|f1tv|f1live|sky\w*|ss|hlg|hdr|dv)(?![A-Za-z0-9])",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout);
+
+    // "SpanishGP" and "Monaco Grand Prix" name the place with a suffix.
+    private static readonly Regex GrandPrixSuffix = new(@"\s*(?:\bGrand\s+Prix|GP)$", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout);
 
     public SportsFileNameParser(ILogger<SportsFileNameParser> logger)
     {
         _logger = logger;
+        _patterns = SportsPatterns;
     }
+
+    /// <summary>
+    /// A parser that tries only the given patterns. Tests use it. Its
+    /// results do not go into the shared cache, because they differ from
+    /// the results of the full list.
+    /// </summary>
+    internal SportsFileNameParser(ILogger<SportsFileNameParser> logger, IReadOnlyList<SportsPattern> patterns)
+    {
+        _logger = logger;
+        _patterns = patterns;
+    }
+
+    /// <summary>The patterns of a normal parser, in the order that Parse tries them.</summary>
+    internal static IReadOnlyList<SportsPattern> DefaultPatterns => SportsPatterns;
+
+    /// <summary>True for the pattern that reads library names, such as "Formula 1 - S2024E10 - ...".</summary>
+    internal static bool IsLibraryNamePattern(SportsPattern pattern) => ReferenceEquals(pattern, LibraryNamePattern);
+
+    private bool UsesSharedCache => ReferenceEquals(_patterns, SportsPatterns);
 
     /// <summary>
     /// Parse a sports filename to extract structured information
@@ -826,7 +1141,7 @@ public class SportsFileNameParser
         // by reference — callers that mutate the returned object would
         // pollute the cache, so SportsParseResult should stay
         // effectively read-only at use sites (which it is today).
-        if (filename != null && _parseCache.TryGetValue(filename, out var cached))
+        if (filename != null && UsesSharedCache && _parseCache.TryGetValue(filename, out var cached))
         {
             return cached;
         }
@@ -852,7 +1167,7 @@ public class SportsFileNameParser
         var cleanName = CleanFilename(tokenFreeName);
 
         // Try each sports pattern
-        foreach (var pattern in SportsPatterns)
+        foreach (var pattern in _patterns)
         {
             Match match;
             try
@@ -868,19 +1183,37 @@ public class SportsFileNameParser
 
             if (match.Success)
             {
+                // The extractors run their own patterns, which can time out
+                // too. Read every field first, so a pattern that gives up
+                // leaves nothing in the result.
+                string? organization, eventTitle, location = null, session = null;
+                int? roundNumber = null;
+                try
+                {
+                    organization = pattern.OrganizationExtractor?.Invoke(match) ?? pattern.Organization;
+                    eventTitle = pattern.TitleBuilder(match);
+                    if (pattern.RoundExtractor != null)
+                        roundNumber = pattern.RoundExtractor(match);
+                    if (pattern.LocationExtractor != null)
+                        location = pattern.LocationExtractor(match);
+                    if (pattern.SessionExtractor != null)
+                        session = pattern.SessionExtractor(match);
+                }
+                catch (RegexMatchTimeoutException)
+                {
+                    _logger.LogWarning("[Sports Parser] Pattern for {Org} gave up reading '{Title}'; skipping it",
+                        pattern.Organization, cleanName);
+                    continue;
+                }
+
                 result.Sport = pattern.Sport;
-                result.Organization = pattern.Organization;
-                result.EventTitle = pattern.TitleBuilder(match);
+                result.Organization = organization;
+                result.EventTitle = eventTitle;
                 result.MatchedPattern = pattern.Pattern.ToString();
                 result.Confidence = 90; // High confidence for pattern match
-
-                // Extract round number and location if the pattern supports it
-                if (pattern.RoundExtractor != null)
-                    result.RoundNumber = pattern.RoundExtractor(match);
-                if (pattern.LocationExtractor != null)
-                    result.Location = pattern.LocationExtractor(match);
-                if (pattern.SessionExtractor != null)
-                    result.Session = pattern.SessionExtractor(match);
+                result.RoundNumber = roundNumber;
+                result.Location = location;
+                result.Session = session;
 
                 // Debug-level on purpose. This line fires once per Parse()
                 // call, and Parse() is hit inside hot loops — RssSyncService
@@ -897,6 +1230,13 @@ public class SportsFileNameParser
                     result.Sport, result.Organization, result.EventTitle, result.RoundNumber?.ToString() ?? "N/A", result.Location ?? "N/A", result.Session ?? "N/A");
                 break;
             }
+        }
+
+        // If no pattern matched, try generic organization extraction. Done
+        // before the date rules, so the range rule can read Sport.
+        if (string.IsNullOrEmpty(result.EventTitle))
+        {
+            result = ExtractGenericInfo(cleanName, result);
         }
 
         // Extract date from filename. Every candidate is tried, not just the
@@ -1020,12 +1360,44 @@ public class SportsFileNameParser
         result.EventDate ??= ParseMonthFirstWrittenDate(cleanName);
         result.EventDate ??= SearchNormalizationService.ParseCoupangMonthFirstDate(cleanName);
 
+        // The day-first range rule dates a release to the last day of a
+        // race weekend, so it only applies to motorsport titles: other sports
+        // keep their own dating. An explicit day-first date outside the
+        // range wins over the weekend.
+        var isMotorsport = string.Equals(result.Sport, "Motorsport", StringComparison.OrdinalIgnoreCase);
+        if (result.EventDate == null && isMotorsport &&
+            ParseDayFirstDateRange(cleanName) is { } dayFirstRangeEnd &&
+            !HasDayFirstDateOutsideRange(cleanName))
+        {
+            if (AcceptDayFirstDateRange(cleanName, result))
+            {
+                result.EventDate = dayFirstRangeEnd;
+                // A span the range lies inside was applied above and carries
+                // the year. Otherwise keep the title's explicit year, or the
+                // range end year when the title carries none, so year-only
+                // validation keeps its signal.
+                if (result.EventYear == null)
+                {
+                    result.EventYear = ExplicitYearOutsideRange(cleanName) ?? dayFirstRangeEnd.Year;
+                }
+                _logger.LogDebug("[SportsFileNameParser] Extracted date range ending {Date} from '{Filename}'",
+                    dayFirstRangeEnd.ToString("yyyy-MM-dd"), filename);
+            }
+        }
+
         if (result.EventDate == null)
         {
             // Prefer season spans over ambiguous dot dates. A slash date after
             // a season span is an explicit event date and must take precedence.
-            var seasonSpanMatch = SeasonSpanPattern.Match(cleanName);
-            var dayFirstMatch = DayFirstDatePattern.Match(cleanName);
+            // The range-aware reads below apply to motorsport titles only:
+            // other sports keep the previous first-match behavior.
+            var seasonSpanMatch = isMotorsport ? FirstSeasonSpanOutsideRange(cleanName) : SeasonSpanPattern.Match(cleanName);
+            var dayFirstMatch = isMotorsport ? FirstDayFirstMatchOutsideRange(cleanName) : DayFirstDatePattern.Match(cleanName);
+            // A day-first date that sits inside a date range belongs to the
+            // weekend the range names, not the event: "Formula 1 2026
+            // [01.03.2026-30.11.2026]" has no single event date, even though
+            // the range itself was rejected as too long.
+            var dayFirstInsideRange = isMotorsport && DayFirstMatchesInsideRange(dayFirstMatch, cleanName);
             var hasExplicitSlashDate = dayFirstMatch.Success && dayFirstMatch.Value.Contains('/');
             // A full day-first date that sits apart from the season span and
             // falls inside it is the game date, not a misread of the span:
@@ -1035,6 +1407,7 @@ public class SportsFileNameParser
             var hasSeasonDate = seasonSpanMatch.Success && dayFirstMatch.Success &&
                 IsDateApartFromSeasonSpan(seasonSpanMatch, dayFirstMatch);
             if ((!seasonSpanMatch.Success || hasExplicitSlashDate || hasSeasonDate) &&
+                !dayFirstInsideRange &&
                 dayFirstMatch.Success &&
                 int.TryParse(dayFirstMatch.Groups["day"].Value, out var dfDay) &&
                 int.TryParse(dayFirstMatch.Groups["month"].Value, out var dfMonth) &&
@@ -1102,7 +1475,7 @@ public class SportsFileNameParser
                 }
                 else
                 {
-                    // Fallback: try the Sonarr-style SyyyyExx marker. Scene
+                    // Fallback: try the TV-style SyyyyExx marker. Scene
                     // releases for sports frequently encode the year as the
                     // season number (Formula1.S2026E34, NBA.S2025E14, etc.)
                     // and YearOnlyPattern misses it because the surrounding
@@ -1119,8 +1492,8 @@ public class SportsFileNameParser
                     }
                     else
                     {
-                        // Fallback: {Year}x{Round} season marker (e.g.
-                        // "2026x02"). The 'x' joining the year and round is a
+                        // Fallback: {Year}x{Number} season marker (e.g.
+                        // "2026x02" or "2026x109"). The 'x' joining the year and number is a
                         // word character, so neither YearOnlyPattern nor the
                         // SxxxxExx marker above can pull the year out. Surface
                         // only the year -- that earns the year-match bonus and
@@ -1202,17 +1575,17 @@ public class SportsFileNameParser
             }
         }
 
-        // If no pattern matched, try generic organization extraction
-        if (string.IsNullOrEmpty(result.EventTitle))
+        if (result.MatchedPattern == null &&
+            string.Equals(result.Organization, "Formula 1", StringComparison.Ordinal))
         {
-            result = ExtractGenericInfo(cleanName, result);
+            ReadFormulaOneYearIndexName(cleanName, result);
         }
 
         // Memoize. Bounded by clear-when-full (cheap and good enough for
         // a parse cache; we don't need LRU semantics here — parse
         // results are tiny and the working set turns over with each
         // RSS poll cycle).
-        if (filename != null)
+        if (filename != null && UsesSharedCache)
         {
             if (_parseCache.Count >= _parseCacheCapacity)
             {
@@ -1222,6 +1595,31 @@ public class SportsFileNameParser
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Reads the place and the session from a Formula 1 name with a year
+    /// index, such as "Formula.1.2026x109.Brazil.Race". The index is not a
+    /// round, so the round stays empty. The title stays the generic title.
+    /// </summary>
+    private void ReadFormulaOneYearIndexName(string cleanName, SportsParseResult result)
+    {
+        try
+        {
+            var match = FormulaOneYearIndexName.Match(cleanName);
+            if (!match.Success) return;
+
+            var name = Regex.Replace(match.Groups["name"].Value, @"[\.\-\s]+", " ", RegexOptions.None, PatternTimeout).Trim();
+            var place = YearIndexPlaceEnd.Split(name, 2)[0].Trim();
+            place = GrandPrixSuffix.Replace(place, string.Empty).Trim();
+
+            result.Location = place.Length > 0 ? place : null;
+            result.Session = DetectMotorsportSession(name);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            _logger.LogWarning("[Sports Parser] Year index read gave up on '{Title}'", cleanName);
+        }
     }
 
     /// <summary>
@@ -1263,16 +1661,16 @@ public class SportsFileNameParser
             { @"^MLB[\.\-\s]", ("Baseball", "MLB") },
             { @"^(?:EPL|Premier[\.\-\s]*League)[\.\-\s]", ("Soccer", "Premier League") },
             { @"^(?:UCL|Champions[\.\-\s]*League)[\.\-\s]", ("Soccer", "Champions League") },
-            { @"^(?:F1[\.\-\s]*Academy|Formula[\.\-\s]*1[\.\-\s]*Academy)[\.\-\s]", ("Motorsport", "F1 Academy") },
-            { @"^(?:F1|Formula[\.\-\s]*1)[\.\-\s]", ("Motorsport", "Formula 1") },
-            { @"^Formula[\.\-\s]*E[\.\-\s]", ("Motorsport", "Formula E") },
+            { @"^(?:F1[\.\-\s]*Academy|(?:Formula|Formel)[\.\-\s]*(?:1|One)[\.\-\s]*Academy)[\.\-\s]", ("Motorsport", "F1 Academy") },
+            { @"^(?:F1|Formula[\.\-\s]*1|Formula[\.\-\s]*One|Formel[\.\-\s]*1)[\.\-\s]", ("Motorsport", "Formula 1") },
+            { @"^(?:Formula|Formel)[\.\-\s]*E[\.\-\s]", ("Motorsport", "Formula E") },
             { @"^NASCAR[\.\-\s]", ("Motorsport", "NASCAR") },
             { @"^MotoGP[\.\-\s]", ("Motorsport", "MotoGP") },
             { @"^Moto2[\.\-\s]", ("Motorsport", "Moto2") },
             { @"^Moto3[\.\-\s]", ("Motorsport", "Moto3") },
             { @"^MotoE[\.\-\s]", ("Motorsport", "MotoE") },
-            { @"^(?:Formula[\.\-\s]+2|F2)[\.\-\s]", ("Motorsport", "Formula 2") },
-            { @"^(?:Formula[\.\-\s]+3|F3)[\.\-\s]", ("Motorsport", "Formula 3") },
+            { @"^(?:Formula[\.\-\s]+2|Formel[\.\-\s]+2|F2)[\.\-\s]", ("Motorsport", "Formula 2") },
+            { @"^(?:Formula[\.\-\s]+3|Formel[\.\-\s]+3|F3)[\.\-\s]", ("Motorsport", "Formula 3") },
             { @"^IndyCar[\.\-\s]", ("Motorsport", "IndyCar") },
             { @"^WSBK[\.\-\s]", ("Motorsport", "WSBK") },
             { @"^(?:WorldSSP|World[\.\-\s]*Supersport)[\.\-\s]", ("Motorsport", "WorldSSP") },
@@ -1333,6 +1731,25 @@ public class SportsFileNameParser
     /// <summary>
     /// Clean team name extracted from regex - remove trailing separators and normalize
     /// </summary>
+    private static readonly Regex FightNightTailEnd = new(
+        @"\s-\s|[\[\(\{]|\b(?:\d{3,4}p|(?:19|20)\d{2}|WEB(?:[\s-]?(?:DL|Rip))?|HDTV|PPV|x26[45]|h26[45]|Prelims|Early\s+Prelims|Main\s+Card)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout);
+
+    private static readonly Regex FightNightVersus = new(
+        @"\b(?:vs?|versus)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout);
+
+    /// <summary>
+    /// The fighter pair after a Fight Night number, with a space before it.
+    /// Empty when the rest of the name holds no pair.
+    /// </summary>
+    private static string FightNightFighters(string tail)
+    {
+        var text = Regex.Replace(tail, @"[._]+", " ", RegexOptions.None, PatternTimeout);
+        text = FightNightTailEnd.Split(text)[0].Trim(' ', '-');
+        text = Regex.Replace(text, @"\s+", " ", RegexOptions.None, PatternTimeout);
+        return FightNightVersus.IsMatch(text) ? " " + text : "";
+    }
+
     private static string CleanTeamName(string teamName)
     {
         // Remove trailing dots, dashes, spaces
@@ -1347,6 +1764,82 @@ public class SportsFileNameParser
         return Regex.Replace(location.Trim(), @"[\.\-\s]+$", "").Replace('.', ' ').Replace('-', ' ').Trim();
     }
 
+    // A MotoGP library also holds the sessions of the support classes.
+    private static readonly Regex SupportClass = new(@"\bMoto(?<class>[23])\b", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout);
+    // The class name ends the Grand Prix name and starts the session.
+    private static readonly Regex MotoGpClassTail = new(@"\s*\bMoto(?:GP|2|3)\b(?<session>.*)$", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout);
+    private static readonly Regex TestingName = new(@"\btest(?:ing)?\b", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout);
+    // "Grand Prix of Qatar", "Grande Prémio Tissot de Portugal": the place follows the last joining word.
+    private static readonly Regex PlaceAfterJoiningWord = new(@"^.*\b(?:of(?:\s+the)?|de|di|del|von)\s+(?<place>\S.*)$", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout);
+    // What follows the Grand Prix name: a " - ", a session word or a quality word.
+    private static readonly Regex GrandPrixNameEnd = new(
+        @"\s+-\s+|(?<![A-Za-z0-9])(?:race|sprint|qualifying|quali|(?:free\s+)?practice|fp\d|warm\s*up|" +
+        MediaFileParser.QualityTokens + "|" + MediaFileParser.SourceTokens + @")(?![A-Za-z0-9])",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout);
+    // "Monster Energy British Grand Prix": the place is the word before Grand Prix.
+    private static readonly Regex PlaceBeforeGrandPrix = new(@"(?<place>\S+)\s+Grand\s+Prix\b", RegexOptions.IgnoreCase | RegexOptions.Compiled, PatternTimeout);
+
+    private static bool IsMotoGpLibraryName(Match match) =>
+        match.Groups["org"].Value.Equals("MotoGP", StringComparison.OrdinalIgnoreCase);
+
+    private static string? SupportClassOf(Match match)
+    {
+        if (!IsMotoGpLibraryName(match)) return null;
+        var supportClass = SupportClass.Match(match.Groups["name"].Value);
+        return supportClass.Success ? $"Moto{supportClass.Groups["class"].Value}" : null;
+    }
+
+    private static string LibraryNameOrganization(Match match) =>
+        IsMotoGpLibraryName(match) ? SupportClassOf(match) ?? "MotoGP" : "Formula 1";
+
+    private static string LibraryNameTitle(Match match)
+    {
+        var title = match.Groups["name"].Value;
+        if (match.Groups["session"].Success)
+            title += " " + match.Groups["session"].Value;
+        return Regex.Replace(title.Replace('.', ' ').Replace('-', ' '), @"\s{2,}", " ").Trim();
+    }
+
+    /// <summary>
+    /// The place a library name gives, such as "Bahrain" or "Qatar".
+    /// Null for a testing day, which names no Grand Prix.
+    /// </summary>
+    internal static string? LibraryNameLocation(string name)
+    {
+        var grandPrix = MotoGpClassTail.Replace(name, string.Empty).Trim();
+        if (grandPrix.Length == 0 || TestingName.IsMatch(grandPrix)) return null;
+
+        // The Grand Prix name ends at the first " - ", session word or
+        // quality word. Without the cut, "Qatar Race WEBDL 1080p" is the
+        // place, and its "Race" agrees with every race event.
+        grandPrix = GrandPrixNameEnd.Split(grandPrix, 2)[0].Trim();
+        if (grandPrix.Length == 0) return null;
+
+        var afterJoiningWord = PlaceAfterJoiningWord.Match(grandPrix);
+        if (afterJoiningWord.Success) return CleanLocationName(afterJoiningWord.Groups["place"].Value);
+
+        var beforeGrandPrix = PlaceBeforeGrandPrix.Match(grandPrix);
+        if (beforeGrandPrix.Success) return CleanLocationName(beforeGrandPrix.Groups["place"].Value);
+
+        return CleanLocationName(grandPrix);
+    }
+
+    private static string? LibraryNameSession(Match match)
+    {
+        // A Moto2 or Moto3 session is not a session of the MotoGP event.
+        if (SupportClassOf(match) != null) return null;
+        if (match.Groups["session"].Success)
+            return DetectMotorsportSession(match.Groups["session"].Value);
+
+        var name = match.Groups["name"].Value;
+        if (!IsMotoGpLibraryName(match)) return DetectMotorsportSession(name);
+
+        // Read the session after the class only. "Grand Prix" in the event
+        // name would otherwise read as the race.
+        var tail = MotoGpClassTail.Match(name);
+        return tail.Success ? DetectMotorsportSession(tail.Groups["session"].Value) : null;
+    }
+
     /// <summary>
     /// Detect motorsport session type from the captured name/location string.
     /// Looks for keywords like Race, Qualifying, Sprint, Practice, FP1-3, Warm Up.
@@ -1359,7 +1852,19 @@ public class SportsFileNameParser
         var cleaned = nameValue.Replace('.', ' ').Replace('-', ' ').Trim();
         var lower = cleaned.ToLowerInvariant();
 
+        // A "Post Race Show" or a "Pre Race Show" is a studio show, not the
+        // race. Without this check the word "race" reads it as the race.
+        // The words are listed, so "Preview Show" and the historic
+        // "Pre-Qualifying" session are not affected.
+        if (Regex.IsMatch(lower, @"\b(?:pre|post)\s+(?:race|qualifying|quali|sprint|match|event)\s+show\b|\b(?:pre|post)\s+race\b"))
+            return null;
+
         // Order matters: check more specific patterns first
+        // Library names number sessions as "Nr. 1". A MotoGP weekend holds both
+        // Free Practice and Practice, so the two stay apart.
+        var numbered = Regex.Match(lower, @"\b(?<free>free\s+)?practice\s+nr\.?\s*(?<number>\d)\b");
+        if (numbered.Success)
+            return (numbered.Groups["free"].Success ? "Free Practice " : "Practice ") + numbered.Groups["number"].Value;
         // Practice (most specific first — bare "practice" falls through to Practice 1)
         // Accept word ordinals too ("Practice Three") so the import-side label matches the
         // EventPartDetector match gate, which already handles (3|three). Without this a
@@ -1370,7 +1875,8 @@ public class SportsFileNameParser
         if (Regex.IsMatch(lower, @"\bpractice\b|\bfree\s+practice\b")) return "Practice 1";
         // Sprint sessions
         if (Regex.IsMatch(lower, @"\bsprint\s+qualifying\b")) return "Sprint Qualifying";
-        if (Regex.IsMatch(lower, @"\bsprint\s+shootout\b")) return "Sprint Qualifying";
+        // F1 named the 2023 session Sprint Shootout. Its events keep that name.
+        if (Regex.IsMatch(lower, @"\bsprint\s+shootout\b")) return "Sprint Shootout";
         if (Regex.IsMatch(lower, @"\bsprint\s+race\b")) return "Sprint Race";
         if (Regex.IsMatch(lower, @"\bsprint\b")) return "Sprint";
         // Bare "shootout" (without "sprint") was F1's 2023-2024 name for Sprint Qualifying
@@ -1408,6 +1914,8 @@ public class SportsPattern
     public Func<Match, string?>? LocationExtractor { get; set; }
     /// <summary>Optional: extracts the session type from the match (Race, Qualifying, Sprint, etc.).</summary>
     public Func<Match, string?>? SessionExtractor { get; set; }
+    /// <summary>Optional: reads the organization from the match. Null keeps <see cref="Organization"/>.</summary>
+    public Func<Match, string?>? OrganizationExtractor { get; set; }
 }
 
 /// <summary>

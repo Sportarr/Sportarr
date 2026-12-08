@@ -6,6 +6,16 @@ import { apiGet, apiPost, apiPut, apiDelete } from '../../utils/api';
 import { runSettingsSave } from '../../hooks/useSettings';
 import SettingsHeader from '../../components/SettingsHeader';
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
+import {
+  DOCKER_UPDATE_TEXT,
+  SCRIPT_UPDATE_TEXT,
+  installBlockReason,
+  isCancelled,
+  isNewFailure,
+  lastResultText,
+  updateView,
+  type UpdateStatus,
+} from './updateMechanismPresentation';
 
 interface GeneralSettingsProps {
   showAdvanced?: boolean;
@@ -58,12 +68,20 @@ interface BackupSettings {
   backupRetention: number;
 }
 
+// Only branch and automaticUpdates are settings. The server finds the rest
+// and ignores them on a save. v4.1.12 called the tick "automatic", and the
+// server ignores that name, so this page must not send it.
 interface UpdateSettings {
   branch: string;
-  automatic: boolean;
+  automaticUpdates: boolean;
   mechanism: string;
-  scriptPath: string;
+  automaticAvailable: boolean;
+  automaticUnavailableReason: string | null;
+  scriptPath: string | null;
 }
+
+const UPDATE_POLL_INTERVAL_MS = 3000;
+const UPDATE_WAIT_LIMIT_MS = 20 * 60 * 1000;
 
 export default function GeneralSettings({ showAdvanced = false }: GeneralSettingsProps) {
   const navigate = useNavigate();
@@ -134,14 +152,98 @@ export default function GeneralSettings({ showAdvanced = false }: GeneralSetting
   // Update Settings
   const [updateSettings, setUpdateSettings] = useState<UpdateSettings>({
     branch: 'main',
-    automatic: false,
+    automaticUpdates: false,
     mechanism: 'docker',
-    scriptPath: '',
+    automaticAvailable: false,
+    automaticUnavailableReason: null,
+    scriptPath: null,
   });
+  // The tick as the server stored it. A blocked install compares with it.
+  const [savedAutomaticUpdates, setSavedAutomaticUpdates] = useState(false);
+
+  // Version and built-in update state from the server
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [installError, setInstallError] = useState<string | null>(null);
+  const updatePollTimer = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (updatePollTimer.current !== null) window.clearInterval(updatePollTimer.current);
+  }, []);
+
+  const loadUpdateStatus = async () => {
+    try {
+      const response = await apiGet('/api/update/status');
+      if (response.ok) {
+        setUpdateStatus(await response.json());
+      }
+    } catch (error) {
+      console.error('Failed to load update status:', error);
+    }
+  };
+
+  const installUpdate = async () => {
+    setInstallingUpdate(true);
+    setInstallError(null);
+    try {
+      const response = await apiPost('/api/update/install', {});
+      const data = await response.json().catch(() => ({}));
+      if (response.ok) {
+        toast.success('Installing Update', { description: data.message, duration: 10000 });
+        if (updateStatus) {
+          waitForNewVersion(updateStatus.currentVersion, updateStatus.lastResult?.time ?? null);
+        }
+      } else {
+        setInstallError(data.error || 'The update could not be installed.');
+        setInstallingUpdate(false);
+        loadUpdateStatus();
+      }
+    } catch (error) {
+      console.error('Failed to install update:', error);
+      setInstallError('The update could not be installed.');
+      setInstallingUpdate(false);
+    }
+  };
+
+  // Sportarr restarts during the update. Ask for the version until it
+  // changes, then load the page again so it uses the new version.
+  const waitForNewVersion = (oldVersion: string, failureTimeBefore: string | null) => {
+    const startedAt = Date.now();
+    if (updatePollTimer.current !== null) window.clearInterval(updatePollTimer.current);
+    const timer = window.setInterval(async () => {
+      if (Date.now() - startedAt > UPDATE_WAIT_LIMIT_MS) {
+        window.clearInterval(timer);
+        setInstallingUpdate(false);
+        setInstallError('Sportarr did not come back with a new version. Check the health page and logs/update.log.');
+        return;
+      }
+      try {
+        const response = await apiGet('/api/update/status');
+        if (!response.ok) return;
+        const status: UpdateStatus = await response.json();
+        if (status.currentVersion !== oldVersion) {
+          window.clearInterval(timer);
+          window.location.reload();
+          return;
+        }
+        // A rollback brings back the old version with a new failure.
+        if (isNewFailure(status, failureTimeBefore) && status.lastResult) {
+          window.clearInterval(timer);
+          setUpdateStatus(status);
+          setInstallingUpdate(false);
+          setInstallError(null);
+        }
+      } catch {
+        // Sportarr is restarting.
+      }
+    }, UPDATE_POLL_INTERVAL_MS);
+    updatePollTimer.current = timer;
+  };
 
   // Load settings from API on mount
   useEffect(() => {
     loadSettings();
+    loadUpdateStatus();
   }, []);
 
   // Detect changes by comparing current values with initial values
@@ -186,7 +288,6 @@ export default function GeneralSettings({ showAdvanced = false }: GeneralSetting
           backup: data.backupSettings ? JSON.parse(data.backupSettings) : null,
           update: data.updateSettings ? JSON.parse(data.updateSettings) : null,
         };
-
         // Parse each settings category from JSON
         if (loadedSettings.host) {
           setHostSettings(loadedSettings.host);
@@ -208,6 +309,7 @@ export default function GeneralSettings({ showAdvanced = false }: GeneralSetting
         }
         if (loadedSettings.update) {
           setUpdateSettings(loadedSettings.update);
+          setSavedAutomaticUpdates(loadedSettings.update.automaticUpdates === true);
         }
 
         // Store initial values for change detection
@@ -313,6 +415,7 @@ export default function GeneralSettings({ showAdvanced = false }: GeneralSetting
       }
 
       // Reset unsaved changes flag after successful save
+      setSavedAutomaticUpdates(updateSettings.automaticUpdates);
       initialValues.current = {
         host: hostSettings,
         security: securitySettings,
@@ -323,6 +426,7 @@ export default function GeneralSettings({ showAdvanced = false }: GeneralSetting
         update: updateSettings,
       };
       setHasUnsavedChanges(false);
+      loadUpdateStatus();
 
       toast.success('Settings Saved', {
         description: 'Your settings have been saved successfully.',
@@ -428,6 +532,21 @@ export default function GeneralSettings({ showAdvanced = false }: GeneralSetting
 
   // Note: In-app navigation blocking would require React Router's unstable_useBlocker
   // For now, we only block browser refresh/close via the useUnsavedChanges hook
+
+  // The server finds how this install updates. The status call checks
+  // this computer again, so its answer wins over the settings answer. That
+  // way a stale reason never sits next to a fresh status.
+  const statusKnowsAvailability = updateStatus?.automaticAvailable !== undefined;
+  const view = updateView({
+    mechanism: updateStatus?.mechanism ?? updateSettings.mechanism,
+    automaticAvailable: statusKnowsAvailability ? updateStatus?.automaticAvailable : updateSettings.automaticAvailable,
+  });
+  const automaticReason = statusKnowsAvailability
+    ? updateStatus?.automaticUnavailableReason ?? null
+    : updateSettings.automaticUnavailableReason;
+  // On a blocked install the box stays clickable while the saved tick is
+  // on, so that the user can turn it off, and on again until the save.
+  const automaticDisabled = view === 'blocked' && !savedAutomaticUpdates;
 
   return (
     <div>
@@ -918,12 +1037,11 @@ export default function GeneralSettings({ showAdvanced = false }: GeneralSetting
           <div>
             <span className="text-white font-medium">Send Anonymous Usage Data</span>
             <p className="text-sm text-gray-400 mt-1">
-              Help improve Sportarr by sending anonymous usage data. This currently includes team
-              aliases you add, so popular aliases can be promoted into the shared metadata and
-              benefit everyone automatically. It also includes the titles of releases that match a
-              monitored league but no event, with the league and the date, so missing events can
-              be added. Submissions carry only that data and a random install identifier. No
-              personal information, indexer name or address is collected.
+              Help make imports and searches better for everyone. Sportarr shares anonymous match
+              data, like team aliases you add, release names it can't place, and the events you
+              pick for your files. In return, Library Import gets matches other users have agreed
+              on. Nothing that identifies you or your server is sent.{' '}
+              <a href="https://wiki.sportarr.net/features/anonymous-usage-data/" target="_blank" rel="noopener noreferrer" className="text-blue-400 hover:text-blue-300">See exactly what is sent</a>.
             </p>
           </div>
         </label>
@@ -1188,10 +1306,35 @@ export default function GeneralSettings({ showAdvanced = false }: GeneralSetting
               Download Kodi Addon
             </a>
           </div>
+
+          <div className="p-4 bg-black/30 rounded-lg border border-gray-800 flex flex-col">
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-white font-medium">Silo</span>
+            </div>
+            <p className="text-gray-400 text-xs mb-3">
+              Install the Sportarr plugin for automatic sports metadata in Silo.
+            </p>
+            <div className="text-gray-400 text-xs mb-3 space-y-1 flex-1">
+              <p><strong className="text-gray-300">Setup:</strong></p>
+              <p>1. Silo admin → Plugins → Catalog → install "Sportarr" (or upload the release file on the Catalog tab)</p>
+              <p>2. Enable the Sportarr metadata provider (it ships disabled); add your API key if your self-hosted instance protects images</p>
+              <p>3. Set the Sportarr base URL if you do not use https://sportarr.net</p>
+              <p>4. Create a TV Shows library that uses Sportarr metadata</p>
+            </div>
+            <a
+              href="https://github.com/Silo-Server/silo-plugin-metadata-sportarr/releases/latest"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center px-3 py-2 bg-teal-600 hover:bg-teal-700 text-white text-sm rounded-lg transition-colors w-fit mt-auto"
+            >
+              <ArrowDownTrayIcon className="w-4 h-4 mr-2" />
+              Download Silo Plugin
+            </a>
+          </div>
         </div>
 
         <p className="text-gray-500 text-xs mt-4">
-          Plugin downloads are fetched from the latest <a href="https://github.com/Sportarr/Sportarr/releases/latest" target="_blank" rel="noopener noreferrer" className="text-blue-400 hover:text-blue-300">GitHub release</a>.
+          Plugin downloads come from the latest GitHub release of the respective repository: <a href="https://github.com/Sportarr/Sportarr/releases/latest" target="_blank" rel="noopener noreferrer" className="text-blue-400 hover:text-blue-300">Sportarr</a> for Plex, Jellyfin, Emby and Kodi, <a href="https://github.com/Silo-Server/silo-plugin-metadata-sportarr/releases/latest" target="_blank" rel="noopener noreferrer" className="text-blue-400 hover:text-blue-300">Silo-Server</a> for Silo.
         </p>
       </div>
 
@@ -1218,48 +1361,73 @@ export default function GeneralSettings({ showAdvanced = false }: GeneralSetting
             </p>
           </div>
 
-          <label className="flex items-start space-x-3 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={updateSettings.automatic}
-              onChange={(e) => setUpdateSettings(prev => ({ ...prev, automatic: e.target.checked }))}
-              className="mt-1 w-5 h-5 rounded border-gray-600 bg-gray-800 text-red-600 focus:ring-red-600"
-            />
-            <div>
-              <span className="text-white font-medium">Automatic Updates</span>
-              <p className="text-sm text-gray-400 mt-1">
-                Automatically download and install updates
-              </p>
-            </div>
-          </label>
-
-          <div>
-            <label className="block text-white font-medium mb-2">Mechanism</label>
-            <select
-              value={updateSettings.mechanism}
-              onChange={(e) => setUpdateSettings(prev => ({ ...prev, mechanism: e.target.value }))}
-              className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-red-600"
-            >
-              <option value="builtin">Built-in</option>
-              <option value="script">Script</option>
-              <option value="docker">Docker</option>
-              <option value="apt">Apt</option>
-              <option value="external">External</option>
-            </select>
-          </div>
-
-          {updateSettings.mechanism === 'script' && (
-            <div>
-              <label className="block text-white font-medium mb-2">Script Path</label>
+          {view !== 'docker' && (
+            <label className={`flex items-start space-x-3 ${automaticDisabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'}`}>
               <input
-                type="text"
-                value={updateSettings.scriptPath}
-                onChange={(e) => setUpdateSettings(prev => ({ ...prev, scriptPath: e.target.value }))}
-                className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-red-600"
-                placeholder="/path/to/update/script.sh"
+                type="checkbox"
+                checked={updateSettings.automaticUpdates}
+                disabled={automaticDisabled}
+                onChange={(e) => setUpdateSettings(prev => ({ ...prev, automaticUpdates: e.target.checked }))}
+                className="mt-1 w-5 h-5 rounded border-gray-600 bg-gray-800 text-red-600 focus:ring-red-600 disabled:cursor-not-allowed"
               />
-            </div>
+              <div>
+                <span className="text-white font-medium">Automatic Updates</span>
+                <p className="text-sm text-gray-400 mt-1">
+                  {view === 'script'
+                    ? `Runs ${updateSettings.scriptPath ?? 'your update script'} when a new version is out.`
+                    : 'Install new versions on their own, at a quiet moment.'}
+                </p>
+              </div>
+            </label>
           )}
+
+          <div className="pt-4 border-t border-gray-800">
+            {updateStatus?.lastResult && !installError && (
+              <p
+                role={isCancelled(updateStatus.lastResult) ? 'status' : 'alert'}
+                className={`text-sm mb-2 ${isCancelled(updateStatus.lastResult) ? 'text-amber-400' : 'text-red-400'}`}
+              >
+                {lastResultText(updateStatus.lastResult, updateSettings.automaticUpdates)}
+              </p>
+            )}
+            {updateStatus && (
+              <p className="text-sm text-gray-300">
+                <span className="text-gray-400">Current version:</span> {updateStatus.currentVersion}
+                {updateStatus.latestVersion && (
+                  <>
+                    <span className="text-gray-600 mx-2">|</span>
+                    <span className="text-gray-400">Latest version:</span> {updateStatus.latestVersion}
+                  </>
+                )}
+              </p>
+            )}
+            {view === 'docker' && <p className="text-sm text-gray-400 mt-2">{DOCKER_UPDATE_TEXT}</p>}
+            {view === 'script' && <p className="text-sm text-gray-400 mt-2">{SCRIPT_UPDATE_TEXT}</p>}
+            {view === 'blocked' && automaticReason && (
+              <p className="text-sm text-amber-400 mt-2">{automaticReason}</p>
+            )}
+            {(view === 'native' || view === 'blocked') && (
+              <div className="mt-3 flex flex-col sm:flex-row sm:items-center gap-3">
+                <button
+                  type="button"
+                  onClick={installUpdate}
+                  disabled={view === 'blocked' || installingUpdate || installBlockReason(updateStatus) !== null}
+                  className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {installingUpdate ? 'Installing...' : 'Install update'}
+                </button>
+                {installingUpdate && (
+                  <p className="text-sm text-gray-400">Sportarr restarts when the update is installed. This page reloads then.</p>
+                )}
+                {/* A blocked install already shows its reason above. */}
+                {!installingUpdate && (installError ?? (view === 'native' ? installBlockReason(updateStatus) : null)) && (
+                  <p role={installError ? 'alert' : undefined} className={`text-sm ${installError ? 'text-red-400' : 'text-gray-400'}`}>
+                    {installError ?? installBlockReason(updateStatus)}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </div>
 

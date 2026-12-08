@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Sportarr.Api.Data;
 using Sportarr.Api.Models;
+using Sportarr.Api.Services.Import;
 using Sportarr.Api.Services.Interfaces;
 using Microsoft.EntityFrameworkCore;
 using System.Linq.Expressions;
@@ -104,8 +105,12 @@ public class TaskService : ITaskService
                     // here — that's a separate recovery concern — but we do
                     // refuse to start a second concurrent task.
                     var manualPassCommands = ManualPassCommands.ToList();
+                    // The search queue runs its own rows. They are not this
+                    // runner's work, and a running one is not an orphan.
+                    var searchQueueRows = SearchQueueService.UnfinishedSearchIds().ToList();
                     var runningTask = await db.Tasks
                         .Where(t => t.Status == Models.TaskStatus.Running && !manualPassCommands.Contains(t.CommandName))
+                        .Where(t => t.CancellationId == null || !searchQueueRows.Contains(t.CancellationId))
                         .FirstOrDefaultAsync();
 
                     if (runningTask != null)
@@ -136,6 +141,7 @@ public class TaskService : ITaskService
 
                     var nextTask = await db.Tasks
                         .Where(t => t.Status == Models.TaskStatus.Queued)
+                        .Where(t => t.CancellationId == null || !searchQueueRows.Contains(t.CancellationId))
                         .OrderByDescending(t => t.Priority)
                         .ThenBy(t => t.Queued)
                         .FirstOrDefaultAsync();
@@ -145,6 +151,14 @@ public class TaskService : ITaskService
                         _logger.LogDebug("[TASK] No queued tasks to process");
                         drained = true;
                         break;
+                    }
+
+                    // The search queue can write its row after the snapshot
+                    // above. Check the claim again before the runner takes it.
+                    if (nextTask.CancellationId != null &&
+                        SearchQueueService.UnfinishedSearchIds().Contains(nextTask.CancellationId))
+                    {
+                        continue;
                     }
 
                     nextTaskId = nextTask.Id;
@@ -187,7 +201,9 @@ public class TaskService : ITaskService
             {
                 using var scope = _scopeFactory.CreateScope();
                 var db = scope.ServiceProvider.GetRequiredService<SportarrDbContext>();
-                if (await db.Tasks.AnyAsync(t => t.Status == Models.TaskStatus.Queued))
+                var searchQueueRows = SearchQueueService.UnfinishedSearchIds().ToList();
+                if (await db.Tasks.AnyAsync(t => t.Status == Models.TaskStatus.Queued
+                    && (t.CancellationId == null || !searchQueueRows.Contains(t.CancellationId))))
                 {
                     _ = ProcessQueueAsync();
                 }
@@ -242,9 +258,11 @@ public class TaskService : ITaskService
             task.Ended = DateTime.UtcNow;
             task.Duration = task.Ended - task.Started;
             task.Progress = 100;
-            // A league refresh writes its own closing sentence. It says why a
-            // sync found nothing, so the generic text must not replace it.
-            if (task.CommandName != "RefreshLeague" || string.IsNullOrWhiteSpace(task.Message))
+            // A league refresh and an event search write their own closing
+            // sentence. It says why nothing changed, so the generic text must
+            // not replace it.
+            if ((task.CommandName != "RefreshLeague" && task.CommandName != "EventSearch")
+                || string.IsNullOrWhiteSpace(task.Message))
             {
                 task.Message = "Task completed successfully";
             }
@@ -637,7 +655,7 @@ public class TaskService : ITaskService
     }
 
     /// <summary>
-    /// Clean up old completed tasks
+    /// Recovers task rows that a previous process left unfinished.
     /// </summary>
     public async Task RecoverAndResumeAsync()
     {
@@ -651,16 +669,16 @@ public class TaskService : ITaskService
             // start a second concurrent task), so flip it back to Queued. We
             // prefer requeue over fail so legitimate work gets retried after
             // a restart.
-            var manualPassCommands = ManualPassCommands.ToList();
+            //
+            // A task that a user was cancelling when the app stopped is not
+            // running any more. It ends as the user asked, whatever its kind.
             var orphans = await db.Tasks
                 .Where(t => t.Status == Models.TaskStatus.Running
-                    || (t.Status == Models.TaskStatus.Aborting && manualPassCommands.Contains(t.CommandName)))
+                    || t.Status == Models.TaskStatus.Aborting)
                 .ToListAsync();
 
             foreach (var orphan in orphans)
             {
-                // A Run Now pass that a user was cancelling when the app
-                // stopped ended as the user asked.
                 if (orphan.Status == Models.TaskStatus.Aborting)
                 {
                     orphan.Status = Models.TaskStatus.Cancelled;
@@ -1000,17 +1018,13 @@ public class TaskService : ITaskService
             // They should work regardless of monitored status - only background scheduled searches check monitored flag
             var result = await automaticSearchService.SearchAndDownloadEventAsync(eventId, null, part, isManualSearch: true);
 
+            var closingMessage = result.Success
+                ? $"Found {result.ReleasesFound} releases - Downloaded: {result.SelectedRelease}"
+                : result.Message;
             if (dbTask != null)
             {
                 dbTask.Progress = 90;
-                if (result.Success)
-                {
-                    dbTask.Message = $"Found {result.ReleasesFound} releases - Downloaded: {result.SelectedRelease}";
-                }
-                else
-                {
-                    dbTask.Message = $"Search completed - {result.Message}";
-                }
+                dbTask.Message = closingMessage;
                 await db.SaveChangesAsync();
             }
 
@@ -1021,6 +1035,11 @@ public class TaskService : ITaskService
             {
                 throw new Exception($"No releases found for: {evt.Title}");
             }
+
+            // The task completes either way. The result tells the status bar
+            // that nothing was grabbed, so it does not show a plain success.
+            task.Message = closingMessage;
+            task.Result = System.Text.Json.JsonSerializer.Serialize(new { grabbed = result.Success });
         }
         catch (Exception ex)
         {
@@ -1132,6 +1151,12 @@ public class TaskService : ITaskService
         }
     }
 
+    /// <summary>The file requests in the body of a library import task.</summary>
+    internal static List<FileImportRequest> ReadLibraryImportRequests(string? body) =>
+        System.Text.Json.JsonSerializer.Deserialize<List<FileImportRequest>>(
+            body ?? "[]",
+            new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? new();
+
     /// <summary>
     /// Run a league refresh in the background. Wraps
     /// LeagueEventSyncService.SyncLeagueEventsAsync so the renamer's
@@ -1152,9 +1177,7 @@ public class TaskService : ITaskService
         List<FileImportRequest> requests;
         try
         {
-            requests = System.Text.Json.JsonSerializer.Deserialize<List<FileImportRequest>>(
-                task.Body ?? "[]",
-                new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? new();
+            requests = ReadLibraryImportRequests(task.Body);
         }
         catch (Exception ex)
         {
@@ -1260,7 +1283,8 @@ public class TaskService : ITaskService
         var importService = scope.ServiceProvider.GetRequiredService<LibraryImportService>();
 
         var result = await importService.ScanFolderAsync(
-            folderPath, includeSubfolders, onProgress, includeIgnoredFiles: true);
+            folderPath, includeSubfolders, onProgress, includeIgnoredFiles: true,
+            options: ScanOptions.Interactive);
 
         // Same rationale as LibraryImportAsync above: the result column
         // carries the same LibraryScanResult shape the old inline response
@@ -1434,8 +1458,9 @@ public class TaskService : ITaskService
                         {
                             throw new Exception(gapResult.Message ?? "Missing-season sync failed");
                         }
-                        await onProgress(100,
-                            $"{summary}; recovered {gapResult.NewCount} event(s) from season(s) {string.Join(", ", missing)}");
+                        await onProgress(100, WithSeasonLimitNote(
+                            $"{summary}; recovered {gapResult.NewCount} event(s) from season(s) {string.Join(", ", missing)}",
+                            gapResult));
                         return;
                     }
                 }
@@ -1444,13 +1469,22 @@ public class TaskService : ITaskService
             return;
         }
 
-        var result = await syncService.SyncLeagueEventsAsync(
-            leagueId,
-            seasons: null,
-            fullHistoricalSync: fullHistoricalSync,
-            forceRefresh: false,
-            onProgress: onProgress,
-            cancellationToken: cancellationToken);
+        LeagueEventSyncResult result;
+        try
+        {
+            result = await syncService.SyncLeagueEventsAsync(
+                leagueId,
+                seasons: null,
+                fullHistoricalSync: fullHistoricalSync,
+                forceRefresh: false,
+                onProgress: onProgress,
+                cancellationToken: cancellationToken);
+        }
+        catch (LeagueSyncRateLimitedException ex)
+        {
+            // The sync saved its work. Only the last hub lookups waited.
+            result = ex.Result;
+        }
 
         if (!result.Success)
         {
@@ -1459,8 +1493,18 @@ public class TaskService : ITaskService
 
         // An empty result needs a reason in the task row. The league page
         // shows this text when it has no events to list.
-        await onProgress(100, result.DescribeNothingSynced() ??
+        await onProgress(100, WithSeasonLimitNote(
+            result.DescribeNothingSynced() ??
             $"Refresh complete: {result.NewCount} new, {result.UpdatedCount} updated, " +
-            $"{result.RemovedCount} removed, {result.FailedCount} failed");
+            $"{result.RemovedCount} removed, {result.FailedCount} failed",
+            result));
+    }
+
+    // A season the data source answered short may be missing events.
+    // The note joins the refresh summary in the task row.
+    internal static string WithSeasonLimitNote(string summary, LeagueEventSyncResult result)
+    {
+        var note = result.DescribePossiblyTruncatedSeasons();
+        return note == null ? summary : $"{summary.TrimEnd('.')}. {note}";
     }
 }

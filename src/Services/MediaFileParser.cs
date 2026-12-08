@@ -22,30 +22,40 @@ public class MediaFileParser
     // Named resolutions are searched on their own first. A generic "HD" or
     // "SD" sits earlier in a name like "Event.HDTV.1080p" and would otherwise
     // win on position and report the release as plain HD.
+    // FileStemNormalizer uses these token lists too. The hub keeps a copy
+    // in backend/app/utils/file_stem.py. Change all three together.
+    internal const string QualityTokens = @"2160p|1080p|720p|480p|360p|4K|UHD";
+    internal const string GenericQualityTokens = @"HD|SD";
+    internal const string SourceTokens = @"BluRay|Blu-Ray|BDREMUX|BD|WEB-DL|WEBDL|WEBRip|WEB|HDTV|PDTV|DVDRip|DVD|Telecine|HDCAM|CAM|TELESYNC|TS";
+    internal const string VideoCodecTokens = @"x265|x264|h[\.\s]?265|h[\.\s]?264|HEVC|AVC|XviD|DivX|VP9|AV1";
+    internal const string AudioCodecTokens = @"AAC(?:[\s\.]2[\s\.]0)?|AC3|E[\-\s]?AC[\-\s]?3|DDP|DD(?:[\s\.]5[\s\.]1)?|TrueHD|Atmos|DTS(?:[\s\-]HD)?(?:[\s\-]MA)?|FLAC|MP3|Opus";
+    internal const string ProperRepackTokens = @"PROPER|REPACK";
+    internal const string EditionTokens = @"EXTENDED|UNRATED|DIRECTORS?\.?\s*CUT|THEATRICAL|REMASTERED|IMAX|CRITERION";
+    internal const string LanguageTokens = @"MULTI|MULTiSUBS|DUAL|DUBBED|SUBBED|GERMAN|FRENCH|SPANISH|ITALIAN|JAPANESE|KOREAN|CHINESE";
+
     private static readonly Regex QualityPattern = new(
-        TokenStart + @"(?<quality>2160p|1080p|720p|480p|360p|4K|UHD)" + TokenEnd,
+        TokenStart + @"(?<quality>" + QualityTokens + ")" + TokenEnd,
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex GenericQualityPattern = new(
-        TokenStart + @"(?<quality>HD|SD)" + TokenEnd,
+        TokenStart + @"(?<quality>" + GenericQualityTokens + ")" + TokenEnd,
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex SourcePattern = new(
-        TokenStart + @"(?<source>BluRay|Blu-Ray|BDREMUX|BD|WEB-DL|WEBDL|WEBRip|WEB|HDTV|PDTV|DVDRip|DVD|Telecine|HDCAM|CAM|TELESYNC|TS)" + TokenEnd,
+        TokenStart + @"(?<source>" + SourceTokens + ")" + TokenEnd,
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex VideoCodecPattern = new(@"(?<codec>x265|x264|h[\.\s]?265|h[\.\s]?264|HEVC|AVC|XviD|DivX|VP9|AV1)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex AudioCodecPattern = new(@"(?<audio>AAC(?:[\s\.]2[\s\.]0)?|AC3|E[\-\s]?AC[\-\s]?3|DDP|DD(?:[\s\.]5[\s\.]1)?|TrueHD|Atmos|DTS(?:[\s\-]HD)?(?:[\s\-]MA)?|FLAC|MP3|Opus)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex ProperRepackPattern = new(@"\b(?<proper>PROPER|REPACK)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex VideoCodecPattern = new(@"(?<codec>" + VideoCodecTokens + ")", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex AudioCodecPattern = new(@"(?<audio>" + AudioCodecTokens + ")", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex ProperRepackPattern = new(@"\b(?<proper>" + ProperRepackTokens + @")\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     // REAL only counts as a proper-marker when fully uppercase (scene
     // convention). A case-insensitive match flags every file containing
     // "Real" (Real Madrid, Real Sociedad, Real Salt Lake...) as a PROPER.
     private static readonly Regex RealProperPattern = new(@"\bREAL\b", RegexOptions.Compiled);
-    private static readonly Regex EditionPattern = new(@"(?<edition>EXTENDED|UNRATED|DIRECTORS?\.?\s*CUT|THEATRICAL|REMASTERED|IMAX|CRITERION)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex LanguagePattern = new(@"(?<lang>MULTI|MULTiSUBS|DUAL|DUBBED|SUBBED|GERMAN|FRENCH|SPANISH|ITALIAN|JAPANESE|KOREAN|CHINESE)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex EditionPattern = new(@"(?<edition>" + EditionTokens + ")", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex LanguagePattern = new(@"(?<lang>" + LanguageTokens + ")", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     // Date patterns
     private static readonly Regex DatePattern = new(@"(?<year>\d{4})[-.]?(?<month>\d{2})[-.]?(?<day>\d{2})", RegexOptions.Compiled);
-    private static readonly Regex YearPattern = new(@"\b(?<year>19\d{2}|20\d{2})\b", RegexOptions.Compiled);
 
     public MediaFileParser(ILogger<MediaFileParser> logger, MediaFileInspector? inspector = null)
     {
@@ -54,8 +64,20 @@ public class MediaFileParser
     }
 
     /// <summary>
+    /// Read only the Sportarr id in the file's embedded SPORTARR tag. The
+    /// file name is not read. Returns null when there is no tag or no probe.
+    /// </summary>
+    public async Task<string?> ReadEmbeddedSportarrIdAsync(string filePath, CancellationToken cancellationToken = default)
+    {
+        if (_inspector == null || string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
+            return null;
+        var probed = await _inspector.InspectAsync(filePath, cancellationToken);
+        return string.IsNullOrEmpty(probed?.SportarrId) ? null : probed.SportarrId;
+    }
+
+    /// <summary>
     /// Parse a filename and augment with ffprobe inspection of the file's
-    /// actual binary metadata. Sonarr-parity behavior — ffprobe always runs
+    /// actual binary metadata. ffprobe always runs
     /// when a real on-disk path is supplied, not just as a fallback when
     /// filename parsing came up short. The merge logic only fills fields the
     /// filename left null, so an informative release name still wins for
@@ -74,6 +96,9 @@ public class MediaFileParser
 
         var probed = await _inspector.InspectAsync(filePath, cancellationToken);
         if (probed == null) return parsed;
+
+        parsed.MediaProbed = true;
+        parsed.FileAudioCodec = probed.FileAudioCodec;
 
         var augmented = false;
         if (string.IsNullOrEmpty(parsed.Resolution) && !string.IsNullOrEmpty(probed.Resolution))
@@ -499,7 +524,9 @@ public class MediaFileParser
 
     private DateTime? ExtractAirDate(string cleanName)
     {
-        // Try full date first (YYYY-MM-DD or YYYY.MM.DD)
+        // Only a full date (YYYY-MM-DD or YYYY.MM.DD) is an air date.
+        // A year alone is not. A 1 January date from it made the library
+        // scan's date gate refuse every event outside January.
         var dateMatch = DatePattern.Match(cleanName);
         if (dateMatch.Success)
         {
@@ -508,13 +535,6 @@ public class MediaFileParser
             {
                 return fullDate;
             }
-        }
-
-        // Fall back to year only
-        var yearMatch = YearPattern.Match(cleanName);
-        if (yearMatch.Success && int.TryParse(yearMatch.Groups["year"].Value, out var year))
-        {
-            return new DateTime(year, 1, 1);
         }
 
         return null;

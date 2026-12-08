@@ -880,6 +880,7 @@ export default function LeagueDetailPage() {
       sessionTypeQualityProfiles?: string | null;
       keepAllEvents?: boolean;
       monitoredFacets?: string | null;
+      sessionTypeRetentionDays?: string | null;
     }) => {
       const sport = league?.sport ?? '';
       const name = league?.name ?? '';
@@ -1039,6 +1040,7 @@ export default function LeagueDetailPage() {
     _enableDvr?: boolean,
     keepAllEvents?: boolean,
     monitoredFacets?: string | null,
+    sessionTypeRetentionDays?: string | null,
   ) => {
     void _rootFolderId;
     void league;
@@ -1067,6 +1069,7 @@ export default function LeagueDetailPage() {
       sessionTypeQualityProfiles,
       keepAllEvents,
       monitoredFacets,
+      sessionTypeRetentionDays,
     });
   };
 
@@ -3357,7 +3360,7 @@ export default function LeagueDetailPage() {
                           <>
                             <span className="text-gray-600">→</span>
                             <span className={file.suggestionConfidence >= 70 ? 'text-green-400' : file.suggestionConfidence >= 40 ? 'text-yellow-400' : 'text-orange-400'}>
-                              {file.suggestedEventTitle} ({file.suggestionConfidence}%)
+                              {file.suggestedEventTitle} ({Math.min(file.suggestionConfidence, 100)}%)
                             </span>
                           </>
                         )}

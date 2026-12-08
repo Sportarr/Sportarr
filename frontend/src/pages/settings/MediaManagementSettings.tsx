@@ -45,6 +45,7 @@ interface MediaManagementSettingsData {
   replaceIllegalCharacters: boolean;
   downloadPropersAndRepacks: string;
   enableMultiPartEpisodes: boolean;
+  acceptAnyMonitoredPart: boolean;
   standardFileFormat: string;
   // Granular folder options - cascading hierarchy
   createLeagueFolders: boolean;
@@ -92,6 +93,7 @@ const DEFAULT_MEDIA_MANAGEMENT_SETTINGS: MediaManagementSettingsData = {
     replaceIllegalCharacters: true,
     downloadPropersAndRepacks: 'preferAndUpgrade',
     enableMultiPartEpisodes: true,
+    acceptAnyMonitoredPart: false,
     standardFileFormat: '{Series} - {Season}{Episode}{Part} - {Event Title} - {Quality Full} - {Sportarr Id}',
     // Granular folder options - default: league/season enabled, event disabled
     createLeagueFolders: true,
@@ -577,7 +579,7 @@ export default function MediaManagementSettings({ showAdvanced: propShowAdvanced
         isSaving={saving}
         hasUnsavedChanges={hasUnsavedChanges}
       >
-        {/* Show Advanced Toggle - like Sonarr */}
+        {/* Show Advanced Toggle */}
         <label className="flex items-center space-x-2 cursor-pointer text-sm">
           <input
             type="checkbox"
@@ -890,6 +892,23 @@ export default function MediaManagementSettings({ showAdvanced: propShowAdvanced
               </div>
             </div>
           </label>
+
+          {settings.enableMultiPartEpisodes && (
+            <label className="flex items-start space-x-3 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={settings.acceptAnyMonitoredPart}
+                onChange={(e) => updateSetting('acceptAnyMonitoredPart', e.target.checked)}
+                className="mt-1 w-5 h-5 rounded border-gray-600 bg-gray-800 text-red-600 focus:ring-red-600"
+              />
+              <div>
+                <span className="text-white font-medium">Accept Any Monitored Part</span>
+                <p className="text-sm text-gray-400 mt-1">
+                  When on, a release that names any of the monitored parts (e.g. &quot;Prelims &amp; Main Card&quot;) is accepted, instead of only an exact part match
+                </p>
+              </div>
+            </label>
+          )}
 
           {settings.renameEvents && (
             <>

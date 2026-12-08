@@ -13,18 +13,43 @@ import {
   ArrowLeftIcon,
   PencilSquareIcon,
   HeartIcon,
-  XMarkIcon
+  XMarkIcon,
+  QueueListIcon
 } from '@heroicons/react/24/outline';
 import { HeartIcon as HeartSolidIcon } from '@heroicons/react/24/solid';
 import FileBrowserModal from '../components/FileBrowserModal';
 import FileDetailsModal from '../components/FileDetailsModal';
+import SeasonBatchMatchModal, { type SeasonBatchMatchResult } from '../components/SeasonBatchMatchModal';
+import UnresolvedFolders, { type UnresolvedFolder } from '../components/UnresolvedFolders';
 import PageHeader from '../components/PageHeader';
 import PageShell from '../components/PageShell';
 import { apiGet, apiPost } from '../utils/api';
+import { buildLibraryImportRequest, type LibraryImportRequest } from '../utils/libraryImportRequest';
 import { useQueryClient } from '@tanstack/react-query';
 import FileMetadataEditor, { type FileMetadataEditorValues } from '../components/FileMetadataEditor';
+import { folderDefaultsFor } from '../utils/folderDefaults';
 import { Dialog, Transition } from '@headlessui/react';
 import { Fragment } from 'react';
+import {
+  FILE_LIST_SCROLL,
+  FILE_ROW_ACTIONS,
+  FILE_ROW_BUTTON,
+  FILE_ROW_CHECKBOX,
+  FILE_ROW_DETAILS,
+  FILE_ROW_GRID,
+  FILE_ROW_NAME,
+  FILE_ROW_PREVIEW,
+} from '../utils/designTokens';
+
+// Release names often have no spaces. A break opportunity after each
+// separator lets a narrow screen wrap them between parts, not mid-word.
+const wrapAtSeparators = (text: string | undefined) =>
+  (text ?? '').split(/([./\\_-])/).map((part, i) => (
+    <Fragment key={i}>
+      {part}
+      {i % 2 === 1 && <wbr />}
+    </Fragment>
+  ));
 
 interface ImportableFile {
   filePath: string;
@@ -52,9 +77,15 @@ interface ImportableFile {
   matchedSeason?: string;
   destinationPreview?: string;
   matchConfidence?: number;
+  // The match came from match memory.
+  matchedByMemory?: boolean;
   existingEventId?: number;
   rejections?: string[];
   heldBySourcePrecedence?: boolean;
+  // The league and season that the file's folders name.
+  folderLeagueId?: number | null;
+  folderLeagueName?: string | null;
+  folderSeason?: string | null;
 }
 
 interface ScanResult {
@@ -65,38 +96,7 @@ interface ScanResult {
   unmatchedFiles: ImportableFile[];
   alreadyInLibrary: ImportableFile[];
   errors: string[];
-}
-
-interface FileImportRequest {
-  filePath: string;
-  eventId?: number;
-  createNew: boolean;
-  eventTitle?: string;
-  organization?: string;
-  eventDate?: string;
-  quality?: string;
-  partName?: string;
-  partNumber?: number;
-  leagueId?: number;
-  season?: string;
-  // Pre-import metadata overrides — sent through to LibraryImportService and
-  // applied to the new EventFile after creation. Mirrors the post-import
-  // editor's field set so users can correct parser mistakes BEFORE the file
-  // is committed to the library.
-  source?: string;
-  codec?: string;
-  releaseGroup?: string;
-  originalTitle?: string;
-  languages?: string[];
-  indexerFlags?: string;
-  importMode?: string;
-  overrideSourcePrecedence?: boolean;
-}
-
-function nonEmpty(s: string | undefined): string | undefined {
-  if (s === undefined || s === null) return undefined;
-  const t = s.trim();
-  return t.length === 0 ? undefined : t;
+  unresolvedFolders?: UnresolvedFolder[];
 }
 
 interface FileMapping {
@@ -109,6 +109,9 @@ interface FileMapping {
   partNumber?: number;
   createNew?: boolean;
   destinationPreview?: string;
+  // Match season set this pair by order. A pick in the match dialog replaces
+  // the whole mapping, so the mark goes with it.
+  pairedBySeasonMatch?: boolean;
 }
 
 interface ImportResult {
@@ -144,6 +147,11 @@ interface RecentFolder {
 }
 
 const RECENT_FOLDERS_KEY = 'sportarr-library-import-recent-folders';
+
+// Numeric-aware path order, so ...02.FP2 / ...03.Quali / ...04.Race read in
+// filename order. Sorting by the full path keeps files grouped by folder.
+const byPath = (a: { filePath: string }, b: { filePath: string }) =>
+  a.filePath.localeCompare(b.filePath, undefined, { numeric: true, sensitivity: 'base' });
 const MAX_RECENT_FOLDERS = 8;
 
 const LibraryImportPage: React.FC = () => {
@@ -219,7 +227,7 @@ const LibraryImportPage: React.FC = () => {
   const [fileEventMappings, setFileEventMappings] = useState<Map<string, FileMapping>>(new Map());
   // Per-file metadata overrides keyed by filePath. Pre-filled from parser
   // values on first edit, sent through to /api/library/import alongside
-  // the FileImportRequest. Optional — files without an entry use parser defaults.
+  // the import request. Optional. Files without an entry use parser defaults.
   const [fileMetadataOverrides, setFileMetadataOverrides] =
     useState<Map<string, FileMetadataEditorValues>>(new Map());
   const [editorOpenForFile, setEditorOpenForFile] = useState<string | null>(null);
@@ -270,6 +278,7 @@ const LibraryImportPage: React.FC = () => {
 
   // File details modal state
   const [showFileDetailsModal, setShowFileDetailsModal] = useState(false);
+  const [showSeasonMatch, setShowSeasonMatch] = useState(false);
   const [activeFile, setActiveFile] = useState<ImportableFile | null>(null);
 
   // Legacy search modal state (keeping for quick search)
@@ -285,11 +294,18 @@ const LibraryImportPage: React.FC = () => {
     { key: 'complete', label: 'Complete', number: 3 }
   ];
 
-  const handleScan = async () => {
-    if (!folderPath.trim()) {
+  // The folder and subfolder option of the last scan. A rescan uses them.
+  const lastScan = useRef<{ path: string; includeSubfolders: boolean } | null>(null);
+
+  const handleScan = async (
+    scanPath: string = folderPath,
+    scanSubfolders: boolean = includeSubfolders
+  ) => {
+    if (!scanPath.trim()) {
       setScanError('Please select a folder path');
       return;
     }
+    lastScan.current = { path: scanPath, includeSubfolders: scanSubfolders };
 
     setCurrentStep('scan');
     setScanning(true);
@@ -306,7 +322,7 @@ const LibraryImportPage: React.FC = () => {
       // while the scan kept running invisibly. Queue it, then poll the
       // task until it finishes (same pattern as the import step below).
       const response = await apiPost(
-        `/api/library/scan?folderPath=${encodeURIComponent(folderPath)}&includeSubfolders=${includeSubfolders}`,
+        `/api/library/scan?folderPath=${encodeURIComponent(scanPath)}&includeSubfolders=${scanSubfolders}`,
         {}
       );
 
@@ -347,19 +363,14 @@ const LibraryImportPage: React.FC = () => {
         throw new Error('Scan finished but returned no result');
       }
 
-      // Present files in a stable, human order: numeric-aware path sort so
-      // sequences like ...02.FP2 / ...03.Quali / ...04.Race read in
-      // chronological filename order instead of whatever order the
-      // filesystem walk returned. Sorting by full path keeps files grouped
-      // by folder on recursive scans.
-      const byPath = (a: { filePath: string }, b: { filePath: string }) =>
-        a.filePath.localeCompare(b.filePath, undefined, { numeric: true, sensitivity: 'base' });
+      // Present files in a stable, human order instead of the order the
+      // filesystem walk returned.
       result.matchedFiles.sort(byPath);
       result.unmatchedFiles.sort(byPath);
       result.alreadyInLibrary?.sort(byPath);
 
       setScanResult(result);
-      rememberFolder(folderPath);
+      rememberFolder(scanPath);
 
       // Auto-select all matched files
       const autoSelected = new Set(result.matchedFiles.filter(f => !f.heldBySourcePrecedence).map(f => f.filePath));
@@ -423,9 +434,12 @@ const LibraryImportPage: React.FC = () => {
     // the manually selected event, not the original auto-match
     if (mapping.eventId) {
       try {
-        const resp = await apiGet(
-          `/api/library/preview?eventId=${mapping.eventId}&fileName=${encodeURIComponent(activeFile.fileName)}`
-        );
+        const params = new URLSearchParams({ eventId: String(mapping.eventId), fileName: activeFile.fileName });
+        if (mapping.partName && mapping.partNumber) {
+          params.append('partName', mapping.partName);
+          params.append('partNumber', String(mapping.partNumber));
+        }
+        const resp = await apiGet(`/api/library/preview?${params.toString()}`);
         if (resp.ok) {
           const data: { destinationPreview: string } = await resp.json();
           mapping = { ...mapping, destinationPreview: data.destinationPreview };
@@ -444,6 +458,57 @@ const LibraryImportPage: React.FC = () => {
     setSelectedFiles(newSelected);
 
     setActiveFile(null);
+  };
+
+  // The selected files of every list, in numeric-aware path order.
+  const selectedInOrder = (): ImportableFile[] => {
+    if (!scanResult) return [];
+    return [...scanResult.matchedFiles, ...scanResult.unmatchedFiles, ...scanResult.alreadyInLibrary]
+      .filter(f => selectedFiles.has(f.filePath))
+      .sort(byPath);
+  };
+
+  const handleSeasonMatch = async ({ leagueId, leagueName, season, pairs }: SeasonBatchMatchResult) => {
+    // A preview failure is not fatal. The row then shows the event title.
+    const previews = await Promise.all(pairs.map(async pair => {
+      try {
+        const params = new URLSearchParams({ eventId: String(pair.eventId), fileName: pair.file.fileName });
+        if (pair.partName && pair.partNumber) {
+          params.append('partName', pair.partName);
+          params.append('partNumber', String(pair.partNumber));
+        }
+        const resp = await apiGet(`/api/library/preview?${params.toString()}`);
+        if (!resp.ok) return undefined;
+        const data: { destinationPreview?: string } = await resp.json();
+        return data.destinationPreview;
+      } catch {
+        return undefined;
+      }
+    }));
+
+    setFileEventMappings(prev => {
+      const next = new Map(prev);
+      pairs.forEach((pair, index) => {
+        next.set(pair.file.filePath, {
+          eventId: pair.eventId,
+          eventTitle: pair.eventTitle,
+          leagueId,
+          leagueName,
+          season,
+          partName: pair.partName,
+          partNumber: pair.partNumber,
+          createNew: false,
+          destinationPreview: previews[index],
+          pairedBySeasonMatch: true,
+        });
+      });
+      return next;
+    });
+    setSelectedFiles(prev => {
+      const next = new Set(prev);
+      pairs.forEach(pair => next.add(pair.file.filePath));
+      return next;
+    });
   };
 
   // Legacy quick search functions
@@ -484,7 +549,7 @@ const LibraryImportPage: React.FC = () => {
     setScanError(null);
 
     try {
-      const requests: FileImportRequest[] = Array.from(selectedFiles).map(filePath => {
+      const requests: LibraryImportRequest[] = Array.from(selectedFiles).map(filePath => {
         // Also check alreadyInLibrary for re-imports
         const file = [...scanResult.matchedFiles, ...scanResult.unmatchedFiles, ...scanResult.alreadyInLibrary]
           .find(f => f.filePath === filePath);
@@ -493,57 +558,9 @@ const LibraryImportPage: React.FC = () => {
           throw new Error(`File not found: ${filePath}`);
         }
 
-        // Pull per-file metadata overrides (Codec / Source / ReleaseGroup /
-        // OriginalTitle / Languages / IndexerFlags) and quality if the user
-        // touched the metadata editor row. Quality from the editor wins over
-        // the parser-derived file.quality below.
-        const overrides = fileMetadataOverrides.get(filePath);
-        const overridePart: Partial<FileImportRequest> = overrides ? {
-          quality: nonEmpty(overrides.quality),
-          source: nonEmpty(overrides.source),
-          codec: nonEmpty(overrides.codec),
-          releaseGroup: nonEmpty(overrides.releaseGroup),
-          originalTitle: nonEmpty(overrides.originalTitle),
-          languages: overrides.languages && overrides.languages.length > 0 ? overrides.languages : undefined,
-          indexerFlags: nonEmpty(overrides.indexerFlags),
-          partName: overrides.partName ?? undefined,
-          partNumber: typeof overrides.partNumber === 'number' ? overrides.partNumber : undefined,
-        } : {};
-
-        const manualMapping = fileEventMappings.get(filePath);
-        if (manualMapping) {
-          return {
-            filePath: file.filePath,
-            eventId: manualMapping.eventId,
-            createNew: manualMapping.createNew ?? false,
-            eventTitle: manualMapping.eventTitle,
-            partName: overridePart.partName ?? manualMapping.partName,
-            partNumber: overridePart.partNumber ?? manualMapping.partNumber,
-            leagueId: manualMapping.leagueId,
-            season: manualMapping.season,
-            ...overridePart
-          };
-        }
-
-        // Use matchedEventId for new matches, or existingEventId for re-imports
-        if (file.matchedEventId || file.existingEventId) {
-          return {
-            filePath: file.filePath,
-            eventId: file.matchedEventId || file.existingEventId,
-            createNew: false,
-            ...overridePart
-          };
-        }
-
-        return {
-          filePath: file.filePath,
-          createNew: true,
-          eventTitle: file.parsedTitle,
-          organization: file.parsedOrganization,
-          eventDate: file.parsedDate,
-          quality: overridePart.quality ?? file.quality,
-          ...overridePart
-        };
+        // A manual match wins over the scan match. Editor overrides win
+        // over the values the scan found.
+        return buildLibraryImportRequest(file, fileEventMappings.get(filePath), fileMetadataOverrides.get(filePath));
       });
 
       if (importMode !== 'auto') {
@@ -843,7 +860,7 @@ const LibraryImportPage: React.FC = () => {
 
           <div className="mt-6 flex justify-end">
             <button
-              onClick={handleScan}
+              onClick={() => handleScan()}
               disabled={!folderPath.trim()}
               className="px-6 py-3 bg-red-600 hover:bg-red-700 text-white rounded-lg flex items-center gap-2 transition-colors disabled:opacity-50 disabled:cursor-not-allowed font-medium"
             >
@@ -886,6 +903,15 @@ const LibraryImportPage: React.FC = () => {
             </div>
           </div>
 
+          {/* League folders that fit no league in the library */}
+          <UnresolvedFolders
+            folders={scanResult.unresolvedFolders ?? []}
+            onLeagueAdded={() => {
+              const scan = lastScan.current;
+              return scan ? handleScan(scan.path, scan.includeSubfolders) : handleScan();
+            }}
+          />
+
           {/* Selection Controls */}
           <div className="bg-gray-800 rounded-lg p-4 border border-red-900/30 flex items-center gap-3 flex-wrap">
             <button onClick={selectAll} className="px-3 py-1.5 bg-gray-700 text-white rounded hover:bg-gray-600 text-sm transition-colors">
@@ -896,6 +922,15 @@ const LibraryImportPage: React.FC = () => {
             </button>
             <button onClick={clearSelection} className="px-3 py-1.5 bg-gray-700 text-white rounded hover:bg-gray-600 text-sm transition-colors">
               Clear Selection
+            </button>
+            <button
+              onClick={() => setShowSeasonMatch(true)}
+              disabled={selectedFiles.size === 0}
+              className="px-3 py-1.5 bg-gray-700 text-white rounded hover:bg-gray-600 text-sm transition-colors flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
+              title="Pick one league and season for the selected files and pair them with its events in order"
+            >
+              <QueueListIcon className="w-4 h-4" />
+              Match season
             </button>
             <div className="flex-1" />
             <span className="text-gray-400 text-sm">{selectedFiles.size} file(s) selected</span>
@@ -910,24 +945,24 @@ const LibraryImportPage: React.FC = () => {
                   <CheckCircleIcon className="w-6 h-6 text-green-400" />
                   Matched Files ({scanResult.matchedFiles.length})
                 </h3>
-                <div className="space-y-2 max-h-64 overflow-y-auto">
+                <div className={FILE_LIST_SCROLL}>
                   {scanResult.matchedFiles.map(file => {
                     const isSelected = selectedFiles.has(file.filePath);
                     const mapping = fileEventMappings.get(file.filePath);
                     return (
                       <div key={file.filePath} className={`p-3 bg-gray-800 rounded-lg border ${isSelected ? 'border-green-500' : 'border-gray-700'}`}>
-                        <div className="flex items-center gap-3">
+                        <div className={FILE_ROW_GRID}>
                           <input
                             type="checkbox"
                             checked={isSelected}
                             disabled={file.heldBySourcePrecedence && !precedenceOverrides.has(file.filePath)}
                             onChange={() => toggleFileSelection(file.filePath)}
-                            className="w-5 h-5 rounded border-gray-600 bg-gray-700 text-green-600"
+                            className={`w-5 h-5 rounded border-gray-600 bg-gray-700 text-green-600 ${FILE_ROW_CHECKBOX}`}
                           />
-                          <div className="flex-1 min-w-0">
-                            <p className="text-white font-medium truncate">{file.fileName}</p>
+                          <p className={FILE_ROW_NAME}>{wrapAtSeparators(file.fileName)}</p>
+                          <div className={FILE_ROW_DETAILS}>
                             <p className="text-sm text-gray-400">
-                              → <span className="text-green-400">{mapping?.destinationPreview || file.destinationPreview || mapping?.eventTitle || file.matchedEventTitle}</span>
+                              → <span className="text-green-400">{wrapAtSeparators(mapping?.destinationPreview || file.destinationPreview || mapping?.eventTitle || file.matchedEventTitle)}</span>
                               {mapping?.partName && (
                                 <span className="text-blue-400 ml-1">({mapping.partName})</span>
                               )}
@@ -948,28 +983,30 @@ const LibraryImportPage: React.FC = () => {
                               </label>
                             )}
                           </div>
-                          {!mapping && getConfidenceBadge(file.matchConfidence)}
-                          <button
-                            onClick={() => setEditorOpenForFile(file.filePath)}
-                            className={
-                              'px-3 py-1 text-white text-sm rounded transition-colors flex items-center gap-1 ' +
-                              (fileMetadataOverrides.has(file.filePath)
-                                ? 'bg-emerald-700 hover:bg-emerald-600'
-                                : 'bg-gray-700 hover:bg-gray-600')
-                            }
-                            title="Edit file metadata before import (Quality, Source, Codec, Languages…)"
-                          >
-                            <PencilSquareIcon className="w-4 h-4" />
-                            Metadata
-                          </button>
-                          <button
-                            onClick={() => openFileDetailsModal(file)}
-                            className="px-3 py-1 bg-gray-600 hover:bg-gray-500 text-white text-sm rounded transition-colors flex items-center gap-1"
-                            title="Edit match details"
-                          >
-                            <PencilSquareIcon className="w-4 h-4" />
-                            Edit
-                          </button>
+                          <div className={FILE_ROW_ACTIONS}>
+                            {!mapping && getConfidenceBadge(file.matchConfidence)}
+                            <button
+                              onClick={() => setEditorOpenForFile(file.filePath)}
+                              className={
+                                `${FILE_ROW_BUTTON} ` +
+                                (fileMetadataOverrides.has(file.filePath)
+                                  ? 'bg-emerald-700 hover:bg-emerald-600'
+                                  : 'bg-gray-700 hover:bg-gray-600')
+                              }
+                              title="Edit file metadata before import (Quality, Source, Codec, Languages…)"
+                            >
+                              <PencilSquareIcon className="w-4 h-4" />
+                              Metadata
+                            </button>
+                            <button
+                              onClick={() => openFileDetailsModal(file)}
+                              className={`${FILE_ROW_BUTTON} bg-gray-600 hover:bg-gray-500`}
+                              title="Edit match details"
+                            >
+                              <PencilSquareIcon className="w-4 h-4" />
+                              Edit
+                            </button>
+                          </div>
                         </div>
                       </div>
                     );
@@ -988,21 +1025,21 @@ const LibraryImportPage: React.FC = () => {
                 <p className="text-sm text-gray-400 mb-2">
                   Click "Match" to manually select the league, season, event, and part for each file
                 </p>
-                <div className="space-y-2 max-h-64 overflow-y-auto">
+                <div className={FILE_LIST_SCROLL}>
                   {scanResult.unmatchedFiles.map(file => {
                     const isSelected = selectedFiles.has(file.filePath);
                     const mapping = fileEventMappings.get(file.filePath);
                     return (
                       <div key={file.filePath} className={`p-3 bg-gray-800 rounded-lg border ${mapping ? 'border-green-500' : isSelected ? 'border-yellow-500' : 'border-gray-700'}`}>
-                        <div className="flex items-center gap-3">
+                        <div className={FILE_ROW_GRID}>
                           <input
                             type="checkbox"
                             checked={isSelected}
                             onChange={() => toggleFileSelection(file.filePath)}
-                            className="w-5 h-5 rounded border-gray-600 bg-gray-700 text-yellow-600"
+                            className={`w-5 h-5 rounded border-gray-600 bg-gray-700 text-yellow-600 ${FILE_ROW_CHECKBOX}`}
                           />
-                          <div className="flex-1 min-w-0">
-                            <p className="text-white font-medium truncate">{file.fileName}</p>
+                          <p className={FILE_ROW_NAME}>{wrapAtSeparators(file.fileName)}</p>
+                          <div className={FILE_ROW_DETAILS}>
                             <p className="text-sm text-gray-400">
                               {mapping ? (
                                 <>
@@ -1016,33 +1053,40 @@ const LibraryImportPage: React.FC = () => {
                                   )}
                                 </>
                               ) : file.parsedTitle ? (
-                                <>Parsed: {file.parsedTitle}</>
+                                <>Parsed: {wrapAtSeparators(file.parsedTitle)}</>
                               ) : (
                                 <span className="text-yellow-400">Will create new event</span>
                               )}
                               <span className="text-gray-500 ml-2">({file.fileSizeFormatted})</span>
                             </p>
+                            {mapping?.destinationPreview && (
+                              <p className={FILE_ROW_PREVIEW} title={mapping.destinationPreview}>
+                                → {wrapAtSeparators(mapping.destinationPreview)}
+                              </p>
+                            )}
                           </div>
-                          <button
-                            onClick={() => setEditorOpenForFile(file.filePath)}
-                            className={
-                              'px-3 py-1 text-white text-sm rounded transition-colors flex items-center gap-1 ' +
-                              (fileMetadataOverrides.has(file.filePath)
-                                ? 'bg-emerald-700 hover:bg-emerald-600'
-                                : 'bg-gray-700 hover:bg-gray-600')
-                            }
-                            title="Edit file metadata before import"
-                          >
-                            <PencilSquareIcon className="w-4 h-4" />
-                            Metadata
-                          </button>
-                          <button
-                            onClick={() => openFileDetailsModal(file)}
-                            className="px-3 py-1 bg-blue-600 hover:bg-blue-700 text-white text-sm rounded transition-colors flex items-center gap-1"
-                          >
-                            <PencilSquareIcon className="w-4 h-4" />
-                            {mapping ? 'Edit' : 'Match'}
-                          </button>
+                          <div className={FILE_ROW_ACTIONS}>
+                            <button
+                              onClick={() => setEditorOpenForFile(file.filePath)}
+                              className={
+                                `${FILE_ROW_BUTTON} ` +
+                                (fileMetadataOverrides.has(file.filePath)
+                                  ? 'bg-emerald-700 hover:bg-emerald-600'
+                                  : 'bg-gray-700 hover:bg-gray-600')
+                              }
+                              title="Edit file metadata before import"
+                            >
+                              <PencilSquareIcon className="w-4 h-4" />
+                              Metadata
+                            </button>
+                            <button
+                              onClick={() => openFileDetailsModal(file)}
+                              className={`${FILE_ROW_BUTTON} bg-blue-600 hover:bg-blue-700`}
+                            >
+                              <PencilSquareIcon className="w-4 h-4" />
+                              {mapping ? 'Edit' : 'Match'}
+                            </button>
+                          </div>
                         </div>
                       </div>
                     );
@@ -1062,21 +1106,21 @@ const LibraryImportPage: React.FC = () => {
                   These files are linked to events but may need re-importing if they weren't properly moved/renamed.
                   Click "Re-import" to move them to the correct location with proper naming.
                 </p>
-                <div className="space-y-2 max-h-64 overflow-y-auto">
+                <div className={FILE_LIST_SCROLL}>
                   {scanResult.alreadyInLibrary.map(file => {
                     const isSelected = selectedFiles.has(file.filePath);
                     const mapping = fileEventMappings.get(file.filePath);
                     return (
                       <div key={file.filePath} className={`p-3 bg-gray-800 rounded-lg border ${isSelected ? 'border-blue-500' : 'border-gray-700'}`}>
-                        <div className="flex items-center gap-3">
+                        <div className={FILE_ROW_GRID}>
                           <input
                             type="checkbox"
                             checked={isSelected}
                             onChange={() => toggleFileSelection(file.filePath)}
-                            className="w-5 h-5 rounded border-gray-600 bg-gray-700 text-blue-600"
+                            className={`w-5 h-5 rounded border-gray-600 bg-gray-700 text-blue-600 ${FILE_ROW_CHECKBOX}`}
                           />
-                          <div className="flex-1 min-w-0">
-                            <p className="text-white font-medium truncate">{file.fileName}</p>
+                          <p className={FILE_ROW_NAME}>{wrapAtSeparators(file.fileName)}</p>
+                          <div className={FILE_ROW_DETAILS}>
                             <p className="text-sm text-gray-400">
                               {mapping ? (
                                 <>
@@ -1095,27 +1139,34 @@ const LibraryImportPage: React.FC = () => {
                               )}
                               <span className="text-gray-500 ml-2">({file.fileSizeFormatted})</span>
                             </p>
+                            {mapping?.destinationPreview && (
+                              <p className={FILE_ROW_PREVIEW} title={mapping.destinationPreview}>
+                                → {wrapAtSeparators(mapping.destinationPreview)}
+                              </p>
+                            )}
                           </div>
-                          <button
-                            onClick={() => setEditorOpenForFile(file.filePath)}
-                            className={
-                              'px-3 py-1 text-white text-sm rounded transition-colors flex items-center gap-1 ' +
-                              (fileMetadataOverrides.has(file.filePath)
-                                ? 'bg-emerald-700 hover:bg-emerald-600'
-                                : 'bg-gray-700 hover:bg-gray-600')
-                            }
-                            title="Edit file metadata before re-import"
-                          >
-                            <PencilSquareIcon className="w-4 h-4" />
-                            Metadata
-                          </button>
-                          <button
-                            onClick={() => openFileDetailsModal(file)}
-                            className="px-3 py-1 bg-blue-600 hover:bg-blue-700 text-white text-sm rounded transition-colors flex items-center gap-1"
-                          >
-                            <ArrowPathIcon className="w-4 h-4" />
-                            Re-import
-                          </button>
+                          <div className={FILE_ROW_ACTIONS}>
+                            <button
+                              onClick={() => setEditorOpenForFile(file.filePath)}
+                              className={
+                                `${FILE_ROW_BUTTON} ` +
+                                (fileMetadataOverrides.has(file.filePath)
+                                  ? 'bg-emerald-700 hover:bg-emerald-600'
+                                  : 'bg-gray-700 hover:bg-gray-600')
+                              }
+                              title="Edit file metadata before re-import"
+                            >
+                              <PencilSquareIcon className="w-4 h-4" />
+                              Metadata
+                            </button>
+                            <button
+                              onClick={() => openFileDetailsModal(file)}
+                              className={`${FILE_ROW_BUTTON} bg-blue-600 hover:bg-blue-700`}
+                            >
+                              <ArrowPathIcon className="w-4 h-4" />
+                              Re-import
+                            </button>
+                          </div>
                         </div>
                       </div>
                     );
@@ -1348,6 +1399,20 @@ const LibraryImportPage: React.FC = () => {
         </div>
       )}
 
+      {/* Season match for the selected files */}
+      <SeasonBatchMatchModal
+        isOpen={showSeasonMatch}
+        onClose={() => setShowSeasonMatch(false)}
+        files={showSeasonMatch && scanResult
+          ? selectedInOrder().map(f => ({
+            filePath: f.filePath,
+            fileName: f.fileName,
+            inLibrary: scanResult.alreadyInLibrary.some(held => held.filePath === f.filePath),
+          }))
+          : []}
+        onConfirm={handleSeasonMatch}
+      />
+
       {/* File Details Modal */}
       <FileDetailsModal
         isOpen={showFileDetailsModal}
@@ -1360,6 +1425,7 @@ const LibraryImportPage: React.FC = () => {
         parsedTitle={activeFile?.parsedTitle}
         parsedDate={activeFile?.parsedDate}
         currentMapping={activeFile ? fileEventMappings.get(activeFile.filePath) : undefined}
+        folderDefaults={activeFile ? folderDefaultsFor(activeFile) : undefined}
       />
 
       {/* Pre-import Metadata Editor */}

@@ -547,7 +547,7 @@ public class DownloadClientService : IDownloadClientService
     /// Used for Decypharr/debrid proxy compatibility where download IDs may change
     /// </summary>
     public async Task<(DownloadClientStatus? Status, string? NewDownloadId)> FindDownloadByTitleAsync(
-        DownloadClient config, string title, string category)
+        DownloadClient config, string title, string category, string? currentId = null)
     {
         try
         {
@@ -556,8 +556,8 @@ public class DownloadClientService : IDownloadClientService
 
             return config.Type switch
             {
-                DownloadClientType.QBittorrent => await FindQBittorrentDownloadByTitleAsync(config, title, category),
-                DownloadClientType.Decypharr => await FindDecypharrDownloadByTitleAsync(config, title, category),
+                DownloadClientType.QBittorrent => await FindQBittorrentDownloadByTitleAsync(config, title, category, currentId),
+                DownloadClientType.Decypharr => await FindDecypharrDownloadByTitleAsync(config, title, category, currentId),
                 DownloadClientType.Sabnzbd or DownloadClientType.NZBdav or DownloadClientType.DecypharrUsenet =>
                     await FindSabnzbdDownloadByTitleAsync(config, title, category),
                 _ => (null, null)
@@ -944,7 +944,8 @@ public class DownloadClientService : IDownloadClientService
                 Progress = 99,
                 Size = size,
                 Downloaded = size,
-                SavePath = match
+                SavePath = match,
+                SavePathIsJobSpecific = true
             };
         }
 
@@ -955,6 +956,7 @@ public class DownloadClientService : IDownloadClientService
             Size = size,
             Downloaded = size,
             SavePath = match,
+            SavePathIsJobSpecific = true,
             CompletedAt = BlackholeDownloadClient.GetCompletionTimeUtc(match)
         };
     }
@@ -1113,7 +1115,7 @@ public class DownloadClientService : IDownloadClientService
         //      torrent-add, blocking the RPC until the fetch finishes — slow,
         //      IP-scoped, or one-time-use indexer/proxy links make that hang
         //      until the RPC times out.
-        //   2. Magnet-only public indexers proxied through Prowlarr answer the
+        //   2. Magnet-only public indexers behind an indexer proxy answer the
         //      download URL with a 301 redirect to a magnet: URI. Transmission's
         //      libcurl can't follow a cross-scheme redirect to magnet:, so it
         //      stalls. TorrentFileResolver follows redirects manually and hands
@@ -1491,10 +1493,10 @@ public class DownloadClientService : IDownloadClientService
     }
 
     private async Task<(DownloadClientStatus? Status, string? NewDownloadId)> FindQBittorrentDownloadByTitleAsync(
-        DownloadClient config, string title, string category)
+        DownloadClient config, string title, string category, string? currentId)
     {
         var client = GetQBittorrentClient(config);
-        return await client.FindTorrentByTitleAsync(config, title, category);
+        return await client.FindTorrentByTitleAsync(config, title, category, currentId);
     }
 
     private async Task<(DownloadClientStatus? Status, string? NewDownloadId)> FindSabnzbdDownloadByTitleAsync(
@@ -1592,7 +1594,7 @@ public class DownloadClientService : IDownloadClientService
         // embedded libcurl does, so there's no need to pre-fetch a regular
         // .torrent/.nzb URL the way Transmission/Aria2 do. The one narrow
         // exception handled explicitly: a magnet-only indexer proxied
-        // through Prowlarr that redirects an https:// URL to a magnet: URI -
+        // through an indexer proxy that redirects an https:// URL to a magnet: URI -
         // DS's fetch behavior for that cross-scheme redirect isn't something
         // this codebase has verified, so a literal magnet: string (the
         // common case) still goes straight through, unresolved HTTP links
@@ -1651,10 +1653,10 @@ public class DownloadClientService : IDownloadClientService
     }
 
     private async Task<(DownloadClientStatus? Status, string? NewDownloadId)> FindDecypharrDownloadByTitleAsync(
-        DownloadClient config, string title, string category)
+        DownloadClient config, string title, string category, string? currentId)
     {
         var client = GetDecypharrClient(config);
-        return await client.FindTorrentByTitleAsync(config, title, category);
+        return await client.FindTorrentByTitleAsync(config, title, category, currentId);
     }
 
     private async Task<bool> RemoveFromDecypharrAsync(DownloadClient config, string downloadId, bool deleteFiles)

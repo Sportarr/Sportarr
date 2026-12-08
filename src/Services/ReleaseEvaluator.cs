@@ -74,6 +74,26 @@ public class ReleaseEvaluator
     }
 
     /// <summary>
+    /// True when a release title names any part that matches the requested part
+    /// or a monitored part. Used only when the "accept any monitored part"
+    /// setting is on: a release that names 'Prelims & Main Card' still names
+    /// the requested Prelims part, or a part the event monitors.
+    /// </summary>
+    private static bool ReleaseNamesAnyMonitoredPart(string? releaseTitle, string? sport, string? eventTitle,
+        string? leagueName, string requestedPart, string? monitoredParts)
+    {
+        var named = Helpers.PartIdentityResolver.NamedPartNames(releaseTitle, sport, eventTitle, leagueName);
+        if (named.Any(name => EventPartDetector.PartNamesMatch(name, requestedPart)))
+            return true;
+        // Null/empty monitored parts means every part is monitored.
+        if (string.IsNullOrWhiteSpace(monitoredParts))
+            return named.Count > 0;
+        var monitored = monitoredParts.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return named.Any(name => EventPartDetector.IsMonitored(monitored, name));
+    }
+
+    /// <summary>
     /// Evaluate a release against a quality profile
     /// </summary>
     /// <param name="release">The release to evaluate</param>
@@ -87,6 +107,8 @@ public class ReleaseEvaluator
     /// <param name="runtimeMinutes">Event runtime in minutes (defaults to 180 for sports events)</param>
     /// <param name="isPack">Whether this is a weekly pack search (relaxes size/format validation)</param>
     /// <param name="isSizeExemptPack">Whether passive acquisition identified a pack that only bypasses single-event size limits</param>
+    /// <param name="monitoredParts">Event's monitored parts (comma-separated), used to accept a release that names any of them when the accept-any-monitored-part setting is on</param>
+    /// <param name="acceptAnyMonitoredPart">Whether the accept-any-monitored-part setting is on</param>
     public ReleaseEvaluation EvaluateRelease(
         ReleaseSearchResult release,
         QualityProfile? profile,
@@ -100,7 +122,9 @@ public class ReleaseEvaluator
         bool isPack = false,
         bool allowHighlights = false,
         bool isSizeExemptPack = false,
-        string? leagueName = null)
+        string? leagueName = null,
+        string? monitoredParts = null,
+        bool acceptAnyMonitoredPart = false)
     {
         var evaluation = new ReleaseEvaluation();
         var configuredSizeRuntimeMinutes = Math.Max(1, runtimeMinutes ?? DefaultSportsRuntimeMinutes);
@@ -164,7 +188,8 @@ public class ReleaseEvaluator
                         return evaluation;
                     }
                 }
-                else if (!EventPartDetector.PartNamesMatch(detectedPart.SegmentName, requestedPart))
+                else if (!EventPartDetector.PartNamesMatch(detectedPart.SegmentName, requestedPart) &&
+                    !(acceptAnyMonitoredPart && ReleaseNamesAnyMonitoredPart(release.Title, sport, eventTitle, leagueName, requestedPart, monitoredParts)))
                 {
                     evaluation.Rejections.Add($"Wrong part: requested '{requestedPart}' but release contains '{detectedPart.SegmentName}'");
                     evaluation.Approved = false;
@@ -662,8 +687,8 @@ public class ReleaseEvaluator
     }
 
     /// <summary>
-    /// Check if a custom format matches a release, the way Sonarr evaluates
-    /// them, because TRaSH formats are written against those semantics:
+    /// Check if a custom format matches a release. TRaSH formats are
+    /// written against these semantics:
     ///   1. Evaluate ALL specifications (apply negate flag)
     ///   2. Every Required specification must match
     ///   3. Specifications of the same type are alternatives; different types

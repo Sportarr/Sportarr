@@ -17,7 +17,7 @@ import apiClient from '../api/client';
  * outside the canonical list are preserved by appending them as a one-off
  * top option so the user's existing data is never lost or hidden.
  *
- * Field set mirrors Sonarr's bulk file editor (Quality, ReleaseGroup, Languages,
+ * Field set of the bulk file editor (Quality, ReleaseGroup, Languages,
  * IndexerFlags, plus Sportarr's Codec/Source/PartName/PartNumber/OriginalTitle).
  */
 
@@ -28,6 +28,9 @@ export interface FileMetadataEditorValues {
   releaseGroup?: string;
   originalTitle?: string;
   languages?: string[];
+  /** True once the user added or removed a language. An empty list then means
+   * "no languages", and the import sends it. */
+  languagesEdited?: boolean;
   indexerFlags?: string;
   partName?: string;
   partNumber?: number | null;
@@ -169,13 +172,13 @@ export default function FileMetadataEditor({
     if (!trimmed) return;
     const current = value.languages ?? [];
     if (current.some((l) => l.toLowerCase() === trimmed.toLowerCase())) return;
-    update({ languages: [...current, trimmed] });
+    update({ languages: [...current, trimmed], languagesEdited: true });
     setLanguageToAdd('');
   };
 
   const removeLanguage = (lang: string) => {
     const current = value.languages ?? [];
-    update({ languages: current.filter((l) => l !== lang) });
+    update({ languages: current.filter((l) => l !== lang), languagesEdited: true });
   };
 
   const toggleFlag = (flag: string) => {

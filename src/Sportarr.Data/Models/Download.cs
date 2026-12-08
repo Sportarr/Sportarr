@@ -115,8 +115,8 @@ public class DownloadClient
     public TorrentInitialState InitialState { get; set; } = TorrentInitialState.Started; // Initial state when torrent is added (Started, ForceStarted, Stopped)
 
     /// <summary>
-    /// Queue priority for events that aired within the last 14 days - matches
-    /// Sonarr's "recent episode" window. Stored as a raw int rather than one
+    /// Queue priority for events that aired within the last 14 days (the
+    /// "recent" window). Stored as a raw int rather than one
     /// shared enum because each client type's real API exposes a different
     /// scale: qBittorrent/Deluge/Transmission/Vuze are binary
     /// (<see cref="DownloadPriority"/>), rTorrent has 4 levels
@@ -136,6 +136,11 @@ public class DownloadClient
     // e.g., SABnzbd can remove after import (no seeding needed) while qBittorrent preserves for seeding
     public bool RemoveCompletedDownloads { get; set; } = true; // Default ON for backwards compatibility
     public bool RemoveFailedDownloads { get; set; } = true;
+
+    // Keep the download in the client when RSS replaces it with a better release,
+    // instead of unconditionally deleting it. Used when an external manager owns
+    // retention (e.g. a tracker-tagged seed service).
+    public bool PreserveOnReplacement { get; set; } = false;
 
     // Blackhole client settings (TorrentBlackhole / UsenetBlackhole only).
     // BlackholeFolder is where grabbed .torrent/.nzb/.magnet files are written for the
@@ -240,7 +245,7 @@ public class DownloadQueueItem
 
     /// <summary>
     /// Where the download client says the job landed on disk, captured from
-    /// DownloadClientStatus.SavePath on each status poll. The Sonarr v3 queue
+    /// DownloadClientStatus.SavePath on each status poll. The v3 queue
     /// shim reports it as the record's outputPath, which is how external
     /// extractors find the folder when its name differs from the release
     /// title (Unpackerr joins its configured paths with the title first and
@@ -691,7 +696,8 @@ public enum PendingImportStatus
     Pending,        // Awaiting user action
     Importing,      // Currently being imported
     Completed,      // Successfully imported
-    Rejected        // User rejected this import
+    Rejected,       // User rejected this import
+    Ignored         // User ignored this client job. Unignore deletes the row
 }
 
 /// <summary>
@@ -1045,6 +1051,18 @@ public class GrabHistory
     /// before this was recorded.
     /// </summary>
     public string? DestinationPath { get; set; }
+
+    /// <summary>How the grab was made. Older rows hold Unknown.</summary>
+    public GrabSource GrabSource { get; set; } = GrabSource.Unknown;
+
+    /// <summary>The match score that the app gave the release at the grab, or null when it has none.</summary>
+    public int? MatchScoreAtGrab { get; set; }
+
+    /// <summary>True when the identity check hard-rejected the release at the grab.</summary>
+    public bool IdentityRejectedAtGrab { get; set; } = false;
+
+    /// <summary>True when the search list showed a crowd answer on this release. Phase 2 sets it.</summary>
+    public bool CrowdHintShown { get; set; } = false;
 }
 
 /// <summary>
@@ -1269,6 +1287,8 @@ public class DownloadClientStatus
     public TimeSpan? TimeRemaining { get; set; }
     public string? ErrorMessage { get; set; }
     public string? SavePath { get; set; }
+    /// <summary>True only when the adapter identified this job's file or folder, rather than a shared root.</summary>
+    public bool SavePathIsJobSpecific { get; set; }
 
     // Seed tracking fields for torrent clients
     public double? Ratio { get; set; } // Current upload/download ratio
@@ -1309,6 +1329,23 @@ public class PendingImportResponse
     public string? Protocol { get; set; }
     public string? TorrentInfoHash { get; set; }
 
+    /// <summary>
+    /// The pack fields as the row stores them. The pack routes read the same
+    /// flag. Only they scan the folder, so the list stays cheap.
+    /// </summary>
+    public bool IsPack { get; set; }
+    public int FileCount { get; set; }
+    public int MatchedEventsCount { get; set; }
+
+    /// <summary>The highest confidence that an API response shows.</summary>
+    public const int MaxShownConfidence = 100;
+
+    /// <summary>
+    /// The confidence as an API client sees it. The edit endpoint stores 101
+    /// to mark the user's choice. That mark stays inside the app.
+    /// </summary>
+    public static int ShownConfidence(int confidence) => Math.Min(confidence, MaxShownConfidence);
+
     public static PendingImportResponse FromPendingImport(PendingImport import, bool enableMultiPartEpisodes) => new()
     {
         Id = import.Id,
@@ -1333,11 +1370,14 @@ public class PendingImportResponse
         SuggestedEvent = import.SuggestedEvent is null
             ? null : EventResponse.FromEvent(import.SuggestedEvent, enableMultiPartEpisodes, filesLoaded: false),
         SuggestedPart = import.SuggestedPart,
-        SuggestionConfidence = import.SuggestionConfidence,
+        SuggestionConfidence = ShownConfidence(import.SuggestionConfidence),
         Detected = import.Detected,
         ResolvedAt = import.ResolvedAt,
         Protocol = import.Protocol,
-        TorrentInfoHash = import.TorrentInfoHash
+        TorrentInfoHash = import.TorrentInfoHash,
+        IsPack = import.IsPack,
+        FileCount = import.FileCount,
+        MatchedEventsCount = import.MatchedEventsCount
     };
 }
 

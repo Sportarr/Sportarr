@@ -318,6 +318,9 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
                     b.Property<string>("MappingSignals")
                         .HasColumnType("text");
 
+                    b.Property<bool>("PreferredSetByUser")
+                        .HasColumnType("boolean");
+
                     b.Property<int>("Priority")
                         .HasColumnType("integer");
 
@@ -641,6 +644,9 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
 
                     b.Property<int>("PostImportMode")
                         .HasColumnType("integer");
+
+                    b.Property<bool>("PreserveOnReplacement")
+                        .HasColumnType("boolean");
 
                     b.Property<int>("Priority")
                         .HasColumnType("integer");
@@ -999,6 +1005,9 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
 
                     b.Property<int>("Method")
                         .HasColumnType("integer");
+
+                    b.Property<DateTime?>("OriginalScheduledEnd")
+                        .HasColumnType("timestamp with time zone");
 
                     b.Property<string>("OutputPath")
                         .HasMaxLength(1000)
@@ -1433,6 +1442,9 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
                     b.Property<DateTime?>("LastVerified")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<DateTime?>("MediaProbedAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<DateTime?>("MissingSince")
                         .HasColumnType("timestamp with time zone");
 
@@ -1445,6 +1457,9 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
 
                     b.Property<int?>("PartNumber")
                         .HasColumnType("integer");
+
+                    b.Property<bool>("PartUnmonitoredByScan")
+                        .HasColumnType("boolean");
 
                     b.Property<string>("Quality")
                         .HasMaxLength(200)
@@ -1612,6 +1627,9 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
                         .HasMaxLength(50)
                         .HasColumnType("character varying(50)");
 
+                    b.Property<bool>("CrowdHintShown")
+                        .HasColumnType("boolean");
+
                     b.Property<int>("CustomFormatScore")
                         .HasColumnType("integer");
 
@@ -1634,12 +1652,18 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
                     b.Property<bool>("FileExists")
                         .HasColumnType("boolean");
 
+                    b.Property<int>("GrabSource")
+                        .HasColumnType("integer");
+
                     b.Property<DateTime>("GrabbedAt")
                         .HasColumnType("timestamp with time zone");
 
                     b.Property<string>("Guid")
                         .IsRequired()
                         .HasColumnType("text");
+
+                    b.Property<bool>("IdentityRejectedAtGrab")
+                        .HasColumnType("boolean");
 
                     b.Property<DateTime?>("ImportedAt")
                         .HasColumnType("timestamp with time zone");
@@ -1654,6 +1678,9 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
 
                     b.Property<DateTime?>("LastRegrabAttempt")
                         .HasColumnType("timestamp with time zone");
+
+                    b.Property<int?>("MatchScoreAtGrab")
+                        .HasColumnType("integer");
 
                     b.Property<string>("PartName")
                         .HasMaxLength(100)
@@ -2408,6 +2435,9 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
                         .HasColumnType("text");
 
                     b.Property<string>("SessionTypeQualityProfiles")
+                        .HasColumnType("text");
+
+                    b.Property<string>("SessionTypeRetentionDays")
                         .HasColumnType("text");
 
                     b.Property<int>("SpecialEventsMonitorType")

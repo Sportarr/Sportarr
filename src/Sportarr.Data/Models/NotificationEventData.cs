@@ -3,8 +3,8 @@ namespace Sportarr.Api.Models;
 /// <summary>
 /// One file's path/quality/size, reused for both "the file this event is
 /// about" (EpisodeFile) and "file(s) that no longer exist as of this
-/// event" (DeletedFiles) - mirrors Sonarr's WebhookEpisodeFile, which is
-/// reused the same way across their Import and Delete payloads.
+/// event" (DeletedFiles). The v3 WebhookEpisodeFile shape is reused
+/// the same way across the Import and Delete payloads.
 /// </summary>
 public class NotificationFileData
 {
@@ -39,6 +39,9 @@ public class NotificationEventData
     public string? EventTitle { get; set; }
     public string? League { get; set; }
     public string? Sport { get; set; }
+    // League add and league delete only. These have no event, so a consumer
+    // keys on the league's own id instead.
+    public int? LeagueId { get; set; }
 
     // Rename only: the covering directory of a batch of renamed files -
     // there's no single file to point at, so this feeds Series.Path
@@ -46,11 +49,15 @@ public class NotificationEventData
     public string? SeriesPath { get; set; }
     public int? RenamedCount { get; set; }
 
+    // League delete only: the nearest folder that still exists, for the
+    // Jellyfin and Emby rescan. It is not part of any payload.
+    public string? ExistingScanFolder { get; set; }
+
     // Grab -> WebhookPayload.Release. Quality/Size here are the release's
     // OWN claim (a torrent/nzb title's stated quality and advertised
     // size), not a probed file - kept as separate concepts from File
-    // below, same distinction Sonarr's WebhookRelease vs WebhookEpisodeFile
-    // makes.
+    // below, the same distinction as the v3 WebhookRelease vs WebhookEpisodeFile
+    // shapes.
     public string? Indexer { get; set; }
     public string? DownloadId { get; set; }
     public string? Quality { get; set; }
@@ -98,9 +105,10 @@ public class NotificationEventData
     /// SPORTARR_{KEY} environment-variable passthrough, which needs a
     /// key/value walk rather than a typed object. Nested file objects are
     /// flattened with an index suffix (SPORTARR_DELETEDFILES_0_PATH, ...)
-    /// since env vars can't carry structure.
+    /// since env vars can't carry structure. maxDeletedFiles limits how many
+    /// files are flattened. deletedFiles_count always gives the full number.
     /// </summary>
-    public Dictionary<string, object> ToDictionary()
+    public Dictionary<string, object> ToDictionary(int? maxDeletedFiles = null)
     {
         var dict = new Dictionary<string, object>();
         if (EventId.HasValue) dict["eventId"] = EventId.Value;
@@ -112,6 +120,7 @@ public class NotificationEventData
         if (EventTitle != null) dict["eventTitle"] = EventTitle;
         if (League != null) dict["league"] = League;
         if (Sport != null) dict["sport"] = Sport;
+        if (LeagueId.HasValue) dict["leagueId"] = LeagueId.Value;
         if (SeriesPath != null) dict["seriesPath"] = SeriesPath;
         if (RenamedCount.HasValue) dict["renamedCount"] = RenamedCount.Value;
         if (Indexer != null) dict["indexer"] = Indexer;
@@ -127,7 +136,9 @@ public class NotificationEventData
         }
         if (DeletedFiles != null)
         {
-            for (var i = 0; i < DeletedFiles.Count; i++)
+            dict["deletedFiles_count"] = DeletedFiles.Count;
+            var flattened = Math.Min(DeletedFiles.Count, maxDeletedFiles ?? int.MaxValue);
+            for (var i = 0; i < flattened; i++)
             {
                 dict[$"deletedFiles_{i}_path"] = DeletedFiles[i].Path;
                 if (DeletedFiles[i].Quality != null) dict[$"deletedFiles_{i}_quality"] = DeletedFiles[i].Quality!;
@@ -158,7 +169,7 @@ public class NotificationEventData
 /// <summary>
 /// The actual JSON body sent to the Webhook and Notifiarr providers (both
 /// use this same shape - see NotificationService.BuildWebhookPayload).
-/// Mirrors Sonarr's real webhook payload shapes (WebhookSeries/
+/// Uses the nested v3 webhook payload shapes (WebhookSeries/
 /// WebhookRelease/WebhookEpisodeFile/DeletedFiles) rather than Sportarr's
 /// own earlier flat-field design, per direct feedback from an integration
 /// partner who builds against both. Serialized with camelCase property
@@ -213,7 +224,7 @@ public class WebhookPayload
     public DateTime? CompletedAt { get; set; }
 }
 
-/// <summary>Mirrors Sonarr's WebhookSeries - every identity field for the event nested in one place.</summary>
+/// <summary>v3 WebhookSeries shape - every identity field for the event nested in one place.</summary>
 public class WebhookSeriesInfo
 {
     public int? Id { get; set; }
@@ -222,10 +233,12 @@ public class WebhookSeriesInfo
     public string Title { get; set; } = "";
     public string? Path { get; set; }
     public string? League { get; set; }
+    /// <summary>League add and league delete only, where Id is absent.</summary>
+    public int? LeagueId { get; set; }
     public string? Sport { get; set; }
 }
 
-/// <summary>Mirrors Sonarr's WebhookRelease - the grabbed release's own claimed facts, not a probed file.</summary>
+/// <summary>v3 WebhookRelease shape - the grabbed release's own claimed facts, not a probed file.</summary>
 public class WebhookReleaseInfo
 {
     public string? Quality { get; set; }
@@ -233,7 +246,7 @@ public class WebhookReleaseInfo
     public long? Size { get; set; }
 }
 
-/// <summary>Mirrors Sonarr's WebhookEpisodeFile - reused for both EpisodeFile and each entry in DeletedFiles.</summary>
+/// <summary>v3 WebhookEpisodeFile shape - reused for both EpisodeFile and each entry in DeletedFiles.</summary>
 public class WebhookFileInfo
 {
     public string RelativePath { get; set; } = "";

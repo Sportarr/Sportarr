@@ -73,6 +73,46 @@ public class EventQueryServiceReversedOrderTests
     }
 
     [Fact]
+    public void Ucl_ManchesterCity_AddsShortClubQuery()
+    {
+        var service = CreateService();
+        var evt = new Event
+        {
+            Title = "Manchester City vs Real Madrid",
+            Sport = "Soccer",
+            EventDate = new DateTime(2026, 3, 17, 0, 0, 0, DateTimeKind.Utc),
+            HomeTeamName = "Manchester City",
+            AwayTeamName = "Real Madrid",
+            League = new League { Name = "UEFA Champions League", Sport = "Soccer" },
+        };
+
+        var queries = service.BuildEventQueries(evt);
+
+        queries.Should().Contain("Manchester City vs Real Madrid");
+        queries.Should().Contain("Real Madrid vs Manchester City");
+        queries.Should().Contain("Man City vs Real Madrid");
+    }
+
+    [Fact]
+    public void Ucl_NoShortNameEntry_AddsNoExtraQuery()
+    {
+        var service = CreateService();
+        var evt = new Event
+        {
+            Title = "Arsenal vs Real Madrid",
+            Sport = "Soccer",
+            EventDate = new DateTime(2026, 3, 17, 0, 0, 0, DateTimeKind.Utc),
+            HomeTeamName = "Arsenal",
+            AwayTeamName = "Real Madrid",
+            League = new League { Name = "UEFA Champions League", Sport = "Soccer" },
+        };
+
+        var queries = service.BuildEventQueries(evt);
+
+        queries.Should().Equal("Arsenal vs Real Madrid", "Real Madrid vs Arsenal");
+    }
+
+    [Fact]
     public void Fighting_NumberedCard_AddsBothSurnameOrdersAfterCardQuery()
     {
         var service = CreateService();

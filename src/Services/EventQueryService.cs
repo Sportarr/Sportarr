@@ -1211,6 +1211,23 @@ public class EventQueryService
                 queries.Add(reversed);
             }
 
+            // Release groups often use the short club name, so the indexer must also get that form.
+            var sport = evt.Sport ?? evt.League?.Sport;
+            if (string.Equals(sport, "Soccer", StringComparison.OrdinalIgnoreCase))
+            {
+                var homeShort = ShortTeamQueryName(fallbackHomeName);
+                var awayShort = ShortTeamQueryName(fallbackAwayName);
+                if ((homeShort != fallbackHomeName || awayShort != fallbackAwayName) &&
+                    !string.IsNullOrWhiteSpace(homeShort) && !string.IsNullOrWhiteSpace(awayShort))
+                {
+                    var shortQuery = $"{homeShort} vs {awayShort}";
+                    if (!queries.Contains(shortQuery, StringComparer.OrdinalIgnoreCase))
+                    {
+                        queries.Add(shortQuery);
+                    }
+                }
+            }
+
             AddTeamAliasQueries(evt, leagueName, year, queries);
             return;
         }
@@ -1331,6 +1348,18 @@ public class EventQueryService
         first = homeFirst ? home : away;
         second = homeFirst ? away : home;
         return true;
+    }
+
+    /// <summary>
+    /// The short form a release group would use for a team, when the shared
+    /// variation table has one. Unknown teams pass through unchanged.
+    /// </summary>
+    private static string? ShortTeamQueryName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return name;
+        return TeamNameVariationData.Variations.TryGetValue(name, out var variations)
+            ? variations.FirstOrDefault() ?? name
+            : name;
     }
 
     /// <summary>

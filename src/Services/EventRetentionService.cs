@@ -7,8 +7,9 @@ namespace Sportarr.Api.Services;
 
 /// <summary>
 /// Background service that auto-unmonitors and deletes files for events once
-/// they've aged past a per-league retention window (League.RetentionDays,
-/// 0 = keep forever). Sports content ages out differently than TV - once a
+/// they've aged past a per-type or per-league retention window (League.RetentionDays,
+/// 0 = keep forever; League.SessionTypeRetentionDays overrides per session or
+/// event type). Sports content ages out differently than TV - once a
 /// match airs, most users have no reason to keep it, and old events otherwise
 /// pile up on disk indefinitely - but how long varies by competition, so the
 /// window is per league rather than global. Installs that had opted into the
@@ -119,29 +120,55 @@ public class EventRetentionService : BackgroundService, IManualPassService
 
         var now = DateTime.UtcNow;
 
-        // Pull retention-enabled leagues first; each league gets its own
-        // cutoff. Doing the event query per league keeps the SQL trivially
-        // indexable and the league count is small.
+        // Pull retention-enabled leagues first. Each event carries its own
+        // per-type window within a league, so the query uses the shortest
+        // window and the in-memory check picks what really expired.
         var retentionLeagues = await db.Leagues
-            .Where(l => l.RetentionDays > 0)
-            .Select(l => new { l.Id, l.RetentionDays })
+            .Where(l => l.RetentionDays > 0 || l.SessionTypeRetentionDays != null)
             .ToListAsync(cancellationToken);
 
         if (retentionLeagues.Count == 0)
             return 0;
 
         var eventsToProcess = new List<Event>();
-        var retentionDaysByLeague = retentionLeagues.ToDictionary(l => l.Id, l => l.RetentionDays);
+        var retentionDaysByEvent = new Dictionary<int, int>();
         foreach (var league in retentionLeagues)
         {
-            var cutoff = now.AddDays(-league.RetentionDays);
+            var windowDays = new List<int>();
+            if (league.RetentionDays > 0)
+                windowDays.Add(league.RetentionDays);
+            Dictionary<string, int>? typeMap = null;
+            if (!string.IsNullOrWhiteSpace(league.SessionTypeRetentionDays))
+            {
+                try
+                {
+                    typeMap = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, int>>(league.SessionTypeRetentionDays);
+                }
+                catch (System.Text.Json.JsonException)
+                {
+                    typeMap = null;
+                }
+                if (typeMap != null)
+                    windowDays.AddRange(typeMap.Values.Where(v => v > 0));
+            }
+            if (windowDays.Count == 0)
+                continue;
+            var cutoff = now.AddDays(-windowDays.Min());
             var expired = await db.Events
                 .Include(e => e.Files)
                 .Include(e => e.League)
                 .Where(e => e.LeagueId == league.Id && e.EventDate < cutoff
                     && (e.Monitored || e.Files.Any()))
                 .ToListAsync(cancellationToken);
-            eventsToProcess.AddRange(expired);
+
+            foreach (var evt in expired)
+            {
+                var effectiveDays = Sportarr.Api.Helpers.SessionTypeRetentionResolver.EffectiveDays(league, evt.Title);
+                if (effectiveDays <= 0 || evt.EventDate >= now.AddDays(-effectiveDays))
+                    continue;
+                eventsToProcess.Add(evt);
+                retentionDaysByEvent[evt.Id] = effectiveDays;
+            }
         }
 
         if (eventsToProcess.Count == 0)
@@ -152,9 +179,7 @@ public class EventRetentionService : BackgroundService, IManualPassService
 
         foreach (var evt in eventsToProcess)
         {
-            var retentionDays = evt.LeagueId.HasValue
-                ? retentionDaysByLeague.GetValueOrDefault(evt.LeagueId.Value)
-                : 0;
+            var retentionDays = retentionDaysByEvent.GetValueOrDefault(evt.Id);
             var hadFiles = evt.Files.Count > 0;
             var deletedFilesData = evt.Files
                 .Where(f => !string.IsNullOrEmpty(f.FilePath))
@@ -264,7 +289,7 @@ public class EventRetentionService : BackgroundService, IManualPassService
             evt.ManuallyMonitored = false;
 
             _logger.LogInformation(
-                "[Event Retention] Unmonitored{FileNote} event {EventId} ({Title}) - past the league's {Days}-day retention window (event date {EventDate:yyyy-MM-dd})",
+                "[Event Retention] Unmonitored{FileNote} event {EventId} ({Title}) - past its {Days}-day retention window (event date {EventDate:yyyy-MM-dd})",
                 hadFiles ? " and deleted files for" : "", evt.Id, evt.Title, retentionDays, evt.EventDate);
 
             if (deletedFilesData.Count > 0)

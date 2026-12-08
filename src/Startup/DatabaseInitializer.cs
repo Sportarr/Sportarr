@@ -164,6 +164,15 @@ public static class DatabaseInitializer
         var specialEventTeamModesPending = !db.Database.IsNpgsql() &&
             pendingMigrations.Contains(SpecialEventTeamModesMigrationId);
 
+        // An update helper that waits for this start must know that the
+        // database changes now. A rollback then restores the database too.
+        if (pendingMigrations.Count > 0)
+        {
+            var dataPath = scope.ServiceProvider.GetService<IConfiguration>()?["Sportarr:DataPath"];
+            if (!string.IsNullOrEmpty(dataPath))
+                UpdateStartupMarkers.WriteMigrating(dataPath);
+        }
+
         db.Database.Migrate();
 
         Console.WriteLine("[Sportarr] Core migrations applied; running schema safety nets...");
@@ -704,9 +713,8 @@ public static class DatabaseInitializer
         //
         // Letting legacy columns sit in the schema costs nothing — the model
         // has [NotMapped] so EF ignores them on read/write — and means a
-        // stale binary that still references them keeps working. Sonarr
-        // takes the same approach: dropping is a one-shot migration, never
-        // a recurring startup chore.
+        // stale binary that still references them keeps working. A drop is
+        // a one-shot migration, never a recurring startup chore.
 
         // Ensure RootFolders has the per-root default columns. Added so a
         // user can pin a Quality Profile and a Download Client category to
@@ -2733,7 +2741,7 @@ public static class DatabaseInitializer
         }
     }
 
-    private static void EnsureCriticalColumns(SportarrDbContext db)
+    internal static void EnsureCriticalColumns(SportarrDbContext db)
     {
         EnsureColumn(db, "Events", "BroadcastDate", "TEXT NULL");
         EnsureColumn(db, "Events", "BroadcastDateVerified", "INTEGER NOT NULL DEFAULT 0");
@@ -2751,9 +2759,11 @@ public static class DatabaseInitializer
         EnsureColumn(db, "IptvChannels", "ArchiveDays", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "DvrRecordings", "Method", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "DvrRecordings", "ChannelPinned", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(db, "DvrRecordings", "OriginalScheduledEnd", "TEXT NULL");
         EnsureColumn(db, "Leagues", "PartsBeforeFullEvent", "TEXT NULL");
         EnsureColumn(db, "Events", "PartsBeforeFullEvent", "TEXT NULL");
         EnsureColumn(db, "EventFiles", "IsParked", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(db, "EventFiles", "PartUnmonitoredByScan", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "IptvSources", "DetectedCatchupMode", "TEXT");
         EnsureColumn(db, "IptvSources", "FfmpegInputArgs", "TEXT");
         EnsureColumn(db, "EpgSources", "Priority", "INTEGER NOT NULL DEFAULT 25");
@@ -2763,7 +2773,9 @@ public static class DatabaseInitializer
         EnsureColumn(db, "Leagues", "AllowHighlights", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "Leagues", "EnableDvr", "INTEGER NOT NULL DEFAULT 1");
         EnsureColumn(db, "Leagues", "SessionTypeQualityProfiles", "TEXT NULL");
+        EnsureColumn(db, "Leagues", "SessionTypeRetentionDays", "TEXT NULL");
         EnsureColumn(db, "Leagues", "MonitoredFacets", "TEXT NULL");
+        EnsureColumn(db, "ChannelLeagueMappings", "PreferredSetByUser", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "MediaManagementSettings", "UnmonitorDeletedEvents", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "Teams", "UserAliases", "TEXT");
         EnsureColumn(db, "Indexers", "DisableSslCertificateValidation", "INTEGER NOT NULL DEFAULT 0");
@@ -2772,6 +2784,7 @@ public static class DatabaseInitializer
         EnsureColumn(db, "DownloadClients", "SaveMagnetFiles", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "DownloadClients", "ReadOnly", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "DownloadClients", "PostImportMode", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(db, "DownloadClients", "PreserveOnReplacement", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "DownloadClients", "RecentPriority", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "DownloadClients", "OlderPriority", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "MetadataProviders", "ShowNfo", "INTEGER NOT NULL DEFAULT 1");
@@ -2787,6 +2800,11 @@ public static class DatabaseInitializer
         EnsureColumn(db, "DownloadQueue", "FailedAt", "TEXT NULL");
         EnsureColumn(db, "DownloadQueue", "LastProgressAt", "TEXT NULL");
         EnsureColumn(db, "EventFiles", "IsIptvRecording", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(db, "GrabHistory", "GrabSource", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(db, "GrabHistory", "MatchScoreAtGrab", "INTEGER NULL");
+        EnsureColumn(db, "GrabHistory", "IdentityRejectedAtGrab", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(db, "GrabHistory", "CrowdHintShown", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(db, "EventFiles", "MediaProbedAt", "TEXT NULL");
 
         RelaxLegacyRootFolderColumns(db);
     }
@@ -2834,6 +2852,7 @@ public static class DatabaseInitializer
         ReconcileExistingColumnMigration(db, "20260908224021_PreservePendingPackIntent", "PendingReleases", "IsPack");
         ReconcileExistingColumnMigration(db, "20260926044143_AddDownloadFailureTime", "DownloadQueue", "FailedAt");
         ReconcileExistingColumnMigration(db, "20260927070006_AddEventTypeFolders", "MediaManagementSettings", "CreateEventTypeFolders");
+        ReconcileExistingColumnMigration(db, "20261125031101_AddEventFileMediaProbedAt", "EventFiles", "MediaProbedAt");
     }
 
     private static void ReconcileExistingColumnMigration(

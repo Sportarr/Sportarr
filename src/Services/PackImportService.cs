@@ -848,6 +848,7 @@ public class PackImportService
             OriginalTitle = fileName,
             ReleaseGroup = parsed.ReleaseGroup
         };
+        EventFileMediaInfo.Set(eventFile, parsed);
         _db.EventFiles.Add(eventFile);
 
         // Update event with quality info from the actual file (not the pack)

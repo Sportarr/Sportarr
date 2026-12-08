@@ -153,6 +153,239 @@ public class SportarrApiClient
         }
     }
 
+    // The hub reads at most this many rows in one file match submission.
+    private const int FileMatchSubmitBatchSize = 50;
+
+    // The hub accepts at most this many stems in one lookup.
+    private const int FileMatchLookupBatchSize = 200;
+
+    /// <summary>
+    /// Report the events that users tied to file stems, as anonymous usage
+    /// data. The server counts distinct installs per (event, stem), and an
+    /// approved count becomes shared match memory. The caller checks
+    /// SendAnonymousUsageData. Each suggestion's StemDisplay must be the
+    /// exact stem that the app normalized. That is the file name without
+    /// the directory and the extension, not cut first. The hub makes the key
+    /// again from StemDisplay and drops a row whose key differs from
+    /// StemNorm. Sends batches of 50. Returns true only when every batch
+    /// gets a success status. Never throws.
+    /// </summary>
+    public async Task<bool> SubmitFileMatchSuggestionsAsync(string installId, IReadOnlyList<FileMatchSuggestion> suggestions)
+    {
+        if (suggestions.Count == 0)
+            return true;
+
+        string url;
+        try
+        {
+            var root = _apiBaseUrl.Replace("/api/v2/json", string.Empty).TrimEnd('/');
+            url = $"{root}/api/metadata/suggestions/file-matches";
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "[SportarrAPI] File match submission failed (ignored)");
+            return false;
+        }
+
+        var allSent = true;
+        foreach (var batch in suggestions.Chunk(FileMatchSubmitBatchSize))
+        {
+            try
+            {
+                var payload = JsonSerializer.Serialize(new
+                {
+                    installId,
+                    suggestions = batch.Select(s => new
+                    {
+                        leagueId = s.LeagueId,
+                        eventId = s.EventId,
+                        stemNorm = s.StemNorm,
+                        stemDisplay = s.StemDisplay,
+                        season = s.Season,
+                        kind = s.Kind,
+                    }),
+                });
+
+                using var content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json");
+                using var response = await _httpClient.PostAsync(url, content);
+                _logger.LogDebug("[SportarrAPI] File match suggestions ({Count}) -> {Status}", batch.Length, (int)response.StatusCode);
+                if (!response.IsSuccessStatusCode)
+                    allSent = false;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "[SportarrAPI] File match submission failed (ignored)");
+                allSent = false;
+            }
+        }
+        return allSent;
+    }
+
+    // The hub reads at most this many rows in one release choice submission.
+    private const int ReleaseChoiceSubmitBatchSize = 50;
+
+    /// <summary>
+    /// Report the releases that users picked by hand against the app's
+    /// verdict, as anonymous usage data. The server counts distinct installs
+    /// per (event, title key). The caller checks SendAnonymousUsageData. Each
+    /// choice's TitleDisplay must be the exact text that the app normalized.
+    /// The hub makes the key again from TitleDisplay and drops a row whose key
+    /// differs from TitleNorm. Sends batches of 50. Returns true only when
+    /// every batch gets a success status. Never throws.
+    /// </summary>
+    public async Task<bool> SubmitReleaseChoicesAsync(string installId, string appVersion, IReadOnlyList<ReleaseChoice> choices)
+    {
+        if (choices.Count == 0)
+            return true;
+
+        string url;
+        try
+        {
+            var root = _apiBaseUrl.Replace("/api/v2/json", string.Empty).TrimEnd('/');
+            url = $"{root}/api/metadata/suggestions/release-choices";
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "[SportarrAPI] Release choice submission failed (ignored)");
+            return false;
+        }
+
+        var allSent = true;
+        foreach (var batch in choices.Chunk(ReleaseChoiceSubmitBatchSize))
+        {
+            try
+            {
+                var payload = JsonSerializer.Serialize(new
+                {
+                    installId,
+                    appVersion,
+                    choices = batch.Select(c => new
+                    {
+                        leagueId = c.LeagueId,
+                        eventId = c.EventId,
+                        season = c.Season,
+                        titleNorm = c.TitleNorm,
+                        titleDisplay = c.TitleDisplay,
+                        kind = c.Kind,
+                        verdict = c.Verdict,
+                        matchScore = c.MatchScore,
+                        indexerFamily = c.IndexerFamily,
+                        protocol = c.Protocol,
+                        hintShown = c.HintShown,
+                    }),
+                });
+
+                using var content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json");
+                using var response = await _httpClient.PostAsync(url, content);
+                _logger.LogDebug("[SportarrAPI] Release choices ({Count}) -> {Status}", batch.Length, (int)response.StatusCode);
+                if (!response.IsSuccessStatusCode)
+                    allSent = false;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "[SportarrAPI] Release choice submission failed (ignored)");
+                allSent = false;
+            }
+        }
+        return allSent;
+    }
+
+    /// <summary>
+    /// Ask the hub for the approved event of each normalized stem. The hub
+    /// leaves out a stem that has no approved match. When leagueId is set,
+    /// only matches in that league come back. Sends batches of 200, one
+    /// after another. A batch that fails is skipped, and the hits of the
+    /// other batches still merge. A cancelled token returns an empty
+    /// result. Never throws.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<string, FileMatchHit>> LookupFileMatchesAsync(
+        IReadOnlyList<string> stems, string? leagueId, CancellationToken ct)
+    {
+        var empty = new Dictionary<string, FileMatchHit>(StringComparer.Ordinal);
+
+        // The hub rejects the whole request for one blank or long stem, so
+        // the client drops such a stem before it sends.
+        var unique = stems
+            .Where(s => !string.IsNullOrWhiteSpace(s)
+                && s.EnumerateRunes().Count() <= Sportarr.Api.Helpers.FileStemNormalizer.MaxLength)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        if (unique.Count == 0)
+            return empty;
+
+        var hits = new Dictionary<string, FileMatchHit>(StringComparer.Ordinal);
+        try
+        {
+            var root = _apiBaseUrl.Replace("/api/v2/json", string.Empty).TrimEnd('/');
+            var url = $"{root}/api/metadata/match/by-name";
+
+            foreach (var batch in unique.Chunk(FileMatchLookupBatchSize))
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    // The hub reads leagueId as a string only. A null value
+                    // is left out of the body.
+                    var payload = leagueId is null
+                        ? JsonSerializer.Serialize(new { stems = batch })
+                        : JsonSerializer.Serialize(new { stems = batch, leagueId });
+
+                    using var content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json");
+                    using var response = await _httpClient.PostAsync(url, content, ct);
+                    _logger.LogDebug("[SportarrAPI] File match lookup ({Count}) -> {Status}", batch.Length, (int)response.StatusCode);
+                    if (!response.IsSuccessStatusCode)
+                        continue;
+
+                    var json = await response.Content.ReadAsStringAsync(ct);
+                    MergeFileMatchHits(json, hits);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "[SportarrAPI] File match lookup batch failed (skipped)");
+                }
+            }
+            return hits;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            _logger.LogDebug("[SportarrAPI] File match lookup cancelled");
+            return empty;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "[SportarrAPI] File match lookup failed (ignored)");
+            return empty;
+        }
+    }
+
+    // Reads {"matches": {"<stem>": {"eventId", "leagueId", "installs"}}}.
+    // An entry without an event id or a league id is skipped.
+    private static void MergeFileMatchHits(string json, Dictionary<string, FileMatchHit> hits)
+    {
+        using var doc = JsonDocument.Parse(json);
+        if (doc.RootElement.ValueKind != JsonValueKind.Object
+            || !doc.RootElement.TryGetProperty("matches", out var matches)
+            || matches.ValueKind != JsonValueKind.Object)
+            return;
+
+        foreach (var entry in matches.EnumerateObject())
+        {
+            var hit = entry.Value;
+            if (hit.ValueKind != JsonValueKind.Object)
+                continue;
+            var eventId = hit.TryGetProperty("eventId", out var e) && e.ValueKind == JsonValueKind.String ? e.GetString() : null;
+            var hitLeagueId = hit.TryGetProperty("leagueId", out var l) && l.ValueKind == JsonValueKind.String ? l.GetString() : null;
+            if (string.IsNullOrEmpty(eventId) || string.IsNullOrEmpty(hitLeagueId))
+                continue;
+            var installs = hit.TryGetProperty("installs", out var i) && i.ValueKind == JsonValueKind.Number && i.TryGetInt32(out var n) ? n : 0;
+            hits[entry.Name] = new FileMatchHit(eventId, hitLeagueId, installs);
+        }
+    }
+
     /// <summary>
     /// Submit a user's team alias list as an anonymous usage-data suggestion.
     /// The server tallies distinct installs per (team, alias) so popular
@@ -260,25 +493,37 @@ public class SportarrApiClient
     /// <summary>
     /// Search for leagues by name
     /// </summary>
-    public async Task<List<League>?> SearchLeagueAsync(string query)
+    public Task<List<League>?> SearchLeagueAsync(string query) =>
+        SearchLeagueAsync(query, CancellationToken.None);
+
+    /// <summary>
+    /// Search for leagues by name. A cancelled token stops the request and
+    /// gives null, the same as a failure.
+    /// </summary>
+    public async Task<List<League>?> SearchLeagueAsync(string query, CancellationToken cancellationToken)
     {
         try
         {
             var url = $"{_apiBaseUrl}/search/league/{Uri.EscapeDataString(query)}";
-            _logger.LogInformation("[SportarrAPI] Calling URL: {Url}", url);
+            _logger.LogDebug("[SportarrAPI] Calling URL: {Url}", url);
 
-            using var response = await _httpClient.GetAsync(url);
+            using var response = await _httpClient.GetAsync(url, cancellationToken);
             response.EnsureSuccessStatusCode();
 
-            var json = await response.Content.ReadAsStringAsync();
-            _logger.LogInformation("[SportarrAPI] Raw response (first 500 chars): {Json}",
+            var json = await response.Content.ReadAsStringAsync(cancellationToken);
+            _logger.LogDebug("[SportarrAPI] Raw response (first 500 chars): {Json}",
                 json.Length > 500 ? json.Substring(0, 500) + "..." : json);
 
             var result = JsonSerializer.Deserialize<SportarrApiSearchResponse<League>>(json, _jsonOptions);
-            _logger.LogInformation("[SportarrAPI] Deserialized - Data null: {DataNull}, Search null: {SearchNull}, Search count: {Count}",
+            _logger.LogDebug("[SportarrAPI] Deserialized - Data null: {DataNull}, Search null: {SearchNull}, Search count: {Count}",
                 result?.Data == null, result?.Data?.Search == null, result?.Data?.Search?.Count ?? 0);
 
             return result?.Data?.Search;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogDebug("[SportarrAPI] League search for {Query} was cancelled", query);
+            return null;
         }
         catch (Exception ex)
         {
@@ -493,6 +738,50 @@ public class SportarrApiClient
         {
             _logger.LogError(ex, "[SportarrAPI] Failed to lookup event: {Id}", id);
             return null;
+        }
+    }
+
+    /// <summary>
+    /// Looks up one event and tells "the hub does not have it" apart from
+    /// "the hub did not answer". Answered is true with a null event when the
+    /// hub answered and has no such event. Answered is false when the request
+    /// failed. A 429 is thrown, so the caller can stop its own hub requests.
+    /// </summary>
+    public async Task<(bool Answered, Event? Event)> TryLookupEventAsync(string id, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var url = $"{_apiBaseUrl}/lookup/event/{Uri.EscapeDataString(id)}";
+            using var response = await _httpClient.GetAsync(url, cancellationToken);
+            if (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+            {
+                throw new HttpRequestException("Rate limited by Sportarr API (429)", null, System.Net.HttpStatusCode.TooManyRequests);
+            }
+            if (!response.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("[SportarrAPI] Event lookup failed for {Id}: HTTP {StatusCode}", id, (int)response.StatusCode);
+                return (false, null);
+            }
+
+            var json = await response.Content.ReadAsStringAsync(cancellationToken);
+            var result = JsonSerializer.Deserialize<SportarrApiResponse<Event>>(json, _jsonOptions);
+            var evt = result?.Data?.FirstOrDefault();
+            ApplyBroadcastDateFallback(evt);
+            return (true, evt);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+        {
+            _logger.LogWarning("[SportarrAPI] Rate limited (429) looking up event: {Id}", id);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "[SportarrAPI] Failed to look up event: {Id}", id);
+            return (false, null);
         }
     }
 

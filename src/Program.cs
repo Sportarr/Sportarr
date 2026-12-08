@@ -630,11 +630,25 @@ Sportarr.Api.Authentication.AuthenticationBuilderExtensions.AddAppAuthentication
 
 builder.Services.AddHealthChecks().AddSportarrHealthChecks();
 
-// SignalR powers the Sonarr-compatible /signalr/messages hub that Bazarr (and
-// other Sonarr consumers) connect to for live status. See SonarrMessageHub.
+// SignalR serves the v3-compatible /signalr/messages hub. Bazarr and other
+// v3 clients connect to it for live status. See the hub class in Hubs/.
 builder.Services.AddSignalR();
 
 var app = builder.Build();
+
+// Tell a running update helper which process this is and that it is still
+// starting. The marker goes away once the web host is ready.
+if (UpdateStartupMarkers.PrepareStart(dataPath, TimeSpan.FromSeconds(20),
+        underSystemd: SystemUpdateEnvironment.IsSystemdSystemService(),
+        runningVersion: Sportarr.Api.Version.GetFullVersion()))
+{
+    Environment.Exit(1);
+}
+app.Lifetime.ApplicationStarted.Register(() => UpdateStartupMarkers.ClearStarting(dataPath));
+
+// Stop any FFmpeg that is still running when the host has stopped. Under
+// systemd with KillMode=process nothing else stops it.
+app.Lifetime.ApplicationStopped.Register(() => app.Services.GetRequiredService<FFmpegRecorderService>().KillRemainingProcesses());
 
 await DatabaseInitializer.InitializeAsync(app.Services);
 
@@ -716,7 +730,7 @@ if (app.Environment.IsDevelopment())
 app.UseExceptionHandling();
 app.UseRequestLogging();
 
-// Add X-Application-Version header to all API responses (required for Prowlarr)
+// Add the X-Application-Version header to all API responses. The indexer manager needs it.
 app.UseVersionHeader();
 
 // ASP.NET Core Authentication & Authorization
@@ -1135,6 +1149,8 @@ app.MapSystemAgentEndpoints();
 
 app.MapSystemUpdatesEndpoint();
 
+app.MapUpdateEndpoints();
+
 app.MapSystemMaintenanceEndpoints();
 
 app.MapLibraryEndpoints();
@@ -1178,8 +1194,8 @@ app.MapEventSearchAndGrabEndpoints();
 app.MapSearchHistoryEndpoints();
 app.MapSearchAndCalendarEndpoints();
 
-// Sonarr-compatibility shims (see docs/API_VERSIONING.md) ----------------
-// /api/v1/* — Prowlarr expects this contract
+// Compatibility shims (see docs/API_VERSIONING.md) ----------------
+// /api/v1/*: the indexer manager expects this contract.
 app.MapV1ProwlarrEndpoints(dataPath);
 
 // /api/v3/* — Decypharr/Maintainerr/ArrControl/Unpackerr expect this contract
@@ -1195,7 +1211,7 @@ app.MapSonarrQueueEndpoints();
 app.MapSonarrWantedEndpoint();
 app.MapSonarrReleasePushEndpoint();
 
-// Sonarr-compatible SignalR hub. Bazarr opens a SignalR connection here and
+// v3-compatible SignalR hub. Bazarr opens a SignalR connection here and
 // reports the instance DOWN until it succeeds, independent of the REST API,
 // so without this the "Series" status stayed red even though every REST call
 // worked. Reachable without the dynamic-auth gate (see IsPublicPath) because
@@ -1240,6 +1256,13 @@ try
         {
             // Create shutdown token that tray icon can use to signal exit
             using var appShutdown = new CancellationTokenSource();
+
+            // A stop from inside the app, such as the built-in update, must
+            // also end the tray loop below. Otherwise the process stays.
+            app.Lifetime.ApplicationStopping.Register(() =>
+            {
+                try { appShutdown.Cancel(); } catch (ObjectDisposedException) { }
+            });
 
             // If --tray flag is set, hide console and show tray icon
             if (runInTray)
@@ -1288,8 +1311,10 @@ try
                 Thread.Sleep(100);
             }
 
-            // Wait for web host to finish
-            webHostTask.Wait(TimeSpan.FromSeconds(5));
+            // Wait for the web host to stop fully, so that the stop handlers
+            // run. Recordings get time to finish. The bound stops a hung
+            // stop from keeping the process forever.
+            webHostTask.Wait(TimeSpan.FromSeconds(90));
 
             // If the web host died on startup, rethrow so the outer catch can
             // translate it into a user-friendly error (e.g. port in use).

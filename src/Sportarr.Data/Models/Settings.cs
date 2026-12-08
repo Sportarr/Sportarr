@@ -39,7 +39,7 @@ public class AppSettings
     [System.ComponentModel.DataAnnotations.Schema.NotMapped]
     public int StalledDownloadTimeoutMinutes { get; set; } = 60;
 
-    // Search Queue Management (Huntarr-style queue threshold pause)
+    // Search Queue Management (pause searches at a queue threshold)
     public int MaxDownloadQueueSize { get; set; } = -1; // -1 = no limit
     public int SearchSleepDuration { get; set; } = 900; // seconds between search cycles
 
@@ -176,9 +176,25 @@ public class BackupSettings
 public class UpdateSettings
 {
     public string Branch { get; set; } = "main";
-    public bool Automatic { get; set; } = false;
-    public string Mechanism { get; set; } = "docker";
-    public string ScriptPath { get; set; } = "";
+
+    // The Automatic Updates tick. A save stores it. A save without it keeps
+    // the stored tick. v4.1.12 sent "automatic" for a tick that did
+    // nothing, so this name differs and a stale page cannot turn it on.
+    public bool? AutomaticUpdates { get; set; }
+
+    // The fields below are read only. A save ignores them.
+    // How this install updates: builtin, docker or script.
+    public string Mechanism { get; set; } = "";
+
+    // True when automatic updates can run on this install.
+    public bool AutomaticAvailable { get; set; }
+
+    // Why automatic updates cannot run here, in plain words, or null.
+    public string? AutomaticUnavailableReason { get; set; }
+
+    // The update script that runs, when the method is script. Only
+    // config.xml sets it.
+    public string? ScriptPath { get; set; }
 }
 
 // Development Configuration (hidden settings for testing)
@@ -247,6 +263,11 @@ public class MediaManagementSettings
     public string DownloadPropersAndRepacks { get; set; } = "preferAndUpgrade";
     public bool ReplaceIllegalCharacters { get; set; } = true;
     public bool EnableMultiPartEpisodes { get; set; } = true; // Detect and name multi-part episodes for Fighting sports
+    // Stored in config.xml (Config.AcceptAnyMonitoredPart); NotMapped keeps it on the
+    // media-management JSON contract without a schema change. Nullable so a save
+    // block that omits the field keeps the stored tick.
+    [System.ComponentModel.DataAnnotations.Schema.NotMapped]
+    public bool? AcceptAnyMonitoredPart { get; set; }
     // {Sportarr Id} stamps the canonical event id ({sportarr-ev-XXXXXXX})
     // into every filename so imports, rescans, and manual moves match
     // exactly forever (docs/RELEASE_NAMING.md). Empty for legacy rows.
@@ -464,11 +485,18 @@ public class ParsedFileInfo
     public string? Edition { get; set; }
     public string? Language { get; set; }
     public bool IsProperOrRepack { get; set; }
-    /// <summary>Audio-stream language tags read from ffprobe (e.g. ["eng", "spa"]).
-    /// Populated by MediaFileInspector when filename parsing comes up short on
-    /// the Resolution / Source fields. Empty list if ffprobe wasn't run or
-    /// the file had no language tags.</summary>
+    /// <summary>English names of the audio track languages that ffprobe read
+    /// (e.g. ["English", "Spanish"]). Empty when ffprobe did not run or the
+    /// file has no language tags.</summary>
     public List<string> DetectedLanguages { get; set; } = new();
+
+    /// <summary>True when ffprobe read the file. The languages above and the
+    /// audio codec below then come from the file itself.</summary>
+    public bool MediaProbed { get; set; }
+
+    /// <summary>The audio codec that ffprobe read, such as "AC-3". Null when
+    /// ffprobe did not run or the file has no audio track.</summary>
+    public string? FileAudioCodec { get; set; }
 
     /// <summary>Canonical event id ("ev-XXXXXXX") from an id token in the
     /// name, or from the file's embedded SPORTARR tag when the name carries

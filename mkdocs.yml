@@ -34,7 +34,7 @@ extra_javascript:
 extra_css:
   # Bump the version when this file changes. The name never varies, so a
   # browser will otherwise keep serving the copy it already has.
-  - stylesheets/extra.css?v=4
+  - stylesheets/extra.css?v=5
 
 extra:
   social:
@@ -98,6 +98,7 @@ nav:
       - qBittorrent: integrations/qbittorrent.md
       - rTorrent: integrations/rtorrent.md
       - SABnzbd: integrations/sabnzbd.md
+      - Silo: integrations/silo.md
       - Synology Download Station: integrations/download-station.md
       - Transmission: integrations/transmission.md
       - Unpackerr: integrations/unpackerr.md
@@ -107,6 +108,8 @@ nav:
       - Download Clients: features/download-clients.md
       - Notifications: features/notifications.md
       - File Naming: features/file-naming.md
+      - Library Import: features/library-import.md
+      - Anonymous Usage Data: features/anonymous-usage-data.md
       - IPTV DVR (Alpha): features/iptv-dvr.md
   - Troubleshooting: troubleshooting.md
   - API:

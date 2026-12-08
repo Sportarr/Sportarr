@@ -23,8 +23,8 @@ interface DownloadClient {
   apiKey?: string;
   urlBase?: string; // URL base path (e.g., "/sabnzbd" for SABnzbd, "" for root)
   category: string;
-  postImportCategory?: string; // Category to move downloads to after import (Sonarr-style feature)
-  directory?: string; // Override download directory (like Sonarr/Radarr)
+  postImportCategory?: string; // Category to move downloads to after import
+  directory?: string; // Override download directory
   useSsl: boolean;
   disableSslCertificateValidation?: boolean;
   enabled: boolean;
@@ -36,6 +36,7 @@ interface DownloadClient {
   olderPriority?: number; // Queue priority for events older than 14 days - scale depends on client type, see QUEUE_PRIORITY_OPTIONS
   removeCompletedDownloads?: boolean; // Remove successful downloads from client after import (per-client setting)
   removeFailedDownloads?: boolean; // Remove failed downloads from client
+  preserveOnReplacement?: boolean; // Keep the original download in the client when RSS replaces it (per-client setting)
   postImportMode?: number; // How imports transfer files: 0=Auto (seeding-aware), 1=Copy, 2=Hardlink, 3=Symlink, 4=Move
   // Blackhole client settings (TorrentBlackhole/UsenetBlackhole only)
   blackholeFolder?: string; // Where grabbed .torrent/.nzb files are written
@@ -169,7 +170,7 @@ const downloadClientTemplates: ClientTemplate[] = [
     protocol: 'torrent',
     description: 'Free and reliable torrent client',
     defaultPort: 8080,
-    fields: ['host', 'port', 'useSsl', 'urlBase', 'apiKey', 'username', 'password', 'category', 'directory', 'postImportCategory', 'recentPriority', 'olderPriority', 'initialState', 'sequentialOrder', 'firstAndLast', 'removeCompletedDownloads', 'removeFailedDownloads']
+    fields: ['host', 'port', 'useSsl', 'urlBase', 'apiKey', 'username', 'password', 'category', 'directory', 'postImportCategory', 'recentPriority', 'olderPriority', 'initialState', 'sequentialOrder', 'firstAndLast', 'removeCompletedDownloads', 'removeFailedDownloads', 'preserveOnReplacement']
   },
   {
     name: 'Transmission',
@@ -177,7 +178,7 @@ const downloadClientTemplates: ClientTemplate[] = [
     protocol: 'torrent',
     description: 'Fast and easy torrent client',
     defaultPort: 9091,
-    fields: ['host', 'port', 'useSsl', 'urlBase', 'username', 'password', 'category', 'directory', 'postImportCategory', 'recentPriority', 'olderPriority', 'initialState', 'removeCompletedDownloads', 'removeFailedDownloads']
+    fields: ['host', 'port', 'useSsl', 'urlBase', 'username', 'password', 'category', 'directory', 'postImportCategory', 'recentPriority', 'olderPriority', 'initialState', 'removeCompletedDownloads', 'removeFailedDownloads', 'preserveOnReplacement']
   },
   {
     name: 'Deluge',
@@ -185,7 +186,7 @@ const downloadClientTemplates: ClientTemplate[] = [
     protocol: 'torrent',
     description: 'Lightweight torrent client',
     defaultPort: 8112,
-    fields: ['host', 'port', 'useSsl', 'urlBase', 'password', 'category', 'directory', 'postImportCategory', 'recentPriority', 'olderPriority', 'initialState', 'removeCompletedDownloads', 'removeFailedDownloads']
+    fields: ['host', 'port', 'useSsl', 'urlBase', 'password', 'category', 'directory', 'postImportCategory', 'recentPriority', 'olderPriority', 'initialState', 'removeCompletedDownloads', 'removeFailedDownloads', 'preserveOnReplacement']
   },
   {
     name: 'rTorrent',
@@ -193,7 +194,7 @@ const downloadClientTemplates: ClientTemplate[] = [
     protocol: 'torrent',
     description: 'Command-line torrent client',
     defaultPort: 8080,
-    fields: ['host', 'port', 'useSsl', 'urlBase', 'username', 'password', 'category', 'directory', 'postImportCategory', 'recentPriority', 'olderPriority', 'initialState', 'removeCompletedDownloads', 'removeFailedDownloads']
+    fields: ['host', 'port', 'useSsl', 'urlBase', 'username', 'password', 'category', 'directory', 'postImportCategory', 'recentPriority', 'olderPriority', 'initialState', 'removeCompletedDownloads', 'removeFailedDownloads', 'preserveOnReplacement']
   },
   {
     name: 'Vuze',
@@ -201,7 +202,7 @@ const downloadClientTemplates: ClientTemplate[] = [
     protocol: 'torrent',
     description: 'Feature-rich torrent client',
     defaultPort: 9091,
-    fields: ['host', 'port', 'useSsl', 'urlBase', 'username', 'password', 'category', 'directory', 'postImportCategory', 'recentPriority', 'olderPriority', 'removeCompletedDownloads', 'removeFailedDownloads']
+    fields: ['host', 'port', 'useSsl', 'urlBase', 'username', 'password', 'category', 'directory', 'postImportCategory', 'recentPriority', 'olderPriority', 'removeCompletedDownloads', 'removeFailedDownloads', 'preserveOnReplacement']
   },
   {
     name: 'Aria2',
@@ -431,7 +432,7 @@ export default function DownloadClientsSettings({ showAdvanced = false }: Downlo
   const [redownloadFailedFromInteractiveSearch, setRedownloadFailedFromInteractiveSearch] = useState(true);
   const [stalledDownloadTimeoutMinutes, setStalledDownloadTimeoutMinutes] = useState(60);
 
-  // Search Queue Management (Huntarr-style queue threshold pause)
+  // Search Queue Management (pause searches at a queue threshold)
   const [maxDownloadQueueSize, setMaxDownloadQueueSize] = useState(-1); // -1 = no limit
   const [searchSleepDuration, setSearchSleepDuration] = useState(900); // seconds
 
@@ -1673,7 +1674,7 @@ export default function DownloadClientsSettings({ showAdvanced = false }: Downlo
                       </p>
                     </div>
 
-                    {/* Post-Import Category (Sonarr-style feature for torrent clients) */}
+                    {/* Post-Import Category (for torrent clients) */}
                     {selectedTemplate?.fields.includes('postImportCategory') && (
                       <div>
                         <label className="block text-sm font-medium text-gray-300 mb-2">Post-Import Category</label>
@@ -1853,7 +1854,7 @@ export default function DownloadClientsSettings({ showAdvanced = false }: Downlo
                     </div>
                   )}
 
-                  {/* Completed Download Handling (per-client, Sonarr v4 parity) */}
+                  {/* Completed Download Handling (per client) */}
                   {selectedTemplate?.fields.includes('removeCompletedDownloads') && (
                     <div className="space-y-4">
                       <h4 className="text-lg font-semibold text-white">Completed Download Handling</h4>
@@ -1901,6 +1902,23 @@ export default function DownloadClientsSettings({ showAdvanced = false }: Downlo
                           </p>
                         </div>
                       </label>
+
+                      {selectedTemplate?.fields.includes('preserveOnReplacement') && (
+                        <label className="flex items-start space-x-3 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={formData.preserveOnReplacement ?? false}
+                            onChange={(e) => handleFormChange('preserveOnReplacement', e.target.checked)}
+                            className="mt-1 w-4 h-4 rounded border-gray-600 bg-gray-800 text-red-600 focus:ring-red-600"
+                          />
+                          <div>
+                            <span className="text-white font-medium">Keep Download When Replaced</span>
+                            <p className="text-xs text-gray-500 mt-0.5">
+                              When RSS replaces a downloading job with a better release, the original stays in the client for seeding instead of being deleted. Sportarr stops tracking it.
+                            </p>
+                          </div>
+                        </label>
+                      )}
 
                       <div>
                         <label className="block text-sm font-medium text-gray-300 mb-2">Post-Import Behavior</label>

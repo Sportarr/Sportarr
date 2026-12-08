@@ -80,7 +80,7 @@ app.MapGet("/api/events/search", async (string? q, int? limit, int? excludeEvent
 });
 
 // API: Get single event (universal for all sports)
-app.MapGet("/api/events/{id:int}", async (int id, SportarrDbContext db, ConfigService configService) =>
+app.MapGet("/api/events/{id:int}", async (int id, bool? includeMissing, HttpContext ctx, SportarrDbContext db, ConfigService configService) =>
 {
     var config = await configService.GetConfigAsync();
     var evt = await db.Events
@@ -94,7 +94,14 @@ app.MapGet("/api/events/{id:int}", async (int id, SportarrDbContext db, ConfigSe
     if (evt is null) return Results.NotFound();
 
     // Return DTO to avoid JsonPropertyName serialization issues
-    return Results.Ok(EventResponse.FromEvent(evt, config.EnableMultiPartEpisodes, filesLoaded: true));
+    // includeMissing also lists files that a disk scan marked missing, so a
+    // consumer keeps its own records through a brief storage outage.
+    var response = EventResponse.FromEvent(evt, config.EnableMultiPartEpisodes, filesLoaded: true,
+        includeMissingFiles: includeMissing == true);
+    // A file without codec values gets a background probe. The values are in
+    // the next read, and this read does not wait for the probe.
+    ctx.RequestServices.GetService<MediaInfoBackfillService>()?.RequestMissing(response.Files);
+    return Results.Ok(response);
 });
 
 // API: Create event (universal for all sports)

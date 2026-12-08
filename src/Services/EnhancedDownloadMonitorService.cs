@@ -1,6 +1,7 @@
 using Sportarr.Api.Data;
 using Sportarr.Api.Helpers;
 using Sportarr.Api.Models;
+using Sportarr.Api.Services.Import;
 using Sportarr.Api.Services.Interfaces;
 using Microsoft.EntityFrameworkCore;
 using System.Diagnostics;
@@ -488,24 +489,49 @@ public class EnhancedDownloadMonitorService : BackgroundService
             var (titleMatchStatus, newDownloadId) = await downloadClientService.FindDownloadByTitleAsync(
                 download.DownloadClient,
                 download.Title,
-                download.GrabCategory ?? download.DownloadClient.Category);
+                download.GrabCategory ?? download.DownloadClient.Category,
+                download.DownloadId);
 
-            if (titleMatchStatus != null && newDownloadId != null)
+            var sameJob = newDownloadId != null &&
+                string.Equals(newDownloadId, download.DownloadId, StringComparison.OrdinalIgnoreCase);
+
+            // Another queue row can already own the job that the title match
+            // found. Two rows on one job import the same file twice (issue
+            // #442), so this row stays on its own id.
+            var heldByAnotherRow = false;
+            if (titleMatchStatus != null && newDownloadId != null && !sameJob)
+            {
+                var lowerNewId = newDownloadId.ToLowerInvariant();
+                heldByAnotherRow = await db.DownloadQueue.AnyAsync(q =>
+                    q.Id != download.Id &&
+                    q.DownloadClientId == download.DownloadClientId &&
+                    q.DownloadId.ToLower() == lowerNewId, cancellationToken);
+                if (heldByAnotherRow)
+                {
+                    _logger.LogInformation("[Enhanced Download Monitor] Title match for '{Title}' found {NewId}, but another queue row holds it. Not moving this row.",
+                        download.Title, newDownloadId);
+                }
+            }
+
+            if (titleMatchStatus != null && newDownloadId != null && !heldByAnotherRow)
             {
                 var coordinator = _serviceProvider.GetRequiredService<DownloadOwnershipCoordinator>();
                 if (coordinator.IsQuarantined(download.DownloadClient.Id, newDownloadId)) return;
 
-                _logger.LogInformation("[Enhanced Download Monitor] Found download by title match. Updating ID: {OldId} → {NewId}",
-                    download.DownloadId, newDownloadId);
+                if (!sameJob)
+                {
+                    _logger.LogInformation("[Enhanced Download Monitor] Found download by title match. Updating ID: {OldId} → {NewId}",
+                        download.DownloadId, newDownloadId);
 
-                // Update the download ID to the new one (debrid proxy changed it)
-                download.DownloadId = newDownloadId;
-                // The row now stands for a different job in the client, so the
-                // path recorded for the old one is wrong. Drop it before the
-                // update below, which only overwrites it when the new status
-                // actually carries a path. Serving the old path to an external
-                // extractor points it at someone else's folder.
-                download.OutputPath = null;
+                    // Update the download ID to the new one (debrid proxy changed it)
+                    download.DownloadId = newDownloadId;
+                    // The row now stands for a different job in the client, so the
+                    // path recorded for the old one is wrong. Drop it before the
+                    // update below, which only overwrites it when the new status
+                    // actually carries a path. Serving the old path to an external
+                    // extractor points it at someone else's folder.
+                    download.OutputPath = null;
+                }
                 status = titleMatchStatus;
             }
             else
@@ -716,7 +742,7 @@ public class EnhancedDownloadMonitorService : BackgroundService
                 db);
         }
 
-        // Always handle failed downloads (no global disable — Radarr parity)
+        // Always handle failed downloads. There is no global switch to turn this off.
         if (download.Status == DownloadStatus.Failed &&
             previousStatus != DownloadStatus.Failed)
         {
@@ -1126,8 +1152,6 @@ public class EnhancedDownloadMonitorService : BackgroundService
 
         if (clients.Count == 0) return;
 
-        var ownership = await ReadDownloadOwnershipAsync(pollDb, cancellationToken);
-
         foreach (var client in clients)
         {
             if (cancellationToken.IsCancellationRequested) break;
@@ -1135,6 +1159,8 @@ public class EnhancedDownloadMonitorService : BackgroundService
             try
             {
                 var allDownloads = await downloadClientService.GetAllDownloadsByCategoryAsync(client, client.Category);
+                if (allDownloads.Count == 0) continue;
+                var ownership = await ReadDownloadOwnershipAsync(pollDb, client.Id, cancellationToken);
                 ReconcileTorrentAliases(ownership, allDownloads);
 
                 // Reconcile stale detections: an auto-detected external PendingImport
@@ -1182,7 +1208,8 @@ public class EnhancedDownloadMonitorService : BackgroundService
                 foreach (var download in allDownloads)
                 {
                     if (ownership.KnownDownloadIds.Contains(download.DownloadId) ||
-                        ownership.PendingDownloadIds.Contains(download.DownloadId)) continue;
+                        ownership.PendingDownloadIds.Contains(download.DownloadId) ||
+                        !string.IsNullOrEmpty(download.TorrentInfoHash) && ownership.LiveHashes.Contains(download.TorrentInfoHash)) continue;
                     if (coordinator.HasAcquisitions || coordinator.IsQuarantined(client.Id, download.DownloadId)) continue;
                     if (!ownership.GrabsByDownloadId.TryGetValue(download.DownloadId, out var previousGrab) &&
                         !string.IsNullOrEmpty(download.TorrentInfoHash) && !ownership.LiveHashes.Contains(download.TorrentInfoHash))
@@ -1200,7 +1227,7 @@ public class EnhancedDownloadMonitorService : BackgroundService
                     var db = decisionScope.ServiceProvider.GetRequiredService<SportarrDbContext>();
                     var libraryImport = decisionScope.ServiceProvider.GetRequiredService<LibraryImportService>();
                     // Absence before the client poll cannot authorize an import.
-                    ownership = await ReadDownloadOwnershipAsync(db, cancellationToken);
+                    ownership = await ReadDownloadOwnershipAsync(db, client.Id, cancellationToken);
                     ReconcileTorrentAliases(ownership, allDownloads);
                     var knownDownloadIds = ownership.KnownDownloadIds;
                     var pendingDownloadIds = ownership.PendingDownloadIds;
@@ -1226,6 +1253,7 @@ public class EnhancedDownloadMonitorService : BackgroundService
                             download.Title, download.DownloadId);
                         continue;
                     }
+                    if (!string.IsNullOrEmpty(download.TorrentInfoHash) && liveHashes.Contains(download.TorrentInfoHash)) continue;
                     // Match the grab by id, then by hash. The hash survives the
                     // id changing under us, and a hash still live in the queue or
                     // in pending imports is already represented, so only a grab
@@ -1242,6 +1270,14 @@ public class EnhancedDownloadMonitorService : BackgroundService
                         if (grab.WasImported)
                         {
                             _logger.LogDebug("[Enhanced Download Monitor] Skipping '{Title}' (id {Id}) — Sportarr-grabbed and already imported",
+                                download.Title, download.DownloadId);
+                            continue;
+                        }
+
+                        // A newer grab replaced this one, so a copy still in the client is not ours to import.
+                        if (grab.Superseded)
+                        {
+                            _logger.LogDebug("[Enhanced Download Monitor] Skipping '{Title}' (id {Id}) — grabbed but superseded by a newer release",
                                 download.Title, download.DownloadId);
                             continue;
                         }
@@ -1265,6 +1301,22 @@ public class EnhancedDownloadMonitorService : BackgroundService
                         if (!eventExists)
                         {
                             _logger.LogDebug("[Enhanced Download Monitor] Not re-adopting '{Title}' (id {Id}) — its event {EventId} no longer exists",
+                                download.Title, download.DownloadId, grab.EventId);
+                            continue;
+                        }
+
+                        // A queue row can still hold this grab under another
+                        // id, for example after a title match moved it. A
+                        // second row imports the same file again on each pass
+                        // (issue #442).
+                        var grabHash = grab.TorrentInfoHash ?? download.TorrentInfoHash;
+                        var stillQueued = (!string.IsNullOrEmpty(grabHash) && liveHashes.Contains(grabHash)) ||
+                            await db.DownloadQueue.AnyAsync(q => q.EventId == grab.EventId &&
+                                q.Part == grab.PartName && q.Title == grab.Title &&
+                                q.Status != DownloadStatus.Imported && q.Status != DownloadStatus.Failed, cancellationToken);
+                        if (stillQueued)
+                        {
+                            _logger.LogDebug("[Enhanced Download Monitor] Not re-adopting '{Title}' (id {Id}). A queue row for event {EventId} still holds this grab",
                                 download.Title, download.DownloadId, grab.EventId);
                             continue;
                         }
@@ -1517,8 +1569,9 @@ public class EnhancedDownloadMonitorService : BackgroundService
         HashSet<string> BlocklistedTitles);
 
     private static async Task<DownloadOwnershipSnapshot> ReadDownloadOwnershipAsync(
-        SportarrDbContext db, CancellationToken cancellationToken)
+        SportarrDbContext db, int clientId, CancellationToken cancellationToken)
     {
+        // Client job IDs are not globally unique. Keep ownership within this client.
         // Get all known download IDs to filter out:
         // 1. Active downloads in queue (Sportarr-initiated, currently downloading/importing)
         // CASE-INSENSITIVE comparer: qBittorrent/SABnzbd can return the torrent hash or nzb id
@@ -1526,12 +1579,13 @@ public class EnhancedDownloadMonitorService : BackgroundService
         // OrdinalIgnoreCase the HashSet would miss the match and Sportarr-grabbed downloads
         // would re-appear as "external" PendingImport rows.
         var knownDownloadIds = new HashSet<string>(
-            await db.DownloadQueue.Select(d => d.DownloadId).ToListAsync(cancellationToken),
+            await db.DownloadQueue.Where(d => d.DownloadClientId == clientId).Select(d => d.DownloadId).ToListAsync(cancellationToken),
             StringComparer.OrdinalIgnoreCase);
 
         // Include every pending status to prevent repeated detection.
         var pendingDownloadIds = new HashSet<string>(
             await db.PendingImports
+                .Where(pi => pi.DownloadClientId == clientId)
                 .Select(pi => pi.DownloadId)
                 .ToListAsync(cancellationToken),
             StringComparer.OrdinalIgnoreCase);
@@ -1553,11 +1607,15 @@ public class EnhancedDownloadMonitorService : BackgroundService
         var grabsByHash = new Dictionary<string, GrabHistory>(StringComparer.OrdinalIgnoreCase);
         foreach (var grab in await db.GrabHistory
                      .AsNoTracking()
-                     .Where(g => g.DownloadId != null)
+                     .Where(g => g.DownloadId != null && (g.DownloadClientId == clientId ||
+                         g.DownloadClientId == null && g.TorrentInfoHash != null))
                      .OrderBy(g => g.GrabbedAt)
                      .ToListAsync(cancellationToken))
         {
-            grabsByDownloadId[grab.DownloadId!] = grab; // later grabs win
+            // Old grabs may lack a client. Their content hash is usable, but
+            // their unscoped job ID must not claim a different client's job.
+            if (grab.DownloadClientId == clientId)
+                grabsByDownloadId[grab.DownloadId!] = grab; // later grabs win
             if (!string.IsNullOrEmpty(grab.TorrentInfoHash))
             {
                 grabsByHash[grab.TorrentInfoHash] = grab;
@@ -1570,10 +1628,10 @@ public class EnhancedDownloadMonitorService : BackgroundService
         // misses the duplicate. The torrent info hash stays stable.
         var liveHashes = new HashSet<string>(
             (await db.DownloadQueue
-                .Where(d => d.TorrentInfoHash != null)
+                .Where(d => d.DownloadClientId == clientId && d.TorrentInfoHash != null)
                 .Select(d => d.TorrentInfoHash!)
                 .Concat(db.PendingImports
-                    .Where(pi => pi.TorrentInfoHash != null)
+                    .Where(pi => pi.DownloadClientId == clientId && pi.TorrentInfoHash != null)
                     .Select(pi => pi.TorrentInfoHash!))
                 .ToListAsync(cancellationToken))
             .Select(h => h.ToLowerInvariant()),
@@ -1581,13 +1639,13 @@ public class EnhancedDownloadMonitorService : BackgroundService
 
         var knownHashes = new HashSet<string>(
             (await db.DownloadQueue
-                .Where(d => d.TorrentInfoHash != null)
+                .Where(d => d.DownloadClientId == clientId && d.TorrentInfoHash != null)
                 .Select(d => d.TorrentInfoHash!)
                 .Concat(db.PendingImports
-                    .Where(pi => pi.TorrentInfoHash != null)
+                    .Where(pi => pi.DownloadClientId == clientId && pi.TorrentInfoHash != null)
                     .Select(pi => pi.TorrentInfoHash!))
                 .Concat(db.GrabHistory
-                    .Where(g => g.TorrentInfoHash != null)
+                    .Where(g => (g.DownloadClientId == clientId || g.DownloadClientId == null) && g.TorrentInfoHash != null)
                     .Select(g => g.TorrentInfoHash!))
                 .ToListAsync(cancellationToken))
             .Select(h => h.ToLowerInvariant()),
@@ -1653,7 +1711,7 @@ public class EnhancedDownloadMonitorService : BackgroundService
             LibraryScanResult scan;
             if (File.Exists(localPath))
             {
-                scan = await libraryImport.ScanFileAsync(localPath);
+                scan = await libraryImport.ScanFileAsync(localPath, ScanOptions.DownloadFolder);
             }
             else if (Directory.Exists(localPath))
             {
@@ -1669,7 +1727,8 @@ public class EnhancedDownloadMonitorService : BackgroundService
                         return null;
                     }
                 }
-                scan = await libraryImport.ScanFolderAsync(localPath, includeSubfolders: true);
+                scan = await libraryImport.ScanFolderAsync(
+                    localPath, includeSubfolders: true, options: ScanOptions.DownloadFolder);
             }
             else return null;
             return scan.MatchedFiles.OrderByDescending(f => f.MatchConfidence ?? 0).FirstOrDefault();

@@ -304,6 +304,9 @@ namespace Sportarr.Api.Migrations
                     b.Property<string>("MappingSignals")
                         .HasColumnType("TEXT");
 
+                    b.Property<bool>("PreferredSetByUser")
+                        .HasColumnType("INTEGER");
+
                     b.Property<int>("Priority")
                         .HasColumnType("INTEGER");
 
@@ -618,6 +621,9 @@ namespace Sportarr.Api.Migrations
                         .HasColumnType("TEXT");
 
                     b.Property<int>("PostImportMode")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("PreserveOnReplacement")
                         .HasColumnType("INTEGER");
 
                     b.Property<int>("Priority")
@@ -971,6 +977,9 @@ namespace Sportarr.Api.Migrations
 
                     b.Property<int>("Method")
                         .HasColumnType("INTEGER");
+
+                    b.Property<DateTime?>("OriginalScheduledEnd")
+                        .HasColumnType("TEXT");
 
                     b.Property<string>("OutputPath")
                         .HasMaxLength(1000)
@@ -1395,6 +1404,9 @@ namespace Sportarr.Api.Migrations
                     b.Property<DateTime?>("LastVerified")
                         .HasColumnType("TEXT");
 
+                    b.Property<DateTime?>("MediaProbedAt")
+                        .HasColumnType("TEXT");
+
                     b.Property<DateTime?>("MissingSince")
                         .HasColumnType("TEXT");
 
@@ -1406,6 +1418,9 @@ namespace Sportarr.Api.Migrations
                         .HasColumnType("TEXT");
 
                     b.Property<int?>("PartNumber")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("PartUnmonitoredByScan")
                         .HasColumnType("INTEGER");
 
                     b.Property<string>("Quality")
@@ -1566,6 +1581,9 @@ namespace Sportarr.Api.Migrations
                         .HasMaxLength(50)
                         .HasColumnType("TEXT");
 
+                    b.Property<bool>("CrowdHintShown")
+                        .HasColumnType("INTEGER");
+
                     b.Property<int>("CustomFormatScore")
                         .HasColumnType("INTEGER");
 
@@ -1588,12 +1606,18 @@ namespace Sportarr.Api.Migrations
                     b.Property<bool>("FileExists")
                         .HasColumnType("INTEGER");
 
+                    b.Property<int>("GrabSource")
+                        .HasColumnType("INTEGER");
+
                     b.Property<DateTime>("GrabbedAt")
                         .HasColumnType("TEXT");
 
                     b.Property<string>("Guid")
                         .IsRequired()
                         .HasColumnType("TEXT");
+
+                    b.Property<bool>("IdentityRejectedAtGrab")
+                        .HasColumnType("INTEGER");
 
                     b.Property<DateTime?>("ImportedAt")
                         .HasColumnType("TEXT");
@@ -1608,6 +1632,9 @@ namespace Sportarr.Api.Migrations
 
                     b.Property<DateTime?>("LastRegrabAttempt")
                         .HasColumnType("TEXT");
+
+                    b.Property<int?>("MatchScoreAtGrab")
+                        .HasColumnType("INTEGER");
 
                     b.Property<string>("PartName")
                         .HasMaxLength(100)
@@ -2346,6 +2373,9 @@ namespace Sportarr.Api.Migrations
                         .HasColumnType("TEXT");
 
                     b.Property<string>("SessionTypeQualityProfiles")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("SessionTypeRetentionDays")
                         .HasColumnType("TEXT");
 
                     b.Property<int>("SpecialEventsMonitorType")

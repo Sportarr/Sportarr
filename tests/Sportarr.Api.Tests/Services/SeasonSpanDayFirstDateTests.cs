@@ -59,6 +59,70 @@ public class SeasonSpanDayFirstDateTests
     }
 
     [Fact]
+    public void Parse_DayFirstDateRangeBesideSeasonSpan_KeepsTheSpan()
+    {
+        var result = _parser.Parse("MotoGP 2026-2027 01.01.2026-03.01.2026");
+
+        result.EventDate.Should().Be(new DateTime(2026, 1, 3));
+        result.EventYear.Should().Be(2026);
+        result.SeasonYearEnd.Should().Be(2027);
+    }
+
+    [Fact]
+    public void Parse_RangeOutsideSeasonSpan_KeepsTheSpan()
+    {
+        var result = _parser.Parse("MotoGP 2026-2027 [20.10.2024-22.10.2024]");
+
+        result.EventDate.Should().BeNull();
+        result.EventYear.Should().Be(2026);
+        result.SeasonYearEnd.Should().Be(2027);
+    }
+
+    [Fact]
+    public void Parse_RangeBesideSpuriousSpanMatch_AppliesTheRealSpan()
+    {
+        var result = _parser.Parse("MotoGP 18.11.2026-21.11.2026 2026-2027");
+
+        result.EventDate.Should().Be(new DateTime(2026, 11, 21));
+        result.EventYear.Should().Be(2026);
+        result.SeasonYearEnd.Should().Be(2027);
+    }
+
+    [Fact]
+    public void Parse_NBAExplicitDateOutsideRange_KeepsTheBasePath()
+    {
+        // Non-motorsport releases keep the previous first-match behavior:
+        // the bogus span inside the range fires first and the explicit date
+        // stays in the title without dating the release.
+        var result = _parser.Parse("NBA 20.10.2026 [18.11.2026-21.11.2026]");
+
+        result.EventDate.Should().BeNull();
+        result.EventYear.Should().Be(2026);
+    }
+
+    [Fact]
+    public void Parse_NBARange_FallsBackToTheFirstRangeDay()
+    {
+        // Non-motorsport releases keep the previous fall-back dating instead
+        // of the range-end date.
+        var result = _parser.Parse("NBA 2026 [28.11.2026-30.11.2026] Knicks vs Sixers");
+
+        result.EventDate.Should().Be(new DateTime(2026, 11, 28));
+    }
+
+    [Fact]
+    public void Parse_NBARange_IsNotReadAsTheEventDate()
+    {
+        // A non-motorsport release keeps the fall-back dating instead of the
+        // range-end date, so an event on the first day of the range is not
+        // rejected for a range-end mismatch.
+        var result = _parser.Parse("NBA 2026 [18.11.2026-21.11.2026]");
+
+        result.EventDate.Should().BeNull();
+        result.EventYear.Should().Be(2026);
+    }
+
+    [Fact]
     public void Parse_DayFirstDateOutsideSeasonYears_IsIgnored()
     {
         _parser.Parse("NBA 2026-2027 / RS / 20.10.2024 / Philadelphia 76ers @ New York Knicks").EventDate

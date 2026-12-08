@@ -39,7 +39,9 @@ internal sealed class PartIdentityIntegrationHarness : IAsyncDisposable
 
     public static async Task<PartIdentityIntegrationHarness> CreateAsync(bool rename = true, bool multipart = true,
         string title = "UFC 9999", string sport = "Fighting", string leagueName = "UFC", bool relational = false,
-        bool writeMetadata = false, string? mediaRoot = null)
+        bool writeMetadata = false, string? mediaRoot = null,
+        Microsoft.EntityFrameworkCore.Diagnostics.IInterceptor[]? interceptors = null,
+        Action<IServiceCollection>? configureServices = null)
     {
         if (mediaRoot != null && Path.GetFullPath(mediaRoot) != "/data/e2e-lib" &&
             !Path.GetFullPath(mediaRoot).StartsWith("/data/e2e-lib/", StringComparison.Ordinal))
@@ -56,6 +58,7 @@ internal sealed class PartIdentityIntegrationHarness : IAsyncDisposable
         {
             if (relational) options.UseSqlite("Data Source=" + Path.Combine(directory, "fixture.db") + ";Pooling=False");
             else options.UseInMemoryDatabase(directory);
+            if (interceptors != null) options.AddInterceptors(interceptors);
         }
         services.AddDbContextFactory<SportarrDbContext>(ConfigureDatabase);
         // One context keeps the endpoint and assertions on the same tracked rows.
@@ -85,8 +88,12 @@ internal sealed class PartIdentityIntegrationHarness : IAsyncDisposable
             typeof(CustomFormatMatchCache), typeof(ReleaseEvaluator), typeof(EpisodeNumberResolver), typeof(PackImportService), typeof(FileImportService), typeof(LibraryImportService),
             typeof(EventQueryService), typeof(DelayProfileService), typeof(ReleaseMatchingService), typeof(ReleaseCacheService),
             typeof(ReleaseMatchScorer), typeof(SearchResultCache), typeof(ReleaseProfileService), typeof(QualityDetectionService),
-            typeof(IndexerStatusService), typeof(IndexerSearchService), typeof(AutomaticSearchService)
+            typeof(IndexerStatusService), typeof(IndexerSearchService), typeof(AutomaticSearchService),
+            typeof(ReleaseVerdictService), typeof(ReleaseChoiceReporter), typeof(EpgSchedulingService)
         }) services.AddSingleton(type);
+        services.AddSingleton<INotificationService>(sp => sp.GetRequiredService<NotificationService>());
+        // A later registration replaces a default above.
+        configureServices?.Invoke(services);
         var app = builder.Build();
         app.MapManualEventSearchEndpoints();
         app.MapEventSearchAndGrabEndpoints();
@@ -137,23 +144,35 @@ internal sealed class PartIdentityIntegrationHarness : IAsyncDisposable
         PublishDate = new DateTime(2020, 9, 2, 0, 0, 0, DateTimeKind.Utc), Seeders = 20
     };
 
-    public async Task GrabAsync(ReleaseSearchResult release)
+    public async Task SetAcceptAnyMonitoredPart(bool on)
+    {
+        var configService = Services.GetRequiredService<ConfigService>();
+        var config = await configService.GetConfigAsync();
+        config.AcceptAnyMonitoredPart = on;
+        await configService.SaveConfigAsync(config);
+    }
+
+    public async Task GrabAsync(ReleaseSearchResult release, string? pickedFrom = null)
     {
         var payload = System.Text.Json.JsonSerializer.SerializeToNode(release)!.AsObject();
         payload["eventId"] = Event.Id;
+        if (pickedFrom != null) payload["pickedFrom"] = pickedFrom;
         using var response = await Client.PostAsJsonAsync("/api/release/grab", payload);
         var body = await response.Content.ReadAsStringAsync();
         Assert.True(response.IsSuccessStatusCode, body);
     }
 
-    public async Task<AutomaticSearchResult> AutomaticAsync(ReleaseSearchResult release, string? requestedPart = null, bool manual = false)
+    public Task<AutomaticSearchResult> AutomaticAsync(ReleaseSearchResult release, string? requestedPart = null, bool manual = false) =>
+        AutomaticAsync(new[] { release }, requestedPart, manual);
+
+    public async Task<AutomaticSearchResult> AutomaticAsync(IReadOnlyCollection<ReleaseSearchResult> releases, string? requestedPart = null, bool manual = false)
     {
         var queries = Services.GetRequiredService<EventQueryService>().BuildEventQueries(Event, requestedPart, Event.League?.SearchQueryTemplate);
         var search = Services.GetRequiredService<IndexerSearchService>();
         var fingerprint = await search.GetSearchSourceFingerprintAsync(manual, Event.League?.Tags);
         var key = SearchResultCache.RequestKey(queries, Event.League?.Tags ?? new List<int>(),
             100, true, Sportarr.Api.Helpers.SportarrIdToken.Normalize(Event.ExternalId), fingerprint);
-        Services.GetRequiredService<SearchResultCache>().Store(key, new[] { release });
+        Services.GetRequiredService<SearchResultCache>().Store(key, releases);
         return await Services.GetRequiredService<AutomaticSearchService>().SearchAndDownloadEventAsync(Event.Id, null, requestedPart, manual);
     }
 
@@ -186,10 +205,24 @@ internal sealed class PartIdentityIntegrationHarness : IAsyncDisposable
         public string? CompletedDownloadId { get; set; }
         public string? CompletedDownloadPath { get; set; }
         public string? RssResponse { get; set; }
+        public IEnumerable<ReleaseSearchResult>? SearchResults { get; set; }
         public System.Collections.Concurrent.ConcurrentQueue<Uri> SourceRequests { get; } = new();
         public List<string> UnexpectedRequests { get; } = new();
+        public System.Collections.Concurrent.ConcurrentQueue<string> ReleaseChoiceBodies { get; } = new();
         public HttpClient CreateClient(string name) => new(this, false);
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var uri = request.RequestUri!;
+            if (uri.Host == "sportarr.net" && uri.AbsolutePath == "/api/metadata/suggestions/release-choices")
+            {
+                ReleaseChoiceBodies.Enqueue(await request.Content!.ReadAsStringAsync(cancellationToken));
+                return new HttpResponseMessage(HttpStatusCode.OK) {
+                    Content = new StringContent("{\"accepted\":1}", Encoding.UTF8, "application/json") };
+            }
+            return await SendOtherAsync(request);
+        }
+
+        private Task<HttpResponseMessage> SendOtherAsync(HttpRequestMessage request)
         {
             var uri = request.RequestUri!;
             if (uri.Host == "sportarr.net" &&
@@ -197,6 +230,21 @@ internal sealed class PartIdentityIntegrationHarness : IAsyncDisposable
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {
                     Content = new StringContent("{\"episode_number\":1,\"episode_number_authoritative\":true}", Encoding.UTF8, "application/json") });
             if (uri.Host == "part-source.invalid") SourceRequests.Enqueue(uri);
+            if (uri.Host == "part-source.invalid" && SearchResults != null && uri.Query.Contains("t=search"))
+            {
+                var items = SearchResults.Select(r => new System.Xml.Linq.XElement("item",
+                    new System.Xml.Linq.XElement("title", r.Title),
+                    new System.Xml.Linq.XElement("guid", r.Guid ?? ""),
+                    new System.Xml.Linq.XElement("enclosure",
+                        new System.Xml.Linq.XAttribute("url", r.DownloadUrl),
+                        new System.Xml.Linq.XAttribute("length", r.Size),
+                        new System.Xml.Linq.XAttribute("type", "application/x-nzb")),
+                    new System.Xml.Linq.XElement("pubDate", r.PublishDate.ToString("R"))));
+                var doc = new System.Xml.Linq.XDocument(new System.Xml.Linq.XElement("rss",
+                    new System.Xml.Linq.XElement("channel", items)));
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {
+                    Content = new StringContent(doc.ToString(), Encoding.UTF8, "application/rss+xml") });
+            }
             if (uri.Host == "part-source.invalid" && uri.AbsolutePath == "/api" && RssResponse != null)
             {
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {

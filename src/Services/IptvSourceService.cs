@@ -1,3 +1,4 @@
+using System.Net;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Sportarr.Api.Data;
@@ -229,6 +230,12 @@ public class IptvSourceService
     // One sync per source at a time. Two syncs that overlap both see no
     // existing rows and both insert every channel.
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, SemaphoreSlim> SyncGates = new();
+
+    /// <summary>
+    /// True while a playlist sync for this source runs.
+    /// </summary>
+    public static bool IsSyncRunning(int sourceId) =>
+        SyncGates.TryGetValue(sourceId, out var gate) && gate.CurrentCount == 0;
 
     public async Task<int> SyncChannelsAsync(int sourceId)
     {
@@ -746,6 +753,17 @@ public class IptvSourceService
 
             return (false, "Connection timed out");
         }
+        catch (Exception ex) when (FindSsrfRefusal(ex) is { } refusal)
+        {
+            // Point the user at the setting that allows a LAN stream source.
+            var error = SsrfRefusalMessage(refusal);
+            channel.Status = IptvChannelStatus.Error;
+            channel.LastChecked = DateTime.UtcNow;
+            channel.LastError = error;
+            await _db.SaveChangesAsync();
+
+            return (false, error);
+        }
         catch (Exception ex)
         {
             channel.Status = IptvChannelStatus.Error;
@@ -755,6 +773,28 @@ public class IptvSourceService
 
             return (false, ex.Message);
         }
+    }
+
+    private static string SsrfRefusalMessage(SsrfRefusedException refusal)
+    {
+        if (IPAddress.TryParse(refusal.Host, out _))
+            return $"Refused to connect to {refusal.Host} because it is a private network address. To allow it, add it to Trusted Stream Networks under IPTV settings > Recording > Advanced.";
+
+        var ips = string.Join(", ", refusal.ResolvedAddresses.Select(a => a.ToString()));
+        if (ips.Length == 0)
+            return $"Refused to connect to {refusal.Host} because it resolves to no public address. To allow it, add the address it resolves to to Trusted Stream Networks under IPTV settings > Recording > Advanced.";
+
+        return $"Refused to connect to {refusal.Host} ({ips}) because it resolves to a private network address. To allow it, add {ips} to Trusted Stream Networks under IPTV settings > Recording > Advanced.";
+    }
+
+    private static SsrfRefusedException? FindSsrfRefusal(Exception ex)
+    {
+        for (var current = ex; current != null; current = current.InnerException)
+        {
+            if (current is SsrfRefusedException refusal)
+                return refusal;
+        }
+        return null;
     }
 
     /// <summary>
@@ -789,12 +829,48 @@ public class IptvSourceService
             .Where(m => m.ChannelId == request.ChannelId)
             .ToListAsync();
 
-        // The form lists mapped leagues only, so an exclusion is never in the
-        // request. Keep it unless the user maps that league again.
-        _db.ChannelLeagueMappings.RemoveRange(existingMappings
-            .Where(m => !m.IsExcluded || request.LeagueIds.Contains(m.LeagueId)));
+        // The form sends the preferred league every time it saves. Only a new
+        // choice is the user's. A resave keeps an automatic pick automatic,
+        // and a pick the user made stays the user's.
+        var oldPreferredRow = request.PreferredLeagueId is int chosenLeagueId
+            ? existingMappings.FirstOrDefault(m => m.LeagueId == chosenLeagueId)
+            : null;
+        var preferredSetByUser = oldPreferredRow == null
+            || !oldPreferredRow.IsPreferred
+            || oldPreferredRow.PreferredSetByUser;
 
-        // Add new mappings. IsManual makes the admin's decision durable:
+        // Replace the rows for the leagues in the request.
+        _db.ChannelLeagueMappings.RemoveRange(existingMappings
+            .Where(m => request.LeagueIds.Contains(m.LeagueId)));
+
+        // The form lists mapped leagues only, so an exclusion is never in the
+        // request. Keep it.
+        var unticked = existingMappings
+            .Where(m => !m.IsExcluded && !request.LeagueIds.Contains(m.LeagueId))
+            .ToList();
+        if (request.LoadedLeagueIds == null)
+        {
+            // An older client does not say what it showed. Delete the rows, as
+            // before. An exclusion here could block a league the user never saw.
+            _db.ChannelLeagueMappings.RemoveRange(unticked);
+        }
+        else
+        {
+            // An unticked league that the form showed becomes an exclusion, the
+            // same as Unmap. A deleted row came back on the next sweep. A row
+            // the auto-mapper added while the form was open was never shown,
+            // so it stays as it is.
+            foreach (var row in unticked.Where(m => request.LoadedLeagueIds.Contains(m.LeagueId)))
+            {
+                row.IsManual = true;
+                row.IsPreferred = false;
+                row.PreferredSetByUser = false;
+                row.Confidence = 0;
+                row.Priority = ChannelLeagueMapping.ExcludedPriority;
+            }
+        }
+
+        // Add new mappings. IsManual makes the user's decision durable:
         // the auto-mapper drops non-manual rows it can't justify by score,
         // and a hand-picked channel usually has nothing in its name for the
         // scorer to justify - without the flag, the next auto-map run
@@ -804,6 +880,7 @@ public class IptvSourceService
             ChannelId = request.ChannelId,
             LeagueId = leagueId,
             IsPreferred = leagueId == request.PreferredLeagueId,
+            PreferredSetByUser = leagueId == request.PreferredLeagueId && preferredSetByUser,
             IsManual = true,
             Confidence = 100,
             Created = DateTime.UtcNow
@@ -819,6 +896,7 @@ public class IptvSourceService
             foreach (var mapping in previous)
             {
                 mapping.IsPreferred = false;
+                mapping.PreferredSetByUser = false;
             }
         }
 
@@ -846,9 +924,41 @@ public class IptvSourceService
     }
 
     /// <summary>
+    /// Get the channels excluded from a league, with their channel and source.
+    /// </summary>
+    public async Task<List<ChannelLeagueMapping>> GetLeagueExclusionsAsync(int leagueId)
+    {
+        return await _db.ChannelLeagueMappings
+            .AsNoTracking()
+            .Where(m => m.LeagueId == leagueId && m.Priority < 0)
+            .Include(m => m.Channel)
+            .ThenInclude(c => c!.Source)
+            .OrderBy(m => m.Channel!.Name)
+            .ToListAsync();
+    }
+
+    /// <summary>
+    /// Remove the exclusion of a channel from a league. Returns false when
+    /// the pair has no exclusion.
+    /// </summary>
+    public async Task<bool> RemoveLeagueExclusionAsync(int leagueId, int channelId)
+    {
+        var exclusion = await _db.ChannelLeagueMappings
+            .FirstOrDefaultAsync(m => m.LeagueId == leagueId && m.ChannelId == channelId && m.Priority < 0);
+        if (exclusion == null)
+            return false;
+
+        // Delete the row. Do not turn it back into a mapping. The channel is
+        // then unmapped, and the auto-mapper can map it again on evidence.
+        _db.ChannelLeagueMappings.Remove(exclusion);
+        await _db.SaveChangesAsync();
+        return true;
+    }
+
+    /// <summary>
     /// Get the preferred channel for a league
     /// </summary>
-    public async Task<IptvChannel?> GetPreferredChannelForLeagueAsync(int leagueId)
+    public async Task<IptvChannel?> GetPreferredChannelForLeagueAsync(int leagueId, IReadOnlySet<int>? excluded = null)
     {
         var mappings = await _db.ChannelLeagueMappings
             .Where(m => m.LeagueId == leagueId && m.Priority >= 0)
@@ -856,8 +966,11 @@ public class IptvSourceService
             .ThenInclude(c => c!.Source)
             .ToListAsync();
 
+        // An excluded channel, such as a slot named for another match, is
+        // passed over, so the next mapping gets its turn.
         return mappings
             .Where(m => m.Channel != null && m.Channel.IsEnabled && m.Channel.Source?.IsActive == true)
+            .Where(m => excluded?.Contains(m.ChannelId) != true)
             .OrderByDescending(m => ChannelHealth.Rank(m.Channel!.Status))
             .ThenByDescending(m => m.IsPreferred)
             .ThenByDescending(m => m.Priority)

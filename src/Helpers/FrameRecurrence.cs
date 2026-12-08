@@ -1,8 +1,8 @@
 namespace Sportarr.Api.Helpers;
 
 /// <summary>
-/// Tells a stream that plays the same short clip again and again apart from
-/// live footage. It uses one small fingerprint per keyframe.
+/// Tells a stream that plays the same clip again and again apart from live
+/// footage. It uses one small fingerprint per keyframe.
 ///
 /// Some IPTV providers keep a channel up after its source drops. They loop
 /// the last seconds they received. The output file keeps its normal growth,
@@ -33,6 +33,29 @@ public static class FrameRecurrence
     // picture differ by a few bits. Two keyframes of moving footage a few
     // seconds apart differ by more than a dozen bits.
     private const int SamePictureMaxDistance = 6;
+
+    // A match with a keyframe before the judged part must be this close. The
+    // judged part alone uses the wider distance above. The earlier
+    // keyframes only add repeats. Each of these repeats is 3 bits apart or
+    // less.
+    //
+    // Live footage can repeat itself at a steady cycle. Examples are an
+    // onboard camera on laps of steady length and a camera angle that comes
+    // back. In replays of 11 F1, MotoGP and Moto2 sessions, 211 matches lay
+    // more than three minutes back. Each verdict counted its matches once.
+    // None was exact, 21 were 1 or 2 bits apart, 10 were 3 bits apart, and
+    // 180 were 4 to 6 bits apart. So this distance keeps 31 of them. Nobody
+    // measured the closer matches with earlier keyframes. An early judged
+    // keyframe has those at a lag below three minutes.
+    //
+    // A loop that the provider encodes again at each pass is not exact. In
+    // FFmpeg tests on F1 race footage, two encodes of one source frame at a
+    // different quality or size were 3 bits apart or less at 95% of the
+    // moving keyframes. They were 2 bits apart or less at 90%. When one
+    // encode put its keyframes a frame later, 87% or more were 3 bits apart
+    // or less, but only 71% were 2 bits apart or less in one clip. The
+    // verdict needs 80%, so 2 bits can miss such a loop.
+    private const int EarlierSamePictureMaxDistance = 3;
     private const int MovedPictureMinDistance = 10;
 
     // Fewer moving keyframes than this are too little footage for a verdict.
@@ -66,16 +89,33 @@ public static class FrameRecurrence
 
     // When the keyframe interval does not divide the clip length, the period
     // changes by one keyframe from pass to pass. The band allows for that.
-    // The band grows with the period, so that it stays near a tenth of it.
+    // The band grows with the period, so that it stays near a tenth of it,
+    // up to two keyframes.
     // Periods of three and four keyframes get no band. A band of one keyframe
     // there accepts lags that differ by a third, and a fast studio edit fills
     // that band by chance.
     private const int PeriodsPerToleranceStep = 10;
 
+    // The band never grows past this many keyframes. A pass of a loop
+    // changes by a keyframe or two at most, whatever its length. A wider
+    // band at a long lag accepts repeats that come back at no steady
+    // period.
+    private const int MaxTolerance = 2;
+
     // This is the share of moving keyframes that must repeat at the period.
-    // Synthetic loops of a 13-second race clip scored 0.93 and 0.95. Across
-    // 40 recordings of races, fight nights and studio talk shows, no
-    // three-minute window scored above 0.53.
+    // In the contributor's replays, loops of race clips from 13 seconds to
+    // six minutes scored 0.99 and up. Each loop was encoded in one pass. They
+    // were judged over three minutes with ten minutes to find repeats in.
+    // Across 41 recordings of races, fight nights and studio talk shows, no
+    // window of live footage scored above 0.52. One window scored 0.67.
+    // There a provider repeated twenty seconds just before its stream
+    // dropped. A later replay of 11 F1, MotoGP and Moto2 sessions limited
+    // the matches more than three minutes back to 2 bits. Its highest live
+    // window was 0.37, and every loop was still flagged at the same time.
+    //
+    // These scores come from earlier verdicts. They had no distinct-pictures
+    // rule, no frozen rule and no cap on the period band. Nobody has
+    // replayed the recordings with the current verdict.
     private const double LoopedShare = 0.8;
 
     /// <summary>
@@ -115,18 +155,33 @@ public static class FrameRecurrence
     }
 
     /// <summary>
-    /// True when the keyframes, oldest first, look like a short clip that
-    /// plays again and again.
+    /// True when the keyframes, oldest first, look like a clip that plays
+    /// again and again. All keyframes are judged.
     /// </summary>
-    public static bool LooksLooped(IReadOnlyList<ulong> keyframes) => LooksLooped(keyframes, null);
+    public static bool LooksLooped(IReadOnlyList<ulong> keyframes) => LooksLooped(keyframes, 0, null);
 
     /// <summary>
-    /// True when the keyframes, oldest first, look like a short clip that
-    /// plays again and again. <paramref name="gapsBefore"/> holds the indexes
-    /// of keyframes that follow footage that was not sampled. The verdict
-    /// does not compare keyframes across a gap.
+    /// The verdict over the <paramref name="recent"/> keyframes. The
+    /// <paramref name="earlier"/> keyframes come right before them. Both are
+    /// oldest first.
     /// </summary>
-    public static bool LooksLooped(IReadOnlyList<ulong> keyframes, IReadOnlySet<int>? gapsBefore)
+    public static bool LooksLooped(IReadOnlyList<ulong> earlier, IReadOnlyList<ulong> recent) =>
+        LooksLooped(earlier.Concat(recent).ToList(), earlier.Count, null);
+
+    /// <summary>
+    /// True when the keyframes from <paramref name="judgedFrom"/> on look like
+    /// a clip that plays again and again.
+    ///
+    /// Only those keyframes are judged. All counts and shares come from them.
+    /// A keyframe before <paramref name="judgedFrom"/> can only be the picture
+    /// that a judged keyframe repeats. So a clip longer than the judged part
+    /// is caught when its previous pass is in the earlier keyframes.
+    ///
+    /// <paramref name="gapsBefore"/> holds the indexes of keyframes that
+    /// follow footage that was not sampled. The verdict does not compare
+    /// keyframes across a gap.
+    /// </summary>
+    public static bool LooksLooped(IReadOnlyList<ulong> keyframes, int judgedFrom, IReadOnlySet<int>? gapsBefore)
     {
         var moving = 0;
         var frozen = 0;
@@ -135,11 +190,16 @@ public static class FrameRecurrence
         var segmentStart = 0;
         for (var i = 1; i < keyframes.Count; i++)
         {
-            if (gapsBefore != null && gapsBefore.Contains(i))
+            var afterGap = gapsBefore != null && gapsBefore.Contains(i);
+            if (afterGap)
+                segmentStart = i;
+            if (i < judgedFrom)
+                continue;
+
+            if (afterGap)
             {
                 // Count this keyframe as moving with no repeat. That can only
                 // lower the score, so a gap never helps a false verdict.
-                segmentStart = i;
                 moving++;
                 continue;
             }
@@ -152,7 +212,7 @@ public static class FrameRecurrence
                 continue;
 
             moving++;
-            if (LagToPreviousMatch(keyframes, i, segmentStart) is int lag)
+            if (LagToPreviousMatch(keyframes, i, segmentStart, judgedFrom) is int lag)
                 repeats.Add((i, lag));
         }
 
@@ -175,21 +235,26 @@ public static class FrameRecurrence
         return false;
     }
 
-    /// <summary>How many keyframes back the nearest near-match of this one is.</summary>
-    private static int? LagToPreviousMatch(IReadOnlyList<ulong> keyframes, int index, int segmentStart)
+    /// <summary>
+    /// How many keyframes back the nearest near-match of this one is. A
+    /// keyframe before <paramref name="judgedFrom"/> needs the stricter
+    /// distance.
+    /// </summary>
+    private static int? LagToPreviousMatch(IReadOnlyList<ulong> keyframes, int index, int segmentStart, int judgedFrom)
     {
         // The keyframe right before is never a match. The picture moved away
         // from it, so this keyframe counts at all.
         for (var j = index - 2; j >= segmentStart; j--)
         {
-            if (Distance(keyframes[index], keyframes[j]) <= SamePictureMaxDistance)
+            var maxDistance = j < judgedFrom ? EarlierSamePictureMaxDistance : SamePictureMaxDistance;
+            if (Distance(keyframes[index], keyframes[j]) <= maxDistance)
                 return index - j;
         }
         return null;
     }
 
     internal static int Tolerance(int period) =>
-        (period + PeriodsPerToleranceStep / 2) / PeriodsPerToleranceStep;
+        Math.Min(MaxTolerance, (period + PeriodsPerToleranceStep / 2) / PeriodsPerToleranceStep);
 
     /// <summary>
     /// True when the repeats show enough clearly different pictures. Each

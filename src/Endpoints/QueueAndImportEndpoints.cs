@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Sportarr.Api.Data;
 using Sportarr.Api.Helpers;
@@ -198,6 +199,7 @@ app.MapDelete("/api/queue/{id:int}", async (
     {
         404 => Results.NotFound(),
         400 => Results.BadRequest(result.ErrorMessage),
+        409 => Results.Conflict(new { error = result.ErrorMessage }),
         // The row went but the client would not confirm the deletion. Say so
         // rather than returning a bare success for a download still running.
         200 => Results.Ok(new { warning = result.ErrorMessage }),
@@ -224,7 +226,9 @@ app.MapPost("/api/queue/{id:int}/pause", async (int id, SportarrDbContext db, Do
         item.Status = DownloadStatus.Paused;
         item.LastUpdate = DateTime.UtcNow;
         await db.SaveChangesAsync();
-        return Results.Ok(item);
+        // The row holds its download client. Send only the id and the status,
+        // so the client password and API key stay on the server.
+        return Results.Ok(new { item.Id, item.Status });
     }
 
     return Results.StatusCode(500);
@@ -248,15 +252,20 @@ app.MapPost("/api/queue/{id:int}/resume", async (int id, SportarrDbContext db, D
         item.Status = DownloadStatus.Downloading;
         item.LastUpdate = DateTime.UtcNow;
         await db.SaveChangesAsync();
-        return Results.Ok(item);
+        // Only the id and the status. The row holds the client secrets.
+        return Results.Ok(new { item.Id, item.Status });
     }
 
     return Results.StatusCode(500);
 });
 
 // API: Queue Operations - Force Import
-app.MapPost("/api/queue/{id:int}/import", async (int id, SportarrDbContext db, FileImportService fileImportService, ILogger<Program> logger) =>
+app.MapPost("/api/queue/{id:int}/import", async (int id, SportarrDbContext db, FileImportService fileImportService, ILogger<Program> logger, [FromServices] DownloadOwnershipCoordinator coordinator) =>
 {
+    using var decision = await coordinator.WaitForExternalDecisionAsync(coordinator.UserActionWait);
+    if (decision == null)
+        return Results.Conflict(new { error = "A download is being processed. Try again when processing finishes." });
+
     var item = await db.DownloadQueue
         .Include(dq => dq.Event)
         .Include(dq => dq.DownloadClient)
@@ -283,7 +292,8 @@ app.MapPost("/api/queue/{id:int}/import", async (int id, SportarrDbContext db, F
             return Results.BadRequest(new { error = item.ErrorMessage ?? "Import was rejected" });
         }
 
-        return Results.Ok(item);
+        // Only the id and the status. The row holds the client secrets.
+        return Results.Ok(new { item.Id, item.Status });
     }
     catch (Exception ex)
     {
@@ -297,7 +307,7 @@ app.MapPost("/api/queue/{id:int}/import", async (int id, SportarrDbContext db, F
 app.MapManualQueueImportEndpoint();
 
 // API: Queue Operations - Retry Import (for failed imports)
-app.MapPost("/api/queue/{id:int}/retry", async (int id, SportarrDbContext db, FileImportService fileImportService, ILogger<Program> logger, IServiceProvider services, DownloadClientService downloadClientService) =>
+app.MapPost("/api/queue/{id:int}/retry", async (int id, SportarrDbContext db, FileImportService fileImportService, ILogger<Program> logger, IServiceProvider services, DownloadClientService downloadClientService, [FromServices] DownloadOwnershipCoordinator coordinator) =>
 {
     var item = await db.DownloadQueue
         .Include(dq => dq.Event)
@@ -305,6 +315,12 @@ app.MapPost("/api/queue/{id:int}/retry", async (int id, SportarrDbContext db, Fi
         .FirstOrDefaultAsync(dq => dq.Id == id);
 
     if (item is null) return Results.NotFound(new { error = "Queue item not found" });
+
+    using var decision = await coordinator.WaitForExternalDecisionAsync(coordinator.UserActionWait);
+    if (decision == null)
+        return Results.Conflict(new { error = "A download is being processed. Try again when processing finishes." });
+    await db.Entry(item).ReloadAsync();
+    if (db.Entry(item).State == EntityState.Detached) return Results.NotFound();
 
     var heldPackMember = PackImportBoundary.IsHeld(item);
     if (item.Status != DownloadStatus.Failed && !heldPackMember)
@@ -362,6 +378,32 @@ app.MapPost("/api/queue/{id:int}/retry", async (int id, SportarrDbContext db, Fi
 });
 
 // API: Pending Imports (Manual Import for External Downloads)
+app.MapGet("/api/queue/ignored", async (SportarrDbContext db) => Results.Ok(
+    await db.PendingImports.AsNoTracking()
+        .Where(p => p.Status == PendingImportStatus.Ignored)
+        .OrderByDescending(p => p.ResolvedAt)
+        .Select(p => new { p.Id, p.Title, ClientName = p.DownloadClient == null ? null : p.DownloadClient.Name, IgnoredAt = p.ResolvedAt })
+        .ToListAsync()));
+
+app.MapPost("/api/queue/ignored/clear", async (QueueRemovalService service) =>
+{
+    var result = await service.ResumeIgnoredAsync();
+    return result.StatusCode == 409
+        ? Results.Conflict(new { error = result.ErrorMessage })
+        : Results.NoContent();
+});
+
+app.MapPost("/api/queue/ignored/{id:int}/resume", async (int id, QueueRemovalService service) =>
+{
+    var result = await service.ResumeIgnoredAsync(id);
+    return result.StatusCode switch
+    {
+        404 => Results.NotFound(),
+        409 => Results.Conflict(new { error = result.ErrorMessage }),
+        _ => Results.NoContent()
+    };
+});
+
 app.MapGet("/api/pending-imports", async (SportarrDbContext db, ConfigService configService) =>
 {
     var config = await configService.GetConfigAsync();
@@ -409,19 +451,28 @@ app.MapGet("/api/pending-imports/{id:int}/matches", async (
 app.MapPut("/api/pending-imports/{id:int}/suggestion", async (
     int id,
     UpdateSuggestionRequest request,
-    SportarrDbContext db) =>
+    SportarrDbContext db,
+    ConfigService configService) =>
 {
     // Update the suggested event/part for a pending import
     var import = await db.PendingImports.FindAsync(id);
     if (import is null) return Results.NotFound();
+    if (import.Status == PendingImportStatus.Ignored)
+        return Results.Conflict(new { error = "Unignore this download before changing it." });
 
-    import.SuggestedEventId = request.EventId;
-    import.SuggestedPart = request.Part;
-    // User manually selected = higher confidence
-    import.SuggestionConfidence = 100;
+    // A new event marks the row as the user's choice. The accept endpoint
+    // reads that mark. A change of part alone keeps the confidence.
+    FileMatchSuggestionCollector.ApplyUserEdit(import, request.EventId, request.Part);
 
     await db.SaveChangesAsync();
-    return Results.Ok(import);
+    var config = await configService.GetConfigAsync();
+    var saved = await db.PendingImports
+        .AsNoTracking()
+        .Include(pi => pi.DownloadClient)
+        .Include(pi => pi.SuggestedEvent)
+            .ThenInclude(e => e!.League)
+        .FirstAsync(pi => pi.Id == id);
+    return Results.Ok(PendingImportResponse.FromPendingImport(saved, config.EnableMultiPartEpisodes));
 });
 
 app.MapGet("/api/pending-imports/{id:int}/video-candidates", async (
@@ -449,8 +500,12 @@ app.MapPost("/api/pending-imports/{id:int}/accept", async (
     LibraryImportService libraryImportService,
     ConfigService configService,
     EventPartDetector partDetector,
-    CustomFormatService customFormatService) =>
+    CustomFormatService customFormatService,
+    [FromServices] DownloadOwnershipCoordinator coordinator) =>
 {
+    using var decision = await coordinator.WaitForExternalDecisionAsync(coordinator.UserActionWait);
+    if (decision == null)
+        return Results.Conflict(new { error = "A download is being processed. Try again when processing finishes." });
     // Accept a pending import and perform the actual import.
     // Body is optional: when present, may carry { metadataOverrides: { quality, source,
     // codec, releaseGroup, originalTitle, languages, indexerFlags, partName, partNumber } }
@@ -503,6 +558,52 @@ app.MapPost("/api/pending-imports/{id:int}/accept", async (
     if (import is null) return Results.NotFound();
     if (import.SuggestedEventId is null)
         return Results.BadRequest(new { error = "No event selected for import" });
+    if (import.Status == PendingImportStatus.Ignored)
+        return Results.Conflict(new { error = "Resume processing this ignored download before importing it." });
+
+    var acceptConfig = await configService.GetConfigAsync();
+    // A move takes the sidecar away, so read its Sportarr id now. Skip
+    // the read when Send Anonymous Usage Data is off.
+    var preImportSidecarId = acceptConfig.SendAnonymousUsageData
+        ? libraryImportService.ReadSidecarSportarrId(import.FilePath)
+        : null;
+    // The source and the imported path of the file whose match this
+    // accept reports, if any.
+    string? matchSourcePath = null;
+    string? matchImportedPath = null;
+
+    IDisposable? dvrClaim = null;
+    if (import.DownloadId.StartsWith("dvr-", StringComparison.Ordinal))
+    {
+        // Recording retention can resolve the same choice. The gate makes one of them wait.
+        await DvrIndexerChoice.EnterGateAsync(req.HttpContext.RequestAborted);
+        try
+        {
+            var currentStatus = await db.PendingImports.AsNoTracking()
+                .Where(pending => pending.Id == id)
+                .Select(pending => (PendingImportStatus?)pending.Status)
+                .FirstOrDefaultAsync();
+            if (currentStatus == null)
+                return Results.NotFound();
+            // A second accept of a resolved row would reset it to Pending in the catch below.
+            if (currentStatus is PendingImportStatus.Completed or PendingImportStatus.Rejected)
+                return Results.Json(new { error = "This import is already resolved." }, statusCode: StatusCodes.Status410Gone);
+            dvrClaim = DvrIndexerChoice.TryStartImport(id);
+            if (dvrClaim == null)
+                return Results.Conflict(new { error = "This recording is being imported." });
+            import.Status = PendingImportStatus.Importing;
+            await db.SaveChangesAsync();
+        }
+        catch
+        {
+            dvrClaim?.Dispose();
+            throw;
+        }
+        finally
+        {
+            DvrIndexerChoice.Gate.Release();
+        }
+    }
 
     try
     {
@@ -559,7 +660,7 @@ app.MapPost("/api/pending-imports/{id:int}/accept", async (
                 if (pathOwner.EventId != evt.Id || pathOwner.PartNumber != storedPartNumber)
                     throw new InvalidOperationException("This file is already linked to another event or part.");
 
-                pathOwner.Exists = true;
+                pathOwner.MarkPresent();
                 pathOwner.LastVerified = DateTime.UtcNow;
                 pathOwner.Size = fileInfo.Length;
                 if (recording != null)
@@ -594,7 +695,7 @@ app.MapPost("/api/pending-imports/{id:int}/accept", async (
                 import.ResolvedAt = DateTime.UtcNow;
                 import.ErrorMessage = null;
                 await db.SaveChangesAsync();
-                return Results.Ok(import);
+                return Results.Ok(PendingImportResponse.FromPendingImport(import, acceptConfig.EnableMultiPartEpisodes));
             }
 
             var heldFiles = await db.EventFiles
@@ -636,7 +737,11 @@ app.MapPost("/api/pending-imports/{id:int}/accept", async (
                     ReleaseGroup = overrides?.ReleaseGroup,
                     OriginalTitle = overrides?.OriginalTitle,
                     Languages = overrides?.Languages,
-                    IndexerFlags = overrides?.IndexerFlags
+                    IndexerFlags = overrides?.IndexerFlags,
+                    // The user chose the event. A recording's event came from the DVR.
+                    ReportMatch = recording == null && preImportSidecarId == null
+                        && !FileMatchSuggestionCollector.CarriesIdToken(import.Title),
+                    SuggestedEventId = FileMatchSuggestionCollector.SuggestionBeforeUserChoice(import),
                 };
                 var replacement = await libraryImportService.ImportFilesAsync([request]);
                 if (replacement.Imported.Count != 1)
@@ -666,7 +771,7 @@ app.MapPost("/api/pending-imports/{id:int}/accept", async (
                 import.ResolvedAt = DateTime.UtcNow;
                 import.ErrorMessage = null;
                 await db.SaveChangesAsync();
-                return Results.Ok(import);
+                return Results.Ok(PendingImportResponse.FromPendingImport(import, acceptConfig.EnableMultiPartEpisodes));
             }
 
             // Extract release group from filename
@@ -706,6 +811,16 @@ app.MapPost("/api/pending-imports/{id:int}/accept", async (
                 Added = DateTime.UtcNow,
                 LastVerified = DateTime.UtcNow
             };
+            // Record the audio tracks of the file. The user's values below still win.
+            var mediaParser = req.HttpContext.RequestServices.GetService<MediaFileParser>();
+            if (mediaParser != null)
+            {
+                var parsedMedia = await mediaParser.ParseWithInspectionAsync(
+                    Path.GetFileName(import.FilePath), import.FilePath);
+                EventFileMediaInfo.Set(eventFile, parsedMedia);
+                if (recording != null && eventFile.AudioCodec == null)
+                    eventFile.AudioCodec = Sportarr.Api.Helpers.MediaInfoNames.AudioCodec(recording.AudioCodec);
+            }
             db.EventFiles.Add(eventFile);
             importedFile = eventFile;
             if (overrides != null)
@@ -747,6 +862,11 @@ app.MapPost("/api/pending-imports/{id:int}/accept", async (
                 recording.LastUpdated = DateTime.UtcNow;
                 recording.ErrorMessage = null;
             }
+            else
+            {
+                matchSourcePath = import.FilePath;
+                matchImportedPath = import.FilePath;
+            }
         }
         else
         {
@@ -767,6 +887,8 @@ app.MapPost("/api/pending-imports/{id:int}/accept", async (
             if (imported == null)
                 throw new InvalidOperationException(tempQueueItem.ErrorMessage ?? "The file was not imported.");
             importedHistory = imported;
+            matchSourcePath = imported.SourcePath;
+            matchImportedPath = imported.DestinationPath;
 
             importedFile = await db.EventFiles.SingleOrDefaultAsync(f =>
                 f.EventId == import.SuggestedEventId.Value && f.FilePath == imported.DestinationPath)
@@ -800,7 +922,13 @@ app.MapPost("/api/pending-imports/{id:int}/accept", async (
             await db.SaveChangesAsync();
         }
 
-        return Results.Ok(import);
+        if (matchSourcePath != null && matchImportedPath != null)
+        {
+            await libraryImportService.ReportAcceptedPendingImportAsync(
+                import, matchSourcePath, matchImportedPath, preImportSidecarId);
+        }
+
+        return Results.Ok(PendingImportResponse.FromPendingImport(import, acceptConfig.EnableMultiPartEpisodes));
     }
     catch (Exception ex)
     {
@@ -810,62 +938,74 @@ app.MapPost("/api/pending-imports/{id:int}/accept", async (
         await db.SaveChangesAsync();
         return Results.BadRequest(new { error = ex.Message });
     }
+    finally
+    {
+        // The claim ends with the import, also when it throws.
+        dvrClaim?.Dispose();
+    }
 });
 
 app.MapPost("/api/pending-imports/{id:int}/reject", async (
     int id,
+    HttpContext httpContext,
     SportarrDbContext db,
+    [FromServices] DownloadOwnershipCoordinator coordinator,
     IServiceScopeFactory scopeFactory,
     ILogger<Program> logger,
     ConfigService configService,
     bool search = false,
     bool? deleteFile = null) =>
 {
+    using var decision = await coordinator.WaitForExternalDecisionAsync(coordinator.UserActionWait);
+    if (decision == null)
+        return Results.Conflict(new { error = "A download is being processed. Try again when processing finishes." });
+
     // Reject a pending import (user doesn't want to import it). Hard-deletes the
     // PendingImport row and writes a Blocklist entry so the disk-scan and
     // external-download detectors won't re-discover it on the next poll.
     var import = await db.PendingImports.FindAsync(id);
     if (import is null) return Results.NotFound();
-
-    var isDvrChoice = import.DownloadId.StartsWith("dvr-", StringComparison.Ordinal);
-    if (isDvrChoice
-        && int.TryParse(import.DownloadId.AsSpan(4), out var dvrRecordingId))
-    {
-        var recording = await db.DvrRecordings.FirstOrDefaultAsync(r => r.Id == dvrRecordingId
-            && r.OutputPath == import.FilePath && r.Status == DvrRecordingStatus.Completed);
-        if (recording != null)
-        {
-            var downloadedFiles = await db.EventFiles.AsNoTracking().Where(file =>
-                file.EventId == recording.EventId && file.Exists && !file.IsIptvRecording)
-                .ToListAsync();
-            if (!downloadedFiles.Any(file =>
-                    string.Equals(SourcePrecedence.NormalizePart(file.PartName),
-                        SourcePrecedence.NormalizePart(recording.PartName), StringComparison.OrdinalIgnoreCase) &&
-                    File.Exists(file.FilePath)))
-                return Results.BadRequest(new { error = "The downloaded file is missing. Import the recording or restore the downloaded file first." });
-            recording.Status = DvrRecordingStatus.Ignored;
-            recording.LastUpdated = DateTime.UtcNow;
-        }
-    }
-
-    db.Blocklist.Add(new BlocklistItem
-    {
-        EventId = import.SuggestedEventId,
-        Title = import.Title,
-        TorrentInfoHash = import.TorrentInfoHash,
-        Protocol = import.Protocol,
-        Part = import.SuggestedPart,
-        FilePath = import.FilePath,
-        Reason = BlocklistReason.ManualBlock,
-        Message = "User rejected pending import",
-        BlockedAt = DateTime.UtcNow
-    });
+    // A resolved row can point at a file the library now holds. A blocklist row would block that file.
+    if (import.Status is PendingImportStatus.Completed or PendingImportStatus.Rejected)
+        return Results.Json(new { error = "This import is already resolved." }, statusCode: StatusCodes.Status410Gone);
+    if (import.Status == PendingImportStatus.Ignored)
+        return Results.Conflict(new { error = "Unignore this download before changing it." });
 
     var suggestedEventId = import.SuggestedEventId;
     var suggestedPart = import.SuggestedPart;
 
-    db.PendingImports.Remove(import);
-    await db.SaveChangesAsync();
+    var isDvrChoice = import.DownloadId.StartsWith("dvr-", StringComparison.Ordinal);
+    if (isDvrChoice)
+    {
+        // Recording retention resolves a choice with the same helper.
+        DvrIndexerChoice.Outcome outcome;
+        await DvrIndexerChoice.EnterGateAsync(httpContext.RequestAborted);
+        try
+        {
+            outcome = await DvrIndexerChoice.KeepDownloadAsync(db, import, blocklist: true);
+        }
+        finally
+        {
+            DvrIndexerChoice.Gate.Release();
+        }
+        switch (outcome)
+        {
+            case DvrIndexerChoice.Outcome.DownloadedFileMissing:
+                return Results.BadRequest(new { error = "The downloaded file is missing. Import the recording or restore the downloaded file first." });
+            case DvrIndexerChoice.Outcome.Busy:
+                return Results.Conflict(new { error = "This recording is being imported." });
+            case DvrIndexerChoice.Outcome.Gone:
+                return Results.NotFound();
+            case DvrIndexerChoice.Outcome.Closed:
+                return Results.Json(new { error = "This import is already resolved." }, statusCode: StatusCodes.Status410Gone);
+        }
+    }
+    else
+    {
+        db.Blocklist.Add(DvrIndexerChoice.RejectedImportBlock(import));
+        db.PendingImports.Remove(import);
+        await db.SaveChangesAsync();
+    }
 
     logger.LogInformation("[Pending Import] Rejected and blocklisted {Title} (path {FilePath}, hash {Hash})",
         import.Title, import.FilePath, import.TorrentInfoHash ?? "n/a");
@@ -885,15 +1025,22 @@ app.MapPost("/api/pending-imports/{id:int}/reject", async (
 app.MapDelete("/api/pending-imports/{id:int}", async (
     int id,
     SportarrDbContext db,
+    [FromServices] DownloadOwnershipCoordinator coordinator,
     ConfigService configService,
     ILogger<Program> logger,
     bool? deleteFile = null) =>
 {
+    using var decision = await coordinator.WaitForExternalDecisionAsync(coordinator.UserActionWait);
+    if (decision == null)
+        return Results.Conflict(new { error = "A download is being processed. Try again when processing finishes." });
+
     // Delete a pending import record. For a row the scan made from a file
     // on disk the file goes too, the way a download client removal takes
     // the download's files, unless the caller says deleteFile=false.
     var import = await db.PendingImports.FindAsync(id);
     if (import is null) return Results.NotFound();
+    if (import.Status == PendingImportStatus.Ignored)
+        return Results.Conflict(new { error = "Unignore this download before changing it." });
 
     if (import.DownloadId.StartsWith("dvr-", StringComparison.Ordinal))
         return Results.BadRequest(new { error = "Choose a file to keep for this recording." });
@@ -909,16 +1056,23 @@ app.MapDelete("/api/pending-imports/{id:int}", async (
 app.MapPost("/api/pending-imports/{id:int}/remove-from-client", async (
     int id,
     SportarrDbContext db,
+    [FromServices] DownloadOwnershipCoordinator coordinator,
     DownloadClientService downloadClientService,
     IServiceScopeFactory scopeFactory,
     ILogger<Program> logger,
     bool search = false) =>
 {
+    using var decision = await coordinator.WaitForExternalDecisionAsync(coordinator.UserActionWait);
+    if (decision == null)
+        return Results.Conflict(new { error = "A download is being processed. Try again when processing finishes." });
+
     var import = await db.PendingImports
         .Include(pi => pi.DownloadClient)
         .FirstOrDefaultAsync(pi => pi.Id == id);
 
     if (import is null) return Results.NotFound();
+    if (import.Status == PendingImportStatus.Ignored)
+        return Results.Conflict(new { error = "Unignore this download before changing it." });
 
     if (import.DownloadId.StartsWith("dvr-", StringComparison.Ordinal))
         return Results.BadRequest(new { error = "Choose a file to keep for this recording." });
@@ -1045,14 +1199,20 @@ app.MapPost("/api/pending-imports/{id:int}/import-pack", async (
     int id,
     SportarrDbContext db,
     PackImportService packImportService,
-    ILogger<Program> logger) =>
+    ILogger<Program> logger,
+    [FromServices] DownloadOwnershipCoordinator coordinator) =>
 {
+    using var decision = await coordinator.WaitForExternalDecisionAsync(coordinator.UserActionWait);
+    if (decision == null)
+        return Results.Conflict(new { error = "A download is being processed. Try again when processing finishes." });
     // Import all matching files from a pack-type pending import
     var import = await db.PendingImports
         .Include(pi => pi.DownloadClient)
         .FirstOrDefaultAsync(pi => pi.Id == id);
 
     if (import is null) return Results.NotFound();
+    if (import.Status == PendingImportStatus.Ignored)
+        return Results.Conflict(new { error = "Resume processing this ignored download before importing it." });
     if (!import.IsPack)
         return Results.BadRequest(new { error = "This is not a pack download. Use the regular accept endpoint." });
 
@@ -1136,6 +1296,8 @@ app.MapGet("/api/pending-imports/{id:int}/pack-matches", async (
 {
     var import = await db.PendingImports.FindAsync(id);
     if (import is null) return Results.NotFound();
+    if (import.Status == PendingImportStatus.Ignored)
+        return Results.Conflict(new { error = "Unignore this download before you scan it." });
     if (!import.IsPack)
         return Results.BadRequest(new { error = "This is not a pack download" });
 

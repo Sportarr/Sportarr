@@ -107,9 +107,132 @@ The source's retrieval timestamp records when data was fetched; it cannot
 guarantee that the provider's result is correct or that an IPTV stream has no delay.
 Choose a buffer that allows for your stream's delay and desired postgame coverage.
 
+### Motorsport series timing
+
+The livescore feed has no motorsport. For the series below, both guards ask
+another timing source instead. MotoGP, WorldSBK and British Superbikes use
+the series' own timing services. Formula 1 and IndyCar use ESPN's
+scoreboard, not a service of the series.
+
+| Series | Source |
+|---|---|
+| MotoGP, Moto2, Moto3 | motogp.com timing |
+| WorldSBK, WorldSSP, WorldSPB | worldsbk.com timing |
+| Formula 1, IndyCar | ESPN scoreboard |
+| British Superbikes | tsl-timing.com results |
+
+Sportarr matches the session that the event names, such as the race, the
+sprint or a qualifying session. It never uses a nearby session of another
+kind. While the session is live, Overtime Guard keeps the recording going in
+ten-minute steps, up to the extension cap. It does the same when the start
+time of the session has passed and the session has not begun yet.
+
+When the session is finished, Early Finish Guard stops the recording after
+the Post-Event Buffer. Two fetches about a minute apart must both show the
+finish first. The buffer counts from the finish time the source gives, or
+from when Sportarr first saw the finish. When Early Finish Guard is on and
+the session finished just before the scheduled end, Overtime Guard also
+keeps the buffer. When Early Finish Guard is off, the recording ends at its
+scheduled end or at the end of the last extension.
+
+A red flag can split a race into a stopped part and a restart. WorldSBK
+renames the stopped part, so a race counts as finished only when the part
+with the race name is over. MotoGP lists the restart as a new session, so
+Sportarr relies on that session appearing. To cover the time before it
+appears, a race, sprint or Superpole Race in these classes that stops well
+short of its usual length counts as live for 45 minutes. The length counts
+from when Sportarr saw the session go live, or else from its scheduled
+start. After that wait, its state is unknown and the normal schedule applies. It never counts as
+finished. For Formula 1 and IndyCar, the ESPN status decides. British
+Superbikes has no live status, so Overtime Guard cannot extend a race there.
+A race counts as finished once its result is published.
+
+A finish from before the recording started does not stop it. A recording
+scheduled to start more than 15 minutes after the session start shows a
+delayed broadcast, and the live finish does not stop it either. British
+Superbikes gives no session times, so the event time is used instead. An
+event with a date but no time skips this check. If the source gives no answer, the
+recording keeps its normal schedule.
+
+These sources are not public APIs. They are the services behind the series'
+own websites, and they can change without notice. To turn this off, clear
+**Use series timing for motorsport** in the same settings. DTM and other
+series are not covered.
+
+### Extend or finish a recording from a script
+
+Some sports have no livescore coverage, so the guards cannot act for them. A
+script with a better source can drive the same behavior through two API calls.
+Both take your API key, like the rest of the API.
+
+Each call acts on one recording id. Redundant copies of an event each need
+their own call. When a recording fails over to a fallback channel, the new
+recording gets a new id, and it also needs its own call.
+
+`POST /api/dvr/recordings/{id}/extend` moves the end of a scheduled or running
+recording later. `minutes` is a whole number from 1 to 240. A running capture
+keeps going to the new end. Extensions from this call and from Overtime Guard
+share one budget per recording. The budget counts from the end that the
+recording had before its first extension. It is the **Max Overtime Extension**
+setting, or six hours when that setting is 0. Sportarr stores that first end
+with the recording, so the budget stays in force after a restart and carries
+over to a fallback recording. When the budget has less room than you ask for,
+the call uses what is left. When nothing is left, the call returns 409. If you
+change the end of a scheduled recording yourself, the budget starts again from
+your new end.
+
+```bash
+curl -X POST "http://localhost:1867/api/dvr/recordings/42/extend" \
+  -H "X-Api-Key: YOUR_API_KEY" -H "Content-Type: application/json" \
+  -d '{"minutes": 20}'
+```
+
+`POST /api/dvr/recordings/{id}/finish` tells Sportarr that the event is over.
+`afterMinutes` is optional, from 0 to 60, and defaults to 0. A running
+recording stops after that delay, on the next scheduler pass, usually within a
+minute. It stops in the same way as with Early Finish Guard. It is completed and
+imported, and no fallback channel takes over. Overtime Guard does not extend it
+after this call. If the stream drops before the delay ends, the recording still
+counts as completed. For a recording that has not started, the call moves its
+end to now plus the delay. Its post padding still applies, so the `finishAt`
+in the response is that end plus the padding. A finish never moves an end
+later.
+
+```bash
+curl -X POST "http://localhost:1867/api/dvr/recordings/42/finish" \
+  -H "X-Api-Key: YOUR_API_KEY" -H "Content-Type: application/json" \
+  -d '{"afterMinutes": 10}'
+```
+
+Both calls return the new end and the extension used so far. An unknown id
+returns 404. A recording that is finished, failed, cancelled or importing
+returns 409. A scheduled catchup recording can change its end. A catchup
+download that is already running cannot, and returns 409. An extend call after
+a finish call cancels the finish.
+
+The existing `/stop` call stops a recording at once and also keeps it as
+completed. Use `/finish` when you want a delay, or when the stop must wait for
+the scheduler. `/cancel` on a running recording stops it and marks it
+cancelled, so it is not imported. Requests and their old and new end times are
+written to the log. A pending finish request resets when Sportarr restarts.
+
 Channel selection still uses your preferences, EPG matches, broadcaster names,
 and league mappings. Live scores establish event progress, not what is visible
 on the selected channel.
+
+Some providers rename a block of channels for each match day, with names such
+as "Provider 026 | Team A vs. Team B (2026-10-24 21:25)". Sportarr reads the
+teams and the time from these names. A channel named for the event's teams near
+its start ranks above an EPG match. A copy in another language, such as
+"(Spanish)", stays as a backup. A channel named for a different match is not
+used for the event.
+
+**Refresh channels before recordings** is on by default. You find it in
+**IPTV > Options > Recording > Advanced**. In the hours before a live
+recording, Sportarr syncs the playlists that matter for it and refreshes the
+guide once. Then it checks the recording's channel again, so the recording can
+move to a channel that appeared or changed. The setting needs **Re-resolve
+Channels on New EPG Data** to be on.
 
 Event TV listings supply all known broadcasters for an event. Sportarr combines
 their network, channel, and streaming-service names when matching your IPTV

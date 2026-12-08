@@ -5,12 +5,16 @@ using Microsoft.EntityFrameworkCore;
 using Sportarr.Api.Data;
 using Sportarr.Api.Helpers;
 using Sportarr.Api.Services;
+using Sportarr.Api.Services.Import;
 using Sportarr.Api.Models;
 
 namespace Sportarr.Api.Endpoints;
 
 public static class RootFolderAndNotificationEndpoints
 {
+    // At the root these hold only kernel and device entries, never user files.
+    private static readonly string[] KernelFolders = { "/proc", "/sys", "/dev" };
+
     public static IEndpointRouteBuilder MapRootFolderAndNotificationEndpoints(this IEndpointRouteBuilder app)
     {
 // API: Root Folders Management
@@ -113,21 +117,11 @@ app.MapGet("/api/rootfolder/{id:int}/unmappedfolders", async (int id, SportarrDb
         });
     }
 
-    // Build the league-name set the user has claimed. We normalize on
-    // both sides (lowercase + strip illegal chars in the same way
-    // FileNamingService does) so a league called "UFC" matches a folder
-    // called "ufc/" or "UFC " etc. without false positives.
-    var leagueNames = await db.Leagues
-        .AsNoTracking()
-        .Select(l => l.Name)
-        .ToListAsync();
-    var claimed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-    foreach (var name in leagueNames)
-    {
-        var normalized = NormalizeFolderName(name);
-        if (!string.IsNullOrEmpty(normalized))
-            claimed.Add(normalized);
-    }
+    // A Library Import scan links folders to leagues by these rules, so
+    // the list shows no league folder that the scan links. Below a root
+    // named after a league, the list also shows the other folders. One of
+    // them can be a league that you do not have yet.
+    var leagues = await db.Leagues.AsNoTracking().ToListAsync();
 
     var unmapped = new List<object>();
     try
@@ -137,7 +131,8 @@ app.MapGet("/api/rootfolder/{id:int}/unmappedfolders", async (int id, SportarrDb
             var name = Path.GetFileName(sub);
             if (string.IsNullOrEmpty(name)) continue;
             if (IsExcludedSubfolder(name)) continue;
-            if (claimed.Contains(NormalizeFolderName(name))) continue;
+            // A season folder, or the name, alternate name or short form of one league.
+            if (!LibraryFolderResolver.IsUnlinkedFolder(name, leagues)) continue;
             unmapped.Add(new
             {
                 name,
@@ -164,23 +159,6 @@ app.MapGet("/api/rootfolder/{id:int}/unmappedfolders", async (int id, SportarrDb
         accessible = true,
         unmapped = sorted,
     });
-
-    static string NormalizeFolderName(string name)
-    {
-        if (string.IsNullOrWhiteSpace(name)) return "";
-        // Strip the same set of characters FileNamingService.CleanFileName
-        // strips, then lowercase + collapse internal whitespace so the
-        // comparison is invariant to user-driven naming variations.
-        var cleaned = new System.Text.StringBuilder(name.Length);
-        foreach (var ch in name)
-        {
-            if (ch == ':' || ch == '*' || ch == '?' || ch == '"' || ch == '<' || ch == '>' || ch == '|')
-                continue;
-            cleaned.Append(ch);
-        }
-        var s = cleaned.ToString().Trim().ToLowerInvariant();
-        return System.Text.RegularExpressions.Regex.Replace(s, @"\s+", " ");
-    }
 
     static bool IsExcludedSubfolder(string name)
     {
@@ -245,7 +223,13 @@ app.MapGet("/api/filesystem", (string? path, bool? includeFiles) =>
 {
     try
     {
-        // Default to root drives if no path provided
+        // On Unix the drive list holds every mount point, so the browser
+        // lists the folders of the root instead.
+        if (string.IsNullOrEmpty(path) && !OperatingSystem.IsWindows())
+        {
+            path = "/";
+        }
+
         if (string.IsNullOrEmpty(path))
         {
             var drives = DriveInfo.GetDrives()
@@ -276,9 +260,12 @@ app.MapGet("/api/filesystem", (string? path, bool? includeFiles) =>
         var directoryInfo = new DirectoryInfo(path);
         var parent = directoryInfo.Parent?.FullName;
 
+        var hideKernelFolders = !OperatingSystem.IsWindows() && directoryInfo.Parent is null;
+
         // Get subdirectories
         var directories = directoryInfo.GetDirectories()
             .Where(d => !d.Attributes.HasFlag(FileAttributes.System) && !d.Attributes.HasFlag(FileAttributes.Hidden))
+            .Where(d => !hideKernelFolders || !KernelFolders.Contains(d.FullName))
             .Select(d => new
             {
                 type = "folder",

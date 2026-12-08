@@ -1,6 +1,6 @@
 # Sportarr Wiki
 
-Sportarr is a sports PVR for Usenet and torrents. It monitors leagues and events across hundreds of sports, searches your indexers for releases, manages quality upgrades, organizes files with customizable naming, records live events from IPTV, and keeps Plex, Jellyfin, Emby, and Kodi libraries correctly identified.
+Sportarr is a sports PVR for Usenet and torrents. It monitors leagues and events across hundreds of sports, searches your indexers for releases, manages quality upgrades, organizes files with customizable naming, records live events from IPTV, and keeps Plex, Jellyfin, Emby, Kodi, and Silo libraries correctly identified.
 
 [Visit sportarr.net](https://sportarr.net){ .md-button .md-button--primary }
 [Join the Discord](https://discord.gg/YjHVWGWjjG){ .md-button }
@@ -24,7 +24,7 @@ Sportarr is a sports PVR for Usenet and torrents. It monitors leagues and events
 
     ---
 
-    Connect Prowlarr, Bazarr, Bazarr+, Maintainerr, Homepage, autobrr, the Plex/Jellyfin/Emby metadata agents, and Kodi.
+    Connect Prowlarr, Bazarr, Bazarr+, Maintainerr, Homepage, autobrr, the Plex/Jellyfin/Emby/Silo metadata agents, and Kodi.
 
     [:octicons-arrow-right-24: Integrations](integrations/prowlarr.md)
 
@@ -67,7 +67,7 @@ Sportarr is a sports PVR for Usenet and torrents. It monitors leagues and events
 - Tracks events across all major sports, from fighting sports and football to soccer, basketball, and racing
 - Searches Usenet and torrent indexers automatically and upgrades quality when better releases appear
 - Organizes files with customizable naming schemes, including multi-part events (prelims, main cards) for fighting sports
-- Integrates with Plex, Jellyfin, Emby, and Kodi for library updates and rich sports metadata
+- Integrates with Plex, Jellyfin, Emby, Kodi, and Silo for library updates and rich sports metadata
 - Fetches subtitles through Bazarr or Bazarr+ and notifies you through Discord, Telegram, Slack, Mattermost, Pushover, Gotify, Join, Pushbullet, SimplePush, email, ntfy, Apprise, webhooks, or custom scripts
 - Records live events from IPTV sources with automatic scheduling (alpha)
 
