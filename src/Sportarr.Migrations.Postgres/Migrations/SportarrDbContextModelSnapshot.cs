@@ -645,6 +645,9 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
                     b.Property<int>("PostImportMode")
                         .HasColumnType("integer");
 
+                    b.Property<bool>("PreserveOnReplacement")
+                        .HasColumnType("boolean");
+
                     b.Property<int>("Priority")
                         .HasColumnType("integer");
 
@@ -1454,6 +1457,9 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
 
                     b.Property<int?>("PartNumber")
                         .HasColumnType("integer");
+
+                    b.Property<bool>("PartUnmonitoredByScan")
+                        .HasColumnType("boolean");
 
                     b.Property<string>("Quality")
                         .HasMaxLength(200)
@@ -2429,6 +2435,9 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
                         .HasColumnType("text");
 
                     b.Property<string>("SessionTypeQualityProfiles")
+                        .HasColumnType("text");
+
+                    b.Property<string>("SessionTypeRetentionDays")
                         .HasColumnType("text");
 
                     b.Property<int>("SpecialEventsMonitorType")

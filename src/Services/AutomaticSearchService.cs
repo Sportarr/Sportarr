@@ -404,7 +404,8 @@ public class AutomaticSearchService : IAutomaticSearchService
                     // We must run ReleaseEvaluator to apply CF minimum score and other profile requirements
                     await ReEvaluateCachedReleasesAsync(allReleases, qualityProfileId, part, evt.Sport, usesParts, evt.Title, leagueTags,
                         allowHighlights: evt.League?.AllowHighlights ?? false,
-                        leagueName: evt.League?.Name);
+                        leagueName: evt.League?.Name,
+                        monitoredParts: evt.MonitoredParts ?? evt.League?.MonitoredParts);
 
                     // Pre-populate seenGuids so supplementary queries below don't re-add cached releases
                     foreach (var r in allReleases)
@@ -433,7 +434,8 @@ public class AutomaticSearchService : IAutomaticSearchService
                         sportarrId: sportarrId,
                         interactiveSearch: isManualSearch,
                         cacheSuccessfulSources: true,
-                        leagueName: evt.League?.Name);
+                        leagueName: evt.League?.Name,
+                        monitoredParts: evt.MonitoredParts ?? evt.League?.MonitoredParts);
                     var releases = outcome.Releases;
                     result.SearchDiagnostics.AddRange(outcome.Diagnostics);
                     searchComplete &= outcome.SatisfiesRequest;
@@ -554,12 +556,15 @@ public class AutomaticSearchService : IAutomaticSearchService
                             var identity = Helpers.PartIdentityResolver.Resolve(
                                 null, r.Title, null, evt.Sport, evt.Title, evt.League?.Name,
                                 usesParts);
-                            var releasePart = EffectivePart(identity, null, evt, r.Title, false);
-                            if (identity.Kind is Helpers.PartIdentityKind.Ambiguous or Helpers.PartIdentityKind.UnsupportedLabel)
+                            var releasePart = EffectivePart(identity, null, evt, r.Title, false, config.AcceptAnyMonitoredPart);
+                            // With the accept-any-monitored-part toggle off, the old
+                            // behaviour reads an ambiguous release from the detector.
+                            if (!config.AcceptAnyMonitoredPart &&
+                                identity.Kind is Helpers.PartIdentityKind.Ambiguous or Helpers.PartIdentityKind.UnsupportedLabel)
                                 releasePart = _partDetector.DetectPart(
                                     r.Title, evt.Sport ?? string.Empty, evt.Title, evt.League?.Name)?.SegmentName;
                             return releasePart == null || EventPartDetector.IsFullEvent(releasePart) ||
-                                   EventPartDetector.IsMonitored(monitoredSet, releasePart);
+                                EventPartDetector.IsMonitored(monitoredSet, releasePart);
                         }).ToList();
 
                         var dropped = beforeCount - allReleases.Count;
@@ -708,7 +713,7 @@ public class AutomaticSearchService : IAutomaticSearchService
                     {
                         var releasePart = EffectivePart(Helpers.PartIdentityResolver.Resolve(
                             part, release.Title, null, evt.Sport, evt.Title, evt.League?.Name,
-                            usesParts, release.IsPack), part, evt, release.Title, release.IsPack);
+                            usesParts, release.IsPack), part, evt, release.Title, release.IsPack, config.AcceptAnyMonitoredPart);
                         var heldForLift = releasePart == null
                             ? heldFiles.FirstOrDefault(EventPartDetector.IsWholeEventFile)
                             : HeldFileForPart(heldFiles, releasePart, evt);
@@ -744,7 +749,8 @@ public class AutomaticSearchService : IAutomaticSearchService
                         var earlyLimit = ReleaseMatchingService.ResolveEarlyReleaseLimit(release, earlyReleaseLimits);
                         return _releaseMatchingService.ValidateRelease(release, evt, part, usesParts,
                             earlyReleaseLimitDays: earlyLimit, roundRaceNumbers: roundRaceNumbers,
-                            knownLeagues: knownLeagues, datePeers: datePeers);
+                            knownLeagues: knownLeagues, datePeers: datePeers,
+                            acceptAnyMonitoredPart: config.AcceptAnyMonitoredPart);
                     };
                 }
 
@@ -918,7 +924,8 @@ public class AutomaticSearchService : IAutomaticSearchService
                             sportarrId: sportarrId,
                             interactiveSearch: isManualSearch,
                             cacheSuccessfulSources: true,
-                            leagueName: evt.League?.Name);
+                            leagueName: evt.League?.Name,
+                            monitoredParts: evt.MonitoredParts ?? evt.League?.MonitoredParts);
                         probeReleases = outcome.Releases;
                         result.SearchComplete &= outcome.SatisfiesRequest;
                         result.SearchDiagnostics.AddRange(outcome.Diagnostics);
@@ -939,7 +946,8 @@ public class AutomaticSearchService : IAutomaticSearchService
                 await ReEvaluateCachedReleasesAsync(allReleases, qualityProfileId, part, evt.Sport,
                     usesParts, evt.Title, leagueTags,
                     allowHighlights: evt.League?.AllowHighlights ?? false,
-                    leagueName: evt.League?.Name);
+                    leagueName: evt.League?.Name,
+                    monitoredParts: evt.MonitoredParts ?? evt.League?.MonitoredParts);
                 matchedReleases = await ValidateCandidatesAsync();
             }
 
@@ -963,7 +971,7 @@ public class AutomaticSearchService : IAutomaticSearchService
                         var identity = Helpers.PartIdentityResolver.Resolve(
                             null, release.Title, null, evt.Sport, evt.Title, evt.League?.Name,
                             usesParts, release.IsPack);
-                        var releasePart = EffectivePart(identity, null, evt, release.Title, release.IsPack);
+                        var releasePart = EffectivePart(identity, null, evt, release.Title, release.IsPack, config.AcceptAnyMonitoredPart);
                         var heldForPart = releasePart == null || EventPartDetector.IsFullEvent(releasePart)
                             ? null : HeldFileForPart(presentPartFiles, releasePart, evt);
                         return heldForPart == null ||
@@ -1003,7 +1011,7 @@ public class AutomaticSearchService : IAutomaticSearchService
                             var identity = Helpers.PartIdentityResolver.Resolve(
                                 null, r.Title, null, evt.Sport, evt.Title, evt.League?.Name,
                                 usesParts, r.IsPack);
-                            releasePart = EffectivePart(identity, null, evt, r.Title, r.IsPack);
+                            releasePart = EffectivePart(identity, null, evt, r.Title, r.IsPack, config.AcceptAnyMonitoredPart);
                             if (releasePart == null || EventPartDetector.IsFullEvent(releasePart))
                                 return true;
                         }
@@ -1209,7 +1217,7 @@ public class AutomaticSearchService : IAutomaticSearchService
                     var identity = Helpers.PartIdentityResolver.Resolve(
                         part, release.Title, null, evt.Sport, evt.Title, evt.League?.Name,
                         usesParts, release.IsPack);
-                    var releasePart = EffectivePart(identity, part, evt, release.Title, release.IsPack);
+                    var releasePart = EffectivePart(identity, part, evt, release.Title, release.IsPack, config.AcceptAnyMonitoredPart);
                     var partKey = releasePart ?? string.Empty;
                     if (!failuresByPart.TryGetValue(partKey, out var failure))
                     {
@@ -1265,7 +1273,7 @@ public class AutomaticSearchService : IAutomaticSearchService
                             var identity = Helpers.PartIdentityResolver.Resolve(
                                 part, release.Title, null, evt.Sport, evt.Title, evt.League?.Name,
                                 usesParts, release.IsPack);
-                            var releasePart = EffectivePart(identity, part, evt, release.Title, release.IsPack);
+                            var releasePart = EffectivePart(identity, part, evt, release.Title, release.IsPack, config.AcceptAnyMonitoredPart);
                             if (!evt.HasFile && (releasePart == null || EventPartDetector.IsFullEvent(releasePart)))
                                 return true;
 
@@ -1312,7 +1320,7 @@ public class AutomaticSearchService : IAutomaticSearchService
                 usesParts, bestRelease.IsPack);
             var effectivePart = wholeEventRequest
                 ? EventPartDetector.FullEventSegmentName
-                : EffectivePart(acquiredIdentity, part, evt, bestRelease.Title, bestRelease.IsPack);
+                : EffectivePart(acquiredIdentity, part, evt, bestRelease.Title, bestRelease.IsPack, config.AcceptAnyMonitoredPart);
             var isFullEventPart = EventPartDetector.IsFullEvent(effectivePart);
 
             if (partlessMultiPartRequest)
@@ -2199,12 +2207,15 @@ public class AutomaticSearchService : IAutomaticSearchService
         string? eventTitle,
         List<int>? leagueTags = null,
         bool allowHighlights = false,
-        string? leagueName = null)
+        string? leagueName = null,
+        string? monitoredParts = null)
     {
         if (!releases.Any()) return;
 
+        var acceptAnyMonitoredPart = (await _configService.GetConfigAsync()).AcceptAnyMonitoredPart;
         await _indexerSearchService.EvaluateReleasesAsync(releases, qualityProfileId, requestedPart, sport,
-            enableMultiPartEpisodes, eventTitle, leagueTags, allowHighlights, leagueName);
+            enableMultiPartEpisodes, eventTitle, leagueTags, allowHighlights, leagueName,
+            monitoredParts, acceptAnyMonitoredPart);
     }
 
     private async Task<DownloadClient?> GetPreferredDownloadClientAsync(string protocol, List<int>? leagueTags = null, int? indexerAssignedClientId = null)
@@ -2259,18 +2270,52 @@ public class AutomaticSearchService : IAutomaticSearchService
     }
 
     /// <summary>
-    /// The part a release would fill: the part named in its title, or the
+    /// The part a release would fill: the part named in its title or the
     /// requested part when the title names none.
     /// </summary>
     private string? EffectivePart(Helpers.PartIdentityResolution identity, string? requestedPart, Event evt,
-        string releaseTitle, bool isPack) => identity.Kind switch
+        string releaseTitle, bool isPack, bool acceptAnyMonitoredPart = false)
     {
-        Helpers.PartIdentityKind.NotApplicable => null,
-        Helpers.PartIdentityKind.CompleteEventLabel => EventPartDetector.FullEventSegmentName,
-        Helpers.PartIdentityKind.Unlabelled when string.IsNullOrEmpty(requestedPart) && !isPack =>
-            _partDetector.DetectPart(releaseTitle, evt.Sport ?? string.Empty, evt.Title, evt.League?.Name)?.SegmentName,
-        _ => identity.Part?.SegmentName ?? requestedPart
-    };
+        if (identity.Kind == Helpers.PartIdentityKind.NotApplicable)
+            return null;
+        if (identity.Kind == Helpers.PartIdentityKind.CompleteEventLabel)
+            return EventPartDetector.FullEventSegmentName;
+        var detected = _partDetector.DetectPart(releaseTitle, evt.Sport ?? string.Empty, evt.Title, evt.League?.Name)?.SegmentName;
+        if (acceptAnyMonitoredPart)
+        {
+            // With the toggle on, every partless or explicit release is still
+            // read as the part the event fills. A requested part that the
+            // release matches is returned as-is.
+            if (identity.Kind == Helpers.PartIdentityKind.ExplicitPart)
+            {
+                // An explicit request on an unlabelled release the evaluator
+                // accepted as the main card keeps the requested part. The fill
+                // rule only applies when the release names or detects a part.
+                var named = Helpers.PartIdentityResolver.NamedPartNames(
+                    releaseTitle, evt.Sport, evt.Title, evt.League?.Name);
+                if (detected is null && named.Count == 0)
+                    return identity.Part?.SegmentName ?? requestedPart;
+                return MonitoredFillingPart(releaseTitle, evt, detected, requestedPart, false);
+            }
+            if (string.IsNullOrEmpty(requestedPart) && !isPack)
+            {
+                // A fill that comes back null because no monitored part is named
+                // still names a part; fall back to the detected part so the
+                // monitored-part filter rejects the release, as the RSS path does.
+                return MonitoredFillingPart(releaseTitle, evt, detected, null, false) ?? detected;
+            }
+        }
+        if (identity.Kind == Helpers.PartIdentityKind.Unlabelled && string.IsNullOrEmpty(requestedPart) && !isPack)
+            return detected;
+        return identity.Part?.SegmentName ?? requestedPart;
+    }
+
+    /// <summary>
+    /// The part a release fills when the accept-any-monitored-part toggle is on.
+    /// Delegates to the shared rule in PartIdentityResolver.MonitoredPartFill.
+    /// </summary>
+    private string? MonitoredFillingPart(string releaseTitle, Event evt, string? detected, string? requestedPart, bool fallbackToRequest)
+        => Helpers.PartIdentityResolver.MonitoredPartFill(evt, releaseTitle, detected, requestedPart, fallbackToRequest);
 
     /// <summary>
     /// The held file a release for this part is measured against: that

@@ -795,7 +795,7 @@ public class NotificationService : INotificationService
         {
             chat_id = chatId,
             text = $"*{EscapeMarkdown(title)}*\n\n{EscapeMarkdown(message)}",
-            parse_mode = "Markdown"
+            parse_mode = "MarkdownV2"
         };
 
         var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
@@ -806,8 +806,9 @@ public class NotificationService : INotificationService
 
     private static string EscapeMarkdown(string text)
     {
-        // Escape special Markdown characters
+        // MarkdownV2 reads a backslash as an escape, so backslashes are escaped first.
         return text
+            .Replace("\\", "\\\\")
             .Replace("_", "\\_")
             .Replace("*", "\\*")
             .Replace("[", "\\[")

@@ -408,7 +408,7 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
         // Then scan EventFiles table using AsNoTracking
         var eventFilesToCheck = await db.EventFiles
             .AsNoTracking()
-            .Select(ef => new { ef.Id, ef.EventId, ef.FilePath, ef.Exists, ef.MissingSince, EventTitle = ef.Event != null ? ef.Event.Title : null })
+            .Select(ef => new { ef.Id, ef.EventId, ef.FilePath, ef.Exists, ef.MissingSince, ef.PartName, ef.PartNumber, ef.PartUnmonitoredByScan, EventTitle = ef.Event != null ? ef.Event.Title : null })
             .ToListAsync(cancellationToken);
 
         _logger.LogInformation("[Disk Scan] Checking {Count} event file records...", eventFilesToCheck.Count);
@@ -491,7 +491,8 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
 
         // Batch update files that are now found.
         // Clear MissingSince so the grace-period clock resets if the file
-        // ever goes missing again.
+        // ever goes missing again, and clear the unmonitored-part flag so a
+        // later deletion unmonitors the part again.
         if (filesToMarkFound.Count > 0)
         {
             await db.EventFiles
@@ -499,6 +500,7 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(ef => ef.Exists, true)
                     .SetProperty(ef => ef.MissingSince, (DateTime?)null)
+                    .SetProperty(ef => ef.PartUnmonitoredByScan, false)
                     .SetProperty(ef => ef.LastVerified, now),
                     cancellationToken);
         }
@@ -650,7 +652,23 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
             .Where(f => newlyMissingFileIds.Contains(f.Id))
             .Select(f => f.EventId)
             .ToHashSet();
-        await UpdateEventFileStatusAsync(db, config, eventsLosingFiles, cancellationToken);
+        // Every part file gone now is lost, except a part the scan already
+        // unmonitored. The flag keeps a manual re-monitor alive: the scan
+        // skips the flagged row, so the part the user re-monitored stays
+        // monitored. A deletion recorded while Unmonitor Deleted Events was
+        // off carries no flag, so turning the setting on unmonitors it.
+        // eventFilesToCheck holds pre-scan states, so "gone now" is a row
+        // that flipped this scan or was already missing and was not found.
+        var foundIds = filesToMarkFound.ToHashSet();
+        var partsLostByEvent = eventFilesToCheck
+            .Where(f => f.PartNumber > 0
+                && !f.PartUnmonitoredByScan
+                && !IsUnderUnreachableRoot(f.FilePath)
+                && (newlyMissingFileIds.Contains(f.Id)
+                    || (!f.Exists && !foundIds.Contains(f.Id))))
+            .GroupBy(f => f.EventId)
+            .ToDictionary(g => g.Key, g => g.Select(f => (f.Id, f.PartNumber, f.PartName)).ToList());
+        await UpdateEventFileStatusAsync(db, config, eventsLosingFiles, partsLostByEvent, cancellationToken);
 
         // Files that went missing can change which files stay hidden. A "Full
         // Event" event that lost its whole file shows its part files again.
@@ -783,6 +801,7 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
     /// </summary>
     private async Task UpdateEventFileStatusAsync(
         SportarrDbContext db, Config config, IReadOnlySet<int> eventsLosingFiles,
+        IReadOnlyDictionary<int, List<(int Id, int? PartNumber, string? PartName)>> partsLostByEvent,
         CancellationToken cancellationToken)
     {
         var eventIds = await db.EventFiles
@@ -797,8 +816,16 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
             .Where(f => f.Exists && !f.IsParked)
             .Select(f => new { f.EventId, f.PartNumber, f.FilePath, f.Size, f.Quality })
             .ToListAsync(cancellationToken);
+        // Loaded after the scan's batch missing/found updates, so a file
+        // linked during this scan counts as present.
         var filesByEvent = existingFiles.GroupBy(f => f.EventId)
             .ToDictionary(g => g.Key, g => g.ToList());
+        var presentPartsByEvent = filesByEvent.ToDictionary(
+            g => g.Key, g => g.Value.Select(f => f.PartNumber).ToList());
+
+        // Runs before the event projection loads, so the completeness check
+        // below sees the narrowed MonitoredParts value.
+        await UnmonitorDeletedPartsAsync(db, config, partsLostByEvent, presentPartsByEvent, cancellationToken);
 
         var events = await db.Events
             .AsNoTracking()
@@ -897,6 +924,124 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
         {
             _logger.LogInformation("Updated HasFile status for {Count} events", updatedCount);
         }
+    }
+
+    /// <summary>
+    /// Unmonitor the parts of an event whose files are gone from disk,
+    /// when Unmonitor Deleted Events is on. Only the parts whose files
+    /// are gone lose monitoring; the event's other parts keep their
+    /// state. An event with no present file is skipped: the caller
+    /// unmonitors it whole and logs the event-level line. A part whose
+    /// file is present again stays monitored, and a part the scan already
+    /// unmonitored keeps the monitoring the user gave it afterwards.
+    /// </summary>
+    private async Task UnmonitorDeletedPartsAsync(
+        SportarrDbContext db, Config config,
+        IReadOnlyDictionary<int, List<(int Id, int? PartNumber, string? PartName)>> partsLostByEvent,
+        IReadOnlyDictionary<int, List<int?>> presentPartsByEvent,
+        CancellationToken cancellationToken)
+    {
+        if (partsLostByEvent.Count == 0) return;
+
+        var mediaSettings = await db.MediaManagementSettings.AsNoTracking()
+            .FirstOrDefaultAsync(cancellationToken);
+        if (mediaSettings?.UnmonitorDeletedEvents != true) return;
+
+        var lostEventIds = partsLostByEvent.Keys.ToList();
+        var events = await db.Events
+            .Include(e => e.League)
+            .Where(e => lostEventIds.Contains(e.Id))
+            .ToListAsync(cancellationToken);
+
+        var changed = false;
+        foreach (var evt in events)
+        {
+            if (!evt.Monitored) continue;
+            var league = evt.League;
+            if (!EventPartDetector.UsesParts(config.EnableMultiPartEpisodes, evt.MonitoredParts, league?.MonitoredParts)) continue;
+
+            // An event with no present file at all is left to the caller's
+            // event-level unmonitor, which logs the "Unmonitored N event(s)"
+            // line. The part path handles partial losses only.
+            if (!presentPartsByEvent.TryGetValue(evt.Id, out var presentParts)) continue;
+
+            // A re-added file can be linked while the scan runs, so re-check
+            // each lost part against the records present now. A whole-event
+            // record covers every part.
+            var lost = partsLostByEvent[evt.Id]
+                .Where(p => !presentParts.Contains(p.PartNumber)
+                    && !presentParts.Contains(null) && !presentParts.Contains(0))
+                .ToList();
+            if (lost.Count == 0) continue;
+
+            var definitions = EventPartDetector.GetSegmentDefinitions(evt.Sport, evt.Title, league?.Name);
+            var lostParts = new List<(int Id, string Name)>();
+            foreach (var part in lost)
+            {
+                var name = string.IsNullOrWhiteSpace(part.PartName)
+                    ? definitions.FirstOrDefault(d => d.PartNumber == part.PartNumber)?.Name
+                    : part.PartName;
+                if (!string.IsNullOrWhiteSpace(name))
+                    lostParts.Add((part.Id, name!));
+            }
+            if (lostParts.Count == 0) continue;
+
+            var lostNames = lostParts.Select(p => p.Name).ToList();
+
+            // A blank parts value means no part filter, so it falls back to
+            // the league value and then to every segment definition.
+            var effective = string.IsNullOrWhiteSpace(evt.MonitoredParts)
+                ? league?.MonitoredParts
+                : evt.MonitoredParts;
+            var currentNames = string.IsNullOrWhiteSpace(effective)
+                ? definitions.Where(d => d.PartNumber > 0).Select(d => d.Name).ToList()
+                : effective.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+
+            var removed = currentNames
+                .Where(n => lostNames.Any(l => EventPartDetector.PartNamesMatch(l, n)))
+                .ToList();
+            if (removed.Count == 0) continue;
+
+            var removedLookup = removed.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var remaining = currentNames.Where(n => !removedLookup.Contains(n)).ToList();
+
+            if (remaining.Count > 0)
+            {
+                var change = EventPartDetector.ChangeMonitoredParts(
+                    evt.MonitoredParts, evt.PartsBeforeFullEvent, string.Join(",", remaining));
+                evt.MonitoredParts = change.MonitoredParts;
+                evt.PartsBeforeFullEvent = change.PartsBeforeFullEvent;
+            }
+            else
+            {
+                // The search reads an empty parts value as "no part filter",
+                // so the last monitored part is never written back empty.
+                evt.Monitored = false;
+            }
+
+            // Flag the removed parts' rows. Later scans skip them, so a
+            // manual re-monitor of a part survives the next scan.
+            var flaggedRowIds = lostParts
+                .Where(p => removed.Any(n => EventPartDetector.PartNamesMatch(p.Name, n)))
+                .Select(p => p.Id)
+                .ToList();
+            if (flaggedRowIds.Count > 0)
+            {
+                await db.EventFiles
+                    .Where(ef => flaggedRowIds.Contains(ef.Id))
+                    .ExecuteUpdateAsync(s => s.SetProperty(ef => ef.PartUnmonitoredByScan, true),
+                        cancellationToken);
+            }
+
+            _logger.LogInformation(
+                "[Disk Scan] Unmonitored part(s) {Parts} of '{Title}' whose files were deleted from disk (Unmonitor Deleted Events is enabled)",
+                string.Join(", ", removed), evt.Title);
+            changed = true;
+        }
+
+        if (!changed) return;
+        await db.SaveChangesAsync(cancellationToken);
+        db.ChangeTracker.Clear();
     }
 
     /// <summary>

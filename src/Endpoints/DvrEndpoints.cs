@@ -166,6 +166,7 @@ app.MapPost("/api/dvr/recordings", async (ScheduleDvrRecordingRequest request, D
     try
     {
         logger.LogInformation("[DVR] Scheduling recording for channel {ChannelId}", request.ChannelId);
+        request.IsManual = true;
         var recording = await dvrService.ScheduleRecordingAsync(request);
         await PinUserChosenChannelAsync(db, recording);
         return Results.Created($"/api/dvr/recordings/{recording.Id}", DvrRecordingResponse.FromEntity(recording));

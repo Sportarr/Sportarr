@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using Sportarr.Api.Models;
 using Sportarr.Api.Services;
 
 namespace Sportarr.Api.Helpers;
@@ -50,6 +51,17 @@ public static class PartIdentityResolver
         new("lead card", new[] { "Prelims" }, LabelScope.One)
     };
 
+    // Weak aliases the detector names parts by too, but a bare token in a title
+    // is not enough to infer the part identity of a file. They are recognized
+    // only when listing every part a release names, which is what the
+    // accept-any-monitored-part toggle reads. 'ppv' and 'mc' are left out:
+    // both appear in titles whose strongest label is a pre-show part.
+    private static readonly Label[] WeakLabels =
+    {
+        new("main event", new[] { "Main Card", "Main Show" }),
+        new("undercard", new[] { "Prelims" })
+    };
+
     private static readonly string[][] CompleteLabels = new[]
     {
         "full event", "complete event", "full card", "complete card", "full show", "complete show",
@@ -63,6 +75,84 @@ public static class PartIdentityResolver
     {
         var words = WordsIn(Basename(sourceFileName));
         return Labels.Any(label => FindStarts(words, label.Words).Any());
+    }
+
+    /// <summary>
+    /// Distinct part names (e.g. "Prelims", "Main Card") that a release or file name
+    /// names, honouring the same longest-label-wins rule and event-type definitions as
+    /// the part analysis above. Returns an empty list when the text names no part.
+    /// </summary>
+    public static IReadOnlyList<string> NamedPartNames(
+        string? source, string? sport, string? eventTitle, string? leagueName)
+    {
+        if (string.IsNullOrWhiteSpace(source) || string.IsNullOrWhiteSpace(sport) ||
+            !EventPartDetector.IsFightingSport(sport))
+            return [];
+
+        var definitions = EventPartDetector.GetSegmentDefinitions(sport, eventTitle, leagueName)
+            .Where(d => d.PartNumber > 0)
+            .ToArray();
+        if (definitions.Length == 0)
+            return [];
+
+        var words = WordsIn(source);
+        if (words.Length == 0)
+            return [];
+        if (CompleteLabels.Any(label => FindStarts(words, label).Any()))
+            return [];
+
+        var matches = Labels.Concat(WeakLabels).SelectMany(label => FindStarts(words, label.Words)
+            .Select(start => new LabelMatch(label, start, start + label.Words.Length)))
+            .ToArray();
+
+        // A longer label owns its words, even when the event supports both labels.
+        var independent = matches.Where(match => !matches.Any(other =>
+            other.Start <= match.Start && other.End >= match.End &&
+            other.End - other.Start > match.End - match.Start)).ToArray();
+
+        var names = new List<string>();
+        foreach (var match in independent)
+        {
+            var definition = Allows(match.Label.Scope, leagueName ?? "")
+                ? match.Label.Names.Select(name => definitions.FirstOrDefault(d => d.Name == name))
+                    .FirstOrDefault(d => d != null)
+                : null;
+            if (definition != null &&
+                !names.Any(n => string.Equals(n, definition.Name, StringComparison.OrdinalIgnoreCase)))
+                names.Add(definition.Name);
+        }
+        return names;
+    }
+
+    /// <summary>
+    /// The part a release fills when the accept-any-monitored-part toggle is on.
+    /// A requested part the release matches is returned as-is. Otherwise every part
+    /// is treated as monitored when the event and league leave monitored parts unset:
+    /// the detected part when it exists, otherwise the first named part. With a
+    /// monitored set, the detected part when monitored, otherwise the first monitored
+    /// named part. Null when nothing monitored is named; the requested part falls back
+    /// only when the caller allows it.
+    /// </summary>
+    public static string? MonitoredPartFill(Event? evt, string? releaseTitle, string? detected, string? requestedPart, bool fallbackToRequest)
+    {
+        if (evt == null || string.IsNullOrWhiteSpace(releaseTitle))
+            return null;
+        var sport = evt.Sport ?? string.Empty;
+        var leagueName = evt.League?.Name;
+        var named = NamedPartNames(releaseTitle, sport, evt.Title, leagueName);
+        if (!string.IsNullOrEmpty(requestedPart) &&
+            (EventPartDetector.PartNamesMatch(detected, requestedPart) ||
+             named.Any(name => EventPartDetector.PartNamesMatch(name, requestedPart))))
+            return requestedPart;
+        var monitoredParts = evt.MonitoredParts ?? evt.League?.MonitoredParts;
+        if (string.IsNullOrWhiteSpace(monitoredParts))
+            return detected ?? named.FirstOrDefault() ?? (fallbackToRequest ? requestedPart : null);
+        var monitored = monitoredParts.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (detected != null && EventPartDetector.IsMonitored(monitored, detected))
+            return detected;
+        return named.FirstOrDefault(name => EventPartDetector.IsMonitored(monitored, name))
+            ?? (fallbackToRequest ? requestedPart : null);
     }
 
     public static PartIdentityResolution Resolve(

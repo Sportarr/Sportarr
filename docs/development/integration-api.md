@@ -382,7 +382,8 @@ GET /api/filesystem?path=/library&includeFiles=true
 ```
 
 Lists folders on the Sportarr host, for a settings screen where a user picks
-or maps a path. With no `path` it returns the root drives.
+or maps a path. With no `path` it returns the drives on Windows and the
+folders of `/` on other systems, without `proc`, `sys` and `dev`.
 
 `directories` is an array of `type`, `name`, `path` and `lastModified`.
 `files` is present only with `includeFiles=true` and has the same shape.

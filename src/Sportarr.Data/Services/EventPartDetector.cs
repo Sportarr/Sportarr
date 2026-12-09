@@ -420,10 +420,11 @@ public class EventPartDetector
             new("Test 1", new[] { @"(?<!shakedown[\s._-]?)(?<!pre[\s._-]?season[\s._-]?)\btest[\s._-]*(1|one)\b", @"\btest[\s._-]*day[\s._-]*(1|one)\b", @"\btest[\s._-]*pt[\s._-]*1\b" }),
             new("Test 2", new[] { @"(?<!shakedown[\s._-]?)(?<!pre[\s._-]?season[\s._-]?)\btest[\s._-]*(2|two)\b", @"\btest[\s._-]*day[\s._-]*(2|two)\b", @"\btest[\s._-]*pt[\s._-]*2\b" }),
             new("Test 3", new[] { @"(?<!shakedown[\s._-]?)(?<!pre[\s._-]?season[\s._-]?)\btest[\s._-]*(3|three)\b", @"\btest[\s._-]*day[\s._-]*(3|three)\b", @"\btest[\s._-]*pt[\s._-]*3\b" }),
-            // Practice sessions (most specific first — bare "Practice" falls through to Practice 1)
+            // MotoGP runs a Practice session apart from FP1
             new("Practice 3", new[] { @"\b(free\s*)?practice\s*(3|three)\b", @"\bfp3\b" }),
             new("Practice 2", new[] { @"\b(free\s*)?practice\s*(2|two)\b", @"\bfp2\b" }),
-            new("Practice 1", new[] { @"\b(free\s*)?practice\s*(1|one)?\b", @"\bfp1\b" }),  // Catches bare "Practice"
+            new("Practice 1", new[] { @"\b(free\s*)?practice\s*(1|one)\b", @"\bfree\s*practice\b", @"\bfp1\b" }),
+            new("Practice", new[] { @"\bpractice\b" }),
             new("Warm Up", new[] { @"\bwarm\s*up\b" }),
             // Sprint MUST come before Qualifying (Sprint already has negative lookahead)
             new("Sprint", new[] { @"(?<!qualifying\s)(?<!quali\s)\bsprint\b(?!\s*(qualifying|quali))" }),
@@ -1594,6 +1595,18 @@ public class EventPartDetector
         ("Grid Show",         new Regex(@"\bla\s+grille\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
         ("Practice",          new Regex(@"\bessais\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
         ("Race",              new Regex(@"(?<!road\s+)(?<!street\s+)(?<!race\s+)\b(?:la\s+)?course\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        // --- Russian (ru) ---
+        // Гран-при (Grand Prix) is the event name, not a session word. It is
+        // deliberately absent from the rows below: a title that names no
+        // session must not detect one from it.
+        ("Practice 3",        new Regex(@"\bпрактика\s*3\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("Practice 2",        new Regex(@"\bпрактика\s*2\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("Practice 1",        new Regex(@"\bпрактика\s*1\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("Sprint Qualifying", new Regex(@"\bспринт\s*квалификация\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("Sprint",            new Regex(@"\bспринт\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("Qualifying",        new Regex(@"\bквалификация\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
+        ("Practice",          new Regex(@"\bпрактика\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)), // bare "практика" -> Practice, normalized to Practice 1
+        ("Race",              new Regex(@"\bгонка\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)),
         // --- add other languages (it, es, ...) below ---
     };
 
@@ -1697,6 +1710,10 @@ public class EventPartDetector
         // Clean the filename for matching (replace dots/underscores with spaces)
         var cleanFilename = filename.Replace('.', ' ').Replace('_', ' ').Replace('-', ' ').ToLowerInvariant();
 
+        // Gear Up is the MotoGP pre-show. The file name parser reads it the same way.
+        if (IsMotorsportMatch(cleanFilename, @"\bgear[\s\-_.]*up\b", RegexOptions.IgnoreCase))
+            return "Pre-Show";
+
         // Exclude bonus/recap content and partial-day splits from session detection
         // e.g., "Ted's Sprint Race Notebook" contains "Sprint" but is NOT a Sprint session
         // e.g., "Test Two Day Two Morning" is a partial file — prefer full-day releases
@@ -1773,15 +1790,17 @@ public class EventPartDetector
         if (!lower.Contains("shakedown") && IsMotorsportMatch(lower, @"\btest\s*(2|two)\b")) return "Test 2";
         if (!lower.Contains("shakedown") && IsMotorsportMatch(lower, @"\btest\s*(1|one)\b")) return "Test 1";
 
-        // Practice sessions - most specific first, bare "practice" falls through to Practice 1
+        // Practice sessions - most specific first, a bare "practice" is its own session
         if (lower.Contains("practice 3") || lower.Contains("practice three") || lower.Contains("fp3") || lower.Contains("free practice 3"))
             return "Practice 3";
         if (lower.Contains("practice 2") || lower.Contains("practice two") || lower.Contains("fp2") || lower.Contains("free practice 2"))
             return "Practice 2";
         if (lower.Contains("practice 1") || lower.Contains("practice one") || lower.Contains("fp1") || lower.Contains("free practice 1"))
             return "Practice 1";
-        if (lower == "practice" || lower == "free practice")
+        if (lower == "free practice")
             return "Practice 1";
+        if (lower == "practice")
+            return "Practice";
 
         // Sprint sessions (Sprint Qualifying MUST come before Sprint and Qualifying)
         if (lower.Contains("sprint qualifying") || lower.Contains("sprint shootout") || lower.Contains("sprint quali"))

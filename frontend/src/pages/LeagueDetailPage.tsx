@@ -880,6 +880,7 @@ export default function LeagueDetailPage() {
       sessionTypeQualityProfiles?: string | null;
       keepAllEvents?: boolean;
       monitoredFacets?: string | null;
+      sessionTypeRetentionDays?: string | null;
     }) => {
       const sport = league?.sport ?? '';
       const name = league?.name ?? '';
@@ -1039,6 +1040,7 @@ export default function LeagueDetailPage() {
     _enableDvr?: boolean,
     keepAllEvents?: boolean,
     monitoredFacets?: string | null,
+    sessionTypeRetentionDays?: string | null,
   ) => {
     void _rootFolderId;
     void league;
@@ -1067,6 +1069,7 @@ export default function LeagueDetailPage() {
       sessionTypeQualityProfiles,
       keepAllEvents,
       monitoredFacets,
+      sessionTypeRetentionDays,
     });
   };
 

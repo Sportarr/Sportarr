@@ -724,6 +724,66 @@ public class SportsFileNameParser
         result.SeasonYearEnd = endYear;
     }
 
+    // A day-first range dates the release to its last day. Keep the range only
+    // when the title carries no season span, or the range lies inside one.
+    // The span regex can also match inside the range ("2026-21" within
+    // "18.11.2026-21.11.2026"), so only a span that sits clear of the range is
+    // applied; the first non-overlapping span whose years contain the range
+    // wins. When a span exists but the range does not lie inside it, the range
+    // is dropped so the season-span block below applies the span, matching
+    // the single-date rule.
+    private static bool AcceptDayFirstDateRange(string cleanName, SportsParseResult result)
+    {
+        Match rangeMatch;
+        MatchCollection spans;
+        try
+        {
+            rangeMatch = DayFirstDateRangePattern.Match(cleanName);
+            spans = SeasonSpanPattern.Matches(cleanName);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return true;
+        }
+        if (!rangeMatch.Success ||
+            !int.TryParse(rangeMatch.Groups["y1"].Value, out var rangeStartYear) ||
+            !int.TryParse(rangeMatch.Groups["y2"].Value, out var rangeEndYear))
+        {
+            return true;
+        }
+
+        var hasNonOverlappingSpan = false;
+        foreach (Match span in spans)
+        {
+            var overlaps = rangeMatch.Index < span.Index + span.Length &&
+                span.Index < rangeMatch.Index + rangeMatch.Length;
+            if (overlaps)
+            {
+                continue;
+            }
+            hasNonOverlappingSpan = true;
+
+            if (!int.TryParse(span.Groups["startYear"].Value, out var startYear) ||
+                !int.TryParse(span.Groups["endYear"].Value, out var endYear))
+            {
+                continue;
+            }
+            if (endYear < 100)
+            {
+                endYear = (startYear / 100) * 100 + endYear;
+            }
+            if (rangeStartYear < startYear || rangeEndYear > endYear)
+            {
+                continue;
+            }
+
+            ApplySeasonSpan(result, span);
+            return true;
+        }
+
+        return !hasNonOverlappingSpan;
+    }
+
     private static readonly Regex DatePattern = new(
         @"(?<!\d)(?<year>\d{4})(?<sep>[\.\-/\s]+)(?<month>\d{1,2})\k<sep>(?<day>\d{1,2})(?!\d)",
         RegexOptions.Compiled);
@@ -736,6 +796,11 @@ public class SportsFileNameParser
     private static readonly Regex DayFirstDatePattern = new(
         @"(?<!\d)(?<day>\d{1,2})[\.\-/\s](?<month>\d{1,2})[\.\-/\s](?<year>20[12]\d)(?!\d)",
         RegexOptions.Compiled);
+    // European day-first date range ("18.11.2026-21.11.2026"). The weekend it
+    // names is the race weekend, not a season span.
+    private static readonly Regex DayFirstDateRangePattern = new(
+        @"(?<!\d)(?<d1>\d{1,2})\.(?<m1>\d{1,2})\.(?<y1>20[12]\d)\s*-\s*(?<d2>\d{1,2})\.(?<m2>\d{1,2})\.(?<y2>20[12]\d)(?!\d)",
+        RegexOptions.Compiled, PatternTimeout);
     private static readonly Regex WrittenMonthDatePattern = new(
         @"(?<![\p{L}\p{N}])(?<day>0?[1-9]|[12]\d|3[01])[\s._-]+(?<month>Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)[\s._-]+(?<year>20[12]\d)(?!\d)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
@@ -793,6 +858,193 @@ public class SportsFileNameParser
 
     private static string NormalizeWrittenMonth(string month) =>
         month.Equals("Sept", StringComparison.OrdinalIgnoreCase) ? "Sep" : month;
+
+    // True when the day-first match sits inside a date range. A date that
+    // belongs to a range is part of the weekend the range names, not the
+    // event date.
+    private static bool DayFirstMatchesInsideRange(Match dayFirstMatch, string cleanName)
+    {
+        if (!dayFirstMatch.Success)
+        {
+            return false;
+        }
+        Match rangeMatch;
+        try
+        {
+            rangeMatch = DayFirstDateRangePattern.Match(cleanName);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return false;
+        }
+        return rangeMatch.Success &&
+            dayFirstMatch.Index < rangeMatch.Index + rangeMatch.Length &&
+            rangeMatch.Index < dayFirstMatch.Index + dayFirstMatch.Length;
+    }
+
+    // The first day-first date that sits outside the range: an explicit date
+    // wins over the weekend the range names. Falls back to the first
+    // overall match when the title carries no date outside the range.
+    private static Match FirstDayFirstMatchOutsideRange(string cleanName)
+    {
+        Match rangeMatch;
+        try
+        {
+            rangeMatch = DayFirstDateRangePattern.Match(cleanName);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return DayFirstDatePattern.Match(cleanName);
+        }
+
+        if (!rangeMatch.Success)
+        {
+            return DayFirstDatePattern.Match(cleanName);
+        }
+
+        foreach (Match match in DayFirstDatePattern.Matches(cleanName))
+        {
+            var overlapsRange = match.Index < rangeMatch.Index + rangeMatch.Length &&
+                rangeMatch.Index < match.Index + match.Length;
+            if (!overlapsRange)
+            {
+                return match;
+            }
+        }
+
+        return DayFirstDatePattern.Match(cleanName);
+    }
+
+    // The first season span that sits clear of the range. A span that
+    // matches inside the range ("2026-21" within "18.11.2026-21.11.2026")
+    // is noise, not a season.
+    private static Match FirstSeasonSpanOutsideRange(string cleanName)
+    {
+        Match rangeMatch;
+        try
+        {
+            rangeMatch = DayFirstDateRangePattern.Match(cleanName);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return SeasonSpanPattern.Match(cleanName);
+        }
+
+        foreach (Match span in SeasonSpanPattern.Matches(cleanName))
+        {
+            var overlaps = rangeMatch.Success &&
+                span.Index < rangeMatch.Index + rangeMatch.Length &&
+                rangeMatch.Index < span.Index + span.Length;
+            if (!overlaps)
+            {
+                return span;
+            }
+        }
+
+        return Match.Empty;
+    }
+
+    // True when a day-first date sits outside the range. An explicit date
+    // wins over the weekend rule: a title that names one day names that day.
+    private static bool HasDayFirstDateOutsideRange(string cleanName)
+    {
+        Match rangeMatch;
+        try
+        {
+            rangeMatch = DayFirstDateRangePattern.Match(cleanName);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return false;
+        }
+        if (!rangeMatch.Success)
+        {
+            return false;
+        }
+        foreach (Match match in DayFirstDatePattern.Matches(cleanName))
+        {
+            var overlapsRange = match.Index < rangeMatch.Index + rangeMatch.Length &&
+                rangeMatch.Index < match.Index + match.Length;
+            if (!overlapsRange)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // A year that sits outside the range is the title's own signal; a year
+    // inside the range belongs to the range. When the title carries no year
+    // outside the range, the range's last day is the event.
+    private static int? ExplicitYearOutsideRange(string cleanName)
+    {
+        Match rangeMatch;
+        try
+        {
+            rangeMatch = DayFirstDateRangePattern.Match(cleanName);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return null;
+        }
+
+        foreach (Match yearMatch in YearOnlyPattern.Matches(cleanName))
+        {
+            var overlapsRange = rangeMatch.Success &&
+                yearMatch.Index < rangeMatch.Index + rangeMatch.Length &&
+                rangeMatch.Index < yearMatch.Index + yearMatch.Length;
+            if (!overlapsRange && int.TryParse(yearMatch.Groups["year"].Value, out var year))
+            {
+                return year;
+            }
+        }
+
+        return null;
+    }
+
+    // The last day of a short weekend range is race day. Up to four days
+    // covers a practice-Thu to race-Mon weekend; a longer range falls through
+    // to the existing year/span logic, so a mid-range event stays inside the
+    // matcher's grace or the pre-existing fallback.
+    internal static DateTime? ParseDayFirstDateRange(string title)
+    {
+        Match match;
+        try
+        {
+            match = DayFirstDateRangePattern.Match(title);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return null;
+        }
+
+        if (!match.Success
+            || !int.TryParse(match.Groups["d1"].Value, out var d1)
+            || !int.TryParse(match.Groups["m1"].Value, out var m1)
+            || !int.TryParse(match.Groups["y1"].Value, out var y1)
+            || !int.TryParse(match.Groups["d2"].Value, out var d2)
+            || !int.TryParse(match.Groups["m2"].Value, out var m2)
+            || !int.TryParse(match.Groups["y2"].Value, out var y2)
+            || !IsPlausibleReleaseYear(y1)
+            || !IsPlausibleReleaseYear(y2))
+            return null;
+
+        DateTime start, end;
+        try
+        {
+            start = new DateTime(y1, m1, d1);
+            end = new DateTime(y2, m2, d2);
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return null;
+        }
+
+        if (end < start || (end - start).TotalDays > 4)
+            return null;
+
+        return end;
+    }
     // Trailing day-month pair with the year elsewhere in the title
     // ("NBA Finals 2026 Knicks vs Spurs Game 5 13 06 1080p..."). The pair is
     // only trusted when it sits directly before the quality/source token (or
@@ -980,6 +1232,13 @@ public class SportsFileNameParser
             }
         }
 
+        // If no pattern matched, try generic organization extraction. Done
+        // before the date rules, so the range rule can read Sport.
+        if (string.IsNullOrEmpty(result.EventTitle))
+        {
+            result = ExtractGenericInfo(cleanName, result);
+        }
+
         // Extract date from filename. Every candidate is tried, not just the
         // first: an event or club name can hold a four-digit number of its own
         // ("Bathurst 1000 12 10", "CSKA 1948"), and the real date often sits
@@ -1101,12 +1360,44 @@ public class SportsFileNameParser
         result.EventDate ??= ParseMonthFirstWrittenDate(cleanName);
         result.EventDate ??= SearchNormalizationService.ParseCoupangMonthFirstDate(cleanName);
 
+        // The day-first range rule dates a release to the last day of a
+        // race weekend, so it only applies to motorsport titles: other sports
+        // keep their own dating. An explicit day-first date outside the
+        // range wins over the weekend.
+        var isMotorsport = string.Equals(result.Sport, "Motorsport", StringComparison.OrdinalIgnoreCase);
+        if (result.EventDate == null && isMotorsport &&
+            ParseDayFirstDateRange(cleanName) is { } dayFirstRangeEnd &&
+            !HasDayFirstDateOutsideRange(cleanName))
+        {
+            if (AcceptDayFirstDateRange(cleanName, result))
+            {
+                result.EventDate = dayFirstRangeEnd;
+                // A span the range lies inside was applied above and carries
+                // the year. Otherwise keep the title's explicit year, or the
+                // range end year when the title carries none, so year-only
+                // validation keeps its signal.
+                if (result.EventYear == null)
+                {
+                    result.EventYear = ExplicitYearOutsideRange(cleanName) ?? dayFirstRangeEnd.Year;
+                }
+                _logger.LogDebug("[SportsFileNameParser] Extracted date range ending {Date} from '{Filename}'",
+                    dayFirstRangeEnd.ToString("yyyy-MM-dd"), filename);
+            }
+        }
+
         if (result.EventDate == null)
         {
             // Prefer season spans over ambiguous dot dates. A slash date after
             // a season span is an explicit event date and must take precedence.
-            var seasonSpanMatch = SeasonSpanPattern.Match(cleanName);
-            var dayFirstMatch = DayFirstDatePattern.Match(cleanName);
+            // The range-aware reads below apply to motorsport titles only:
+            // other sports keep the previous first-match behavior.
+            var seasonSpanMatch = isMotorsport ? FirstSeasonSpanOutsideRange(cleanName) : SeasonSpanPattern.Match(cleanName);
+            var dayFirstMatch = isMotorsport ? FirstDayFirstMatchOutsideRange(cleanName) : DayFirstDatePattern.Match(cleanName);
+            // A day-first date that sits inside a date range belongs to the
+            // weekend the range names, not the event: "Formula 1 2026
+            // [01.03.2026-30.11.2026]" has no single event date, even though
+            // the range itself was rejected as too long.
+            var dayFirstInsideRange = isMotorsport && DayFirstMatchesInsideRange(dayFirstMatch, cleanName);
             var hasExplicitSlashDate = dayFirstMatch.Success && dayFirstMatch.Value.Contains('/');
             // A full day-first date that sits apart from the season span and
             // falls inside it is the game date, not a misread of the span:
@@ -1116,6 +1407,7 @@ public class SportsFileNameParser
             var hasSeasonDate = seasonSpanMatch.Success && dayFirstMatch.Success &&
                 IsDateApartFromSeasonSpan(seasonSpanMatch, dayFirstMatch);
             if ((!seasonSpanMatch.Success || hasExplicitSlashDate || hasSeasonDate) &&
+                !dayFirstInsideRange &&
                 dayFirstMatch.Success &&
                 int.TryParse(dayFirstMatch.Groups["day"].Value, out var dfDay) &&
                 int.TryParse(dayFirstMatch.Groups["month"].Value, out var dfMonth) &&
@@ -1281,12 +1573,6 @@ public class SportsFileNameParser
                     }
                 }
             }
-        }
-
-        // If no pattern matched, try generic organization extraction
-        if (string.IsNullOrEmpty(result.EventTitle))
-        {
-            result = ExtractGenericInfo(cleanName, result);
         }
 
         if (result.MatchedPattern == null &&

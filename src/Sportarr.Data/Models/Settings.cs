@@ -263,6 +263,11 @@ public class MediaManagementSettings
     public string DownloadPropersAndRepacks { get; set; } = "preferAndUpgrade";
     public bool ReplaceIllegalCharacters { get; set; } = true;
     public bool EnableMultiPartEpisodes { get; set; } = true; // Detect and name multi-part episodes for Fighting sports
+    // Stored in config.xml (Config.AcceptAnyMonitoredPart); NotMapped keeps it on the
+    // media-management JSON contract without a schema change. Nullable so a save
+    // block that omits the field keeps the stored tick.
+    [System.ComponentModel.DataAnnotations.Schema.NotMapped]
+    public bool? AcceptAnyMonitoredPart { get; set; }
     // {Sportarr Id} stamps the canonical event id ({sportarr-ev-XXXXXXX})
     // into every filename so imports, rescans, and manual moves match
     // exactly forever (docs/RELEASE_NAMING.md). Empty for legacy rows.

@@ -2763,6 +2763,7 @@ public static class DatabaseInitializer
         EnsureColumn(db, "Leagues", "PartsBeforeFullEvent", "TEXT NULL");
         EnsureColumn(db, "Events", "PartsBeforeFullEvent", "TEXT NULL");
         EnsureColumn(db, "EventFiles", "IsParked", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(db, "EventFiles", "PartUnmonitoredByScan", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "IptvSources", "DetectedCatchupMode", "TEXT");
         EnsureColumn(db, "IptvSources", "FfmpegInputArgs", "TEXT");
         EnsureColumn(db, "EpgSources", "Priority", "INTEGER NOT NULL DEFAULT 25");
@@ -2772,6 +2773,7 @@ public static class DatabaseInitializer
         EnsureColumn(db, "Leagues", "AllowHighlights", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "Leagues", "EnableDvr", "INTEGER NOT NULL DEFAULT 1");
         EnsureColumn(db, "Leagues", "SessionTypeQualityProfiles", "TEXT NULL");
+        EnsureColumn(db, "Leagues", "SessionTypeRetentionDays", "TEXT NULL");
         EnsureColumn(db, "Leagues", "MonitoredFacets", "TEXT NULL");
         EnsureColumn(db, "ChannelLeagueMappings", "PreferredSetByUser", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "MediaManagementSettings", "UnmonitorDeletedEvents", "INTEGER NOT NULL DEFAULT 0");
@@ -2782,6 +2784,7 @@ public static class DatabaseInitializer
         EnsureColumn(db, "DownloadClients", "SaveMagnetFiles", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "DownloadClients", "ReadOnly", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "DownloadClients", "PostImportMode", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(db, "DownloadClients", "PreserveOnReplacement", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "DownloadClients", "RecentPriority", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "DownloadClients", "OlderPriority", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "MetadataProviders", "ShowNfo", "INTEGER NOT NULL DEFAULT 1");

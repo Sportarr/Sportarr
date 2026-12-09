@@ -1274,6 +1274,14 @@ public class EnhancedDownloadMonitorService : BackgroundService
                             continue;
                         }
 
+                        // A newer grab replaced this one, so a copy still in the client is not ours to import.
+                        if (grab.Superseded)
+                        {
+                            _logger.LogDebug("[Enhanced Download Monitor] Skipping '{Title}' (id {Id}) — grabbed but superseded by a newer release",
+                                download.Title, download.DownloadId);
+                            continue;
+                        }
+
                         if ((!string.IsNullOrEmpty(download.TorrentInfoHash) && blocklistedHashes.Contains(download.TorrentInfoHash)) ||
                             blocklistedTitles.Contains(download.Title))
                         {

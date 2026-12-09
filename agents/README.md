@@ -1,6 +1,6 @@
 # Sportarr Media Server Agents
 
-Metadata agents for **Plex**, **Jellyfin**, and **Emby** that fetch sports
+Metadata agents for **Plex**, **Jellyfin**, **Emby**, and **Silo** that fetch sports
 metadata from **sportarr.net** (default) or from your own self-hosted Sportarr
 metadata instance. They replace traditional sources (TVDB/TMDB) for sports
 content, supplying posters, banners, descriptions, air dates, and episode
@@ -18,8 +18,9 @@ understand it with no special configuration:
 
 Example: Formula 1 → Season 2026 → `S2026E12` (Bahrain Grand Prix).
 
-**The Sportarr id is the match key.** Every file the Sportarr app names
-carries the event's id, `sportarr-ev-2338110`. The agents match a file by
+**The Sportarr id is the match key for Plex, Jellyfin and Emby.** Every
+file the Sportarr app names carries the event's id, `sportarr-ev-2338110`.
+Those agents match a file by
 that id first, the way a tvdb id names a show, so a renumbered season can
 never point a file at another event. The league folder name and the
 `S{year}E{episode}` numbers are the fallback for files that carry no id.
@@ -121,12 +122,16 @@ Sportarr enabled as a metadata downloader. See [jellyfin/README.md](jellyfin/REA
 
 Uses the same metadata API. See [emby/README.md](emby/README.md).
 
-> All three can point at **sportarr.net** or at your **own Sportarr instance**
+> All four can point at **sportarr.net** or at your **own Sportarr instance**
 > by setting the API URL in the agent/plugin settings.
+
+### Silo
+
+A metadata plugin for Silo, maintained by Silo-Server, that maps Sportarr leagues, seasons, and events to TV shows so sports libraries behave like familiar TV libraries. Unlike the Plex/Jellyfin/Emby agents, the Silo plugin matches the show by its folder title, not by the `sportarr-ev` event id, so name the folder after the league exactly as Sportarr does. Install it from Silo's plugin catalog and enable Sportarr metadata on the sports library. See [silo-plugin-metadata-sportarr](https://github.com/Silo-Server/silo-plugin-metadata-sportarr) and the [wiki page](https://wiki.sportarr.net/integrations/silo/).
 
 ### Kodi
 
-Unlike the three above, Kodi needs **no addon** - it reads local `.nfo` files
+Unlike the four above, Kodi needs **no addon** - it reads local `.nfo` files
 and artwork directly, which Sportarr can write for you (Settings → Local
 Metadata in the app). A real scraper addon also exists for anyone who wants
 Kodi to look events up dynamically instead: `kodi/metadata.tvshows.sportarr/`,
@@ -140,9 +145,9 @@ distributed via `kodi/repository.sportarr/`. See [kodi/README.md](kodi/README.md
 3. Open the item. A correct match shows the **right episode number**, the
    **event poster**, the **air date**, and a **description**.
 4. If it does not match: confirm the library is a **TV Shows / Shows** type
-   and the `Season {year}` folder exists. A file whose name carries
-   `sportarr-ev-…` matches by that id whatever its numbers say; a file
-   without one needs the episode number that <https://sportarr.net/browse>
+   and the `Season {year}` folder exists. For Plex, Jellyfin and Emby, a
+   file whose name carries `sportarr-ev-…` matches by that id whatever its
+   numbers say; a file without one needs the episode number that <https://sportarr.net/browse>
    shows. Use the server's **Fix Match / Identify** to pick the league
    manually.
 

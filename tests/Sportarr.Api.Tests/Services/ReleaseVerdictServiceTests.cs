@@ -163,6 +163,37 @@ public class ReleaseVerdictServiceTests
         Assert.True(verdict.IdentityRejected);
     }
 
+    /// <summary>
+    /// The toggle accepts a joined release as the Main Card it fills. The grab
+    /// must give it the same verdict the search list showed.
+    /// </summary>
+    [Fact]
+    public async Task AJoinedReleaseGrabbedAsMainCardGivesTheSameVerdictAsTheSearch()
+    {
+        await using var rig = await PartIdentityIntegrationHarness.CreateAsync(multipart: true);
+        rig.Event.MonitoredParts = "Main Card";
+        await rig.Db.SaveChangesAsync();
+        await rig.SetAcceptAnyMonitoredPart(true);
+        const string title = "UFC.9999.2020.09.01.Prelims.&.Main.Card.720p.WEB-DL.H264-Align";
+        rig.Transport.SearchResults = new[] { rig.Release(title, "Main Card", suffix: "align") };
+
+        using var response = await rig.Client.PostAsJsonAsync($"/api/event/{rig.Event.Id}/search",
+            new { part = "Main Card" });
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.True(response.IsSuccessStatusCode, body);
+        using var json = JsonDocument.Parse(body);
+        var row = json.RootElement.GetProperty("results").EnumerateArray()
+            .FirstOrDefault(r => r.GetProperty("title").GetString() == title);
+        Assert.True(row.ValueKind == JsonValueKind.Object, $"no search row for {title}: {body}");
+
+        var release = row.Deserialize<ReleaseSearchResult>(Web)!;
+        var verdict = await rig.Services.GetRequiredService<ReleaseVerdictService>()
+            .ComputeAsync(release, rig.Event.Id, release.Part, CancellationToken.None);
+
+        AssertParity(row, verdict);
+        Assert.Equal("Main Card", release.Part);
+    }
+
     [Theory]
     [InlineData(SoccerLoose, 15, 49, false)]
     [InlineData(SoccerOther, 0, 14, true)]

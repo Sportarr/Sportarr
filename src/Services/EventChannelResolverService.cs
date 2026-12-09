@@ -616,6 +616,29 @@ public class EventChannelResolverService
             if (!string.IsNullOrEmpty(t) && t.Length >= 2) searchTerms.Add(t);
         }
         AddTerm(evt.HomeTeamName); AddTerm(evt.AwayTeamName);
+
+        // A guide listing may carry the teams as club codes ("BMG - BVB").
+        // Keep those codes separate from the normalized search terms, which
+        // match whole lower-case words. Only real codes count: synced short
+        // names and user aliases that are merely code-shaped tokens ("ENG",
+        // "USA", "GER") carry no team identity, so they are dropped here
+        // rather than matched against every listing tagged with them.
+        var teamCodes = new HashSet<string>(StringComparer.Ordinal);
+        void AddTeamIdentifier(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return;
+            var trimmed = value.Trim();
+            if (TeamCodeEvidence.IsCandidateCode(trimmed)) teamCodes.Add(trimmed);
+            else if (!ReleaseMatchingService.IsShortCode(trimmed)) AddTerm(trimmed);
+        }
+        foreach (var team in new[] { evt.HomeTeam, evt.AwayTeam })
+        {
+            if (team == null) continue;
+            AddTeamIdentifier(team.ShortName);
+            foreach (var alias in TeamCodeEvidence.SplitAliases(team.UserAliases))
+                AddTeamIdentifier(alias);
+        }
+
         if (!string.IsNullOrEmpty(evt.HomeTeamName) || !string.IsNullOrEmpty(evt.AwayTeamName))
             hasTeamNames = true;
 
@@ -638,10 +661,35 @@ public class EventChannelResolverService
 
         // Words of the league name, such as "supercars" or "motogp". Two
         // shared title words alone are weak: an AFL game with "Gold Coast"
-        // in it matched a Supercars session at the Gold Coast.
-        var leagueTerms = !hasTeamNames && !string.IsNullOrEmpty(evt.League?.Name)
+        // in it matched a Supercars session at the Gold Coast. Team events
+        // use this as the second signal next to a club code.
+        var leagueTerms = !string.IsNullOrEmpty(evt.League?.Name)
             ? LeagueTerms(evt.League.Name, evt.League.AlternateName)
             : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // A club code alone is weak ("LA" in "LA Clippers at ..."). It counts
+        // as evidence only on a channel mapped to this league or team, or when
+        // the listing also carries the other team or a league term.
+        var codeMappedIds = new HashSet<int>();
+        if (evt.LeagueId is int leagueId && leagueId > 0)
+        {
+            var leagueChannelIds = await _db.ChannelLeagueMappings
+                .Where(m => m.LeagueId == leagueId && m.Priority >= 0)
+                .Select(m => m.ChannelId)
+                .ToListAsync(ct);
+            codeMappedIds.UnionWith(leagueChannelIds);
+        }
+        var teamIds = new HashSet<int>();
+        if (evt.HomeTeamId is int homeId) teamIds.Add(homeId);
+        if (evt.AwayTeamId is int awayId) teamIds.Add(awayId);
+        if (teamIds.Count > 0)
+        {
+            var teamChannelIds = await _db.ChannelTeamMappings
+                .Where(m => teamIds.Contains(m.TeamId))
+                .Select(m => m.ChannelId)
+                .ToListAsync(ct);
+            codeMappedIds.UnionWith(teamChannelIds);
+        }
 
         var matches = new Dictionary<int, EpgProgram>();
         // Playlists routinely carry the same tvg-id on several channel
@@ -670,7 +718,27 @@ public class EventChannelResolverService
             int bestScore = 0;
             foreach (var p in group)
             {
-                int hits = CountTermHits(searchTerms, $"{p.Title} {p.Description} {p.Category}");
+                var text = $"{p.Title} {p.Description} {p.Category}";
+                int hits = CountTermHits(searchTerms, text);
+                // Codes match only as capital whole words: "min" in "90 Min." is not a team.
+                if (hasTeamNames)
+                {
+                    int codeHits = 0;
+                    foreach (var code in teamCodes)
+                    {
+                        if (TeamCodeEvidence.ContainsCodeToken($"{p.Title} {p.Description}", code))
+                            codeHits++;
+                    }
+                    if (codeHits > 0)
+                    {
+                        var mapped = candidateChannels.Any(c => codeMappedIds.Contains(c.Id));
+                        // A bare code says nothing about this event alone. The
+                        // other team (by name or code) or a league term makes it evidence.
+                        var secondSignal = hits > 0 || codeHits > 1
+                            || CountTermHits(leagueTerms, text) > 0;
+                        if (mapped || secondSignal) hits += codeHits;
+                    }
+                }
                 if (hasTeamNames && hits < 1) continue;  // require ≥1 team name
                 if (!hasTeamNames && !NonTeamProgramMatches(hits, leagueTerms, p)) continue;
                 // Time proximity bonus (closer to scheduled_start = better).

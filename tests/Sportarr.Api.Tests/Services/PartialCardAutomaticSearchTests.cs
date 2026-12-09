@@ -177,6 +177,42 @@ public class PartialCardAutomaticSearchTests
     }
 
     [Fact]
+    public async Task PartlessSearch_QueuesJoinedPrelimsAndMainCardWhenMainCardIsMonitored()
+    {
+        await using var rig = await PartIdentityIntegrationHarness.CreateAsync();
+        rig.Event.MonitoredParts = "Main Card";
+        await rig.Db.SaveChangesAsync();
+        await rig.SetAcceptAnyMonitoredPart(true);
+
+        var result = await rig.AutomaticAsync(rig.Release(
+            "UFC.9999.2020.09.01.Prelims.and.Main.Card.720p.WEB-DL.H264-PARTFIXTURE",
+            suffix: "ambiguous"));
+
+        result.Success.Should().BeTrue(result.Message);
+        result.Message.Should().NotContain("Only unmonitored parts available");
+        rig.Transport.ClientAdds.Should().Be(1);
+        (await rig.Db.DownloadQueue.Where(q => q.Status != DownloadStatus.Imported)
+            .SingleAsync()).Part.Should().Be("Main Card");
+    }
+
+    [Fact]
+    public async Task PartlessSearch_DropsAnUnmonitoredEarlyPrelimsWithTheToggleOn()
+    {
+        await using var rig = await PartIdentityIntegrationHarness.CreateAsync();
+        rig.Event.MonitoredParts = "Main Card";
+        await rig.Db.SaveChangesAsync();
+        await rig.SetAcceptAnyMonitoredPart(true);
+
+        var result = await rig.AutomaticAsync(rig.Release(
+            "UFC.9999.2020.09.01.Early.Prelims.720p.WEB-DL.H264-PARTFIXTURE",
+            suffix: "early"));
+
+        result.Success.Should().BeFalse(result.Message);
+        result.Message.Should().Contain("Only unmonitored parts available");
+        rig.Transport.ClientAdds.Should().Be(0);
+    }
+
+    [Fact]
     public async Task PartlessSearch_KeepsBareWholeEventEligibleAcrossPartResolution()
     {
         await using var rig = await PartIdentityIntegrationHarness.CreateAsync();

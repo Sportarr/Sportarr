@@ -1306,10 +1306,35 @@ export default function GeneralSettings({ showAdvanced = false }: GeneralSetting
               Download Kodi Addon
             </a>
           </div>
+
+          <div className="p-4 bg-black/30 rounded-lg border border-gray-800 flex flex-col">
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-white font-medium">Silo</span>
+            </div>
+            <p className="text-gray-400 text-xs mb-3">
+              Install the Sportarr plugin for automatic sports metadata in Silo.
+            </p>
+            <div className="text-gray-400 text-xs mb-3 space-y-1 flex-1">
+              <p><strong className="text-gray-300">Setup:</strong></p>
+              <p>1. Silo admin → Plugins → Catalog → install "Sportarr" (or upload the release file on the Catalog tab)</p>
+              <p>2. Enable the Sportarr metadata provider (it ships disabled); add your API key if your self-hosted instance protects images</p>
+              <p>3. Set the Sportarr base URL if you do not use https://sportarr.net</p>
+              <p>4. Create a TV Shows library that uses Sportarr metadata</p>
+            </div>
+            <a
+              href="https://github.com/Silo-Server/silo-plugin-metadata-sportarr/releases/latest"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center px-3 py-2 bg-teal-600 hover:bg-teal-700 text-white text-sm rounded-lg transition-colors w-fit mt-auto"
+            >
+              <ArrowDownTrayIcon className="w-4 h-4 mr-2" />
+              Download Silo Plugin
+            </a>
+          </div>
         </div>
 
         <p className="text-gray-500 text-xs mt-4">
-          Plugin downloads are fetched from the latest <a href="https://github.com/Sportarr/Sportarr/releases/latest" target="_blank" rel="noopener noreferrer" className="text-blue-400 hover:text-blue-300">GitHub release</a>.
+          Plugin downloads come from the latest GitHub release of the respective repository: <a href="https://github.com/Sportarr/Sportarr/releases/latest" target="_blank" rel="noopener noreferrer" className="text-blue-400 hover:text-blue-300">Sportarr</a> for Plex, Jellyfin, Emby and Kodi, <a href="https://github.com/Silo-Server/silo-plugin-metadata-sportarr/releases/latest" target="_blank" rel="noopener noreferrer" className="text-blue-400 hover:text-blue-300">Silo-Server</a> for Silo.
         </p>
       </div>
 

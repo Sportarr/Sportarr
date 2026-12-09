@@ -149,7 +149,7 @@ public class IndexerSearchService : IIndexerSearchService
     public async Task<List<ReleaseSearchResult>> SearchAllIndexersAsync(string query, int maxResultsPerIndexer = 10000, int? qualityProfileId = null, string? requestedPart = null, string? sport = null, bool enableMultiPartEpisodes = true, string? eventTitle = null, List<int>? leagueTags = null, List<SkippedIndexer>? skippedIndexers = null, bool allowHighlights = false, string? sportarrId = null, bool useCategoryFilter = true, bool interactiveSearch = true, string? leagueName = null)
         => (await SearchAllIndexersDetailedAsync(query, maxResultsPerIndexer, qualityProfileId, requestedPart, sport, enableMultiPartEpisodes, eventTitle, leagueTags, skippedIndexers, allowHighlights, sportarrId, useCategoryFilter, interactiveSearch, leagueName: leagueName)).Releases;
 
-    public async Task<SearchOperationOutcome> SearchAllIndexersDetailedAsync(string query, int maxResultsPerIndexer = 10000, int? qualityProfileId = null, string? requestedPart = null, string? sport = null, bool enableMultiPartEpisodes = true, string? eventTitle = null, List<int>? leagueTags = null, List<SkippedIndexer>? skippedIndexers = null, bool allowHighlights = false, string? sportarrId = null, bool useCategoryFilter = true, bool interactiveSearch = true, bool forceRefresh = false, bool cacheSuccessfulSources = false, string? leagueName = null)
+    public async Task<SearchOperationOutcome> SearchAllIndexersDetailedAsync(string query, int maxResultsPerIndexer = 10000, int? qualityProfileId = null, string? requestedPart = null, string? sport = null, bool enableMultiPartEpisodes = true, string? eventTitle = null, List<int>? leagueTags = null, List<SkippedIndexer>? skippedIndexers = null, bool allowHighlights = false, string? sportarrId = null, bool useCategoryFilter = true, bool interactiveSearch = true, bool forceRefresh = false, bool cacheSuccessfulSources = false, string? leagueName = null, string? monitoredParts = null)
     {
         _logger.LogInformation("[Indexer Search] Searching all indexers for: {Query}", query);
 
@@ -157,7 +157,8 @@ public class IndexerSearchService : IIndexerSearchService
         var sourceCache = cacheSuccessfulSources ? _sourceOutcomes : null;
         var cachedExpiries = new System.Collections.Concurrent.ConcurrentBag<DateTimeOffset>();
         var fetchedOutcomes = new System.Collections.Concurrent.ConcurrentBag<(string Key, IndexerSearchOutcome Outcome)>();
-        var cacheDuration = (await _configService.GetConfigAsync()).SearchCacheDuration;
+        var config = await _configService.GetConfigAsync();
+        var cacheDuration = config.SearchCacheDuration;
 
         // Lock for thread-safe appends to skippedIndexers from parallel tasks
         var skipLock = new object();
@@ -409,7 +410,8 @@ public class IndexerSearchService : IIndexerSearchService
                 sourceCache?.Store(fetched.Key, fetched.Outcome, cacheDuration);
 
         await EvaluateReleasesAsync(allResults, qualityProfileId, requestedPart, sport,
-            enableMultiPartEpisodes, eventTitle, leagueTags, allowHighlights, leagueName);
+            enableMultiPartEpisodes, eventTitle, leagueTags, allowHighlights, leagueName,
+            monitoredParts, config.AcceptAnyMonitoredPart);
 
         // Sort by ranking priority (quality trumps all):
         // 1. Approved status (approved first)
@@ -453,7 +455,9 @@ public class IndexerSearchService : IIndexerSearchService
         string? eventTitle,
         List<int>? leagueTags = null,
         bool allowHighlights = false,
-        string? leagueName = null)
+        string? leagueName = null,
+        string? monitoredParts = null,
+        bool acceptAnyMonitoredPart = false)
     {
         // Load release profiles for keyword filtering.
         var releaseProfiles = await _releaseProfileService.LoadReleaseProfilesAsync();
@@ -521,7 +525,9 @@ public class IndexerSearchService : IIndexerSearchService
                 config.DefaultSportsRuntimeMinutes,
                 isPack,
                 allowHighlights,
-                leagueName: leagueName);
+                leagueName: leagueName,
+                monitoredParts: monitoredParts,
+                acceptAnyMonitoredPart: acceptAnyMonitoredPart);
 
             // Update release with evaluation results
             release.Score = evaluation.TotalScore;

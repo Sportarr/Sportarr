@@ -623,6 +623,9 @@ namespace Sportarr.Api.Migrations
                     b.Property<int>("PostImportMode")
                         .HasColumnType("INTEGER");
 
+                    b.Property<bool>("PreserveOnReplacement")
+                        .HasColumnType("INTEGER");
+
                     b.Property<int>("Priority")
                         .HasColumnType("INTEGER");
 
@@ -1415,6 +1418,9 @@ namespace Sportarr.Api.Migrations
                         .HasColumnType("TEXT");
 
                     b.Property<int?>("PartNumber")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("PartUnmonitoredByScan")
                         .HasColumnType("INTEGER");
 
                     b.Property<string>("Quality")
@@ -2367,6 +2373,9 @@ namespace Sportarr.Api.Migrations
                         .HasColumnType("TEXT");
 
                     b.Property<string>("SessionTypeQualityProfiles")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("SessionTypeRetentionDays")
                         .HasColumnType("TEXT");
 
                     b.Property<int>("SpecialEventsMonitorType")

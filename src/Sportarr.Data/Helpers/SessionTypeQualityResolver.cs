@@ -23,6 +23,30 @@ namespace Sportarr.Api.Helpers;
 /// </summary>
 public static class SessionTypeQualityResolver
 {
+    /// <summary>
+    /// Classifies an event title into a session/event type name the same way the
+    /// monitoring filters do: motorsport session names for motorsport leagues,
+    /// fighting/wrestling event type names for fighting leagues. Returns null
+    /// when the sport is not classified or the title does not classify.
+    /// </summary>
+    public static string? ClassifyType(League league, string? eventTitle)
+    {
+        if (string.IsNullOrWhiteSpace(eventTitle))
+            return null;
+
+        if (EventPartDetector.IsMotorsport(league.Sport))
+        {
+            return EventPartDetector.DetectMotorsportSessionType(eventTitle, league.Name);
+        }
+        else if (EventPartDetector.IsFightingSport(league.Sport))
+        {
+            var fightingType = EventPartDetector.DetectFightingEventTypeName(eventTitle, league.Name);
+            return string.IsNullOrEmpty(fightingType) ? null : fightingType;
+        }
+
+        return null;
+    }
+
     public static int? Resolve(League league, string? eventTitle)
     {
         if (string.IsNullOrWhiteSpace(league.SessionTypeQualityProfiles) || string.IsNullOrWhiteSpace(eventTitle))
@@ -41,16 +65,7 @@ public static class SessionTypeQualityResolver
         if (map == null || map.Count == 0)
             return null;
 
-        string? typeName = null;
-        if (EventPartDetector.IsMotorsport(league.Sport))
-        {
-            typeName = EventPartDetector.DetectMotorsportSessionType(eventTitle, league.Name);
-        }
-        else if (EventPartDetector.IsFightingSport(league.Sport))
-        {
-            var fightingType = EventPartDetector.DetectFightingEventTypeName(eventTitle, league.Name);
-            typeName = string.IsNullOrEmpty(fightingType) ? null : fightingType;
-        }
+        var typeName = ClassifyType(league, eventTitle);
 
         if (typeName == null)
             return null;

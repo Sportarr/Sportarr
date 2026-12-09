@@ -147,6 +147,8 @@ public class Config
     public bool RenameEvents { get; set; } = false;
     public bool ReplaceIllegalCharacters { get; set; } = true;
     public bool EnableMultiPartEpisodes { get; set; } = true; // Detect and name multi-part episodes (Early Prelims, Prelims, Main Card) for Fighting sports
+    // Fighting sports: accept a release that names any of the monitored parts instead of requiring an exact part match.
+    public bool AcceptAnyMonitoredPart { get; set; } = false;
     public string SeriesFolderFormat { get; set; } = "{Series}";
     public string SeasonFolderFormat { get; set; } = "Season {Season}";
     public bool CreateEventFolders { get; set; } = true;

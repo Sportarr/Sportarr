@@ -312,15 +312,17 @@ export default function DvrRecordingsSettings() {
         scheduledStart: localInputToUtcIso(formData.scheduledStart, timezone),
         scheduledEnd: localInputToUtcIso(formData.scheduledEnd, timezone),
       };
-      const response = await apiClient.post<DvrRecording>('/dvr/recordings', payload);
-      setRecordings(prev => [response.data, ...prev]);
+      await apiClient.post<DvrRecording>('/dvr/recordings', payload);
+      // Reload so the replaced row shows Cancelled until the next 30s poll.
+      await loadRecordings();
       setShowScheduleModal(false);
       setFormData(defaultFormData);
       await loadStats();
       toast.success('Recording Scheduled', { description: `${formData.eventTitle} has been scheduled` });
     } catch (err: any) {
-      setError(err.message || 'Failed to schedule recording');
-      toast.error('Failed to schedule recording', { description: err.message });
+      const message = err.response?.data?.error || err.message || 'Failed to schedule recording';
+      setError(message);
+      toast.error('Failed to schedule recording', { description: message });
     }
   };
 

@@ -218,6 +218,7 @@ export default function LeagueSearchPage() {
       sessionTypeQualityProfiles,
       enableDvr,
       monitoredFacets,
+      sessionTypeRetentionDays,
     }: {
       league: League;
       monitoredTeamIds: string[];
@@ -243,6 +244,7 @@ export default function LeagueSearchPage() {
       sessionTypeQualityProfiles?: string | null;
       enableDvr?: boolean;
       monitoredFacets?: string | null;
+      sessionTypeRetentionDays?: string | null;
     }) => {
       // Teamless sports (motorsport, golf, darts, climbing, gambling, individual
       // tennis, badminton, table tennis, snooker) and fighting leagues that
@@ -268,6 +270,7 @@ export default function LeagueSearchPage() {
         monitoredSessionTypes: monitoredSessionTypes,
         monitoredEventTypes: monitoredEventTypes,
         sessionTypeQualityProfiles: sessionTypeQualityProfiles ?? null,
+        sessionTypeRetentionDays: sessionTypeRetentionDays ?? null,
         monitoredFacets: monitoredFacets ?? null,
         searchQueryTemplate: searchQueryTemplate,
         tags: tags,
@@ -372,7 +375,8 @@ export default function LeagueSearchPage() {
       sessionTypeQualityProfiles,
       rootFolderId,
       enableDvr,
-      monitoredFacets
+      monitoredFacets,
+      sessionTypeRetentionDays
     }: {
       leagueId: number;
       monitoredTeamIds: string[];
@@ -402,6 +406,7 @@ export default function LeagueSearchPage() {
       rootFolderId?: number | null;
       enableDvr?: boolean;
       monitoredFacets?: string | null;
+      sessionTypeRetentionDays?: string | null;
     }) => {
       // Teamless sports auto-monitor; other sports require at least one selected team.
       const teamless = isTeamlessSport(sport, leagueName, sportFormat) || usesFightingEventTypes(sport, leagueName);
@@ -418,6 +423,7 @@ export default function LeagueSearchPage() {
         monitoredSessionTypes: monitoredSessionTypes,
         monitoredEventTypes: monitoredEventTypes,
         sessionTypeQualityProfiles: sessionTypeQualityProfiles ?? null,
+        sessionTypeRetentionDays: sessionTypeRetentionDays ?? null,
         monitoredFacets: monitoredFacets ?? null,
         applyMonitoredPartsToEvents: applyMonitoredPartsToEvents,
         searchQueryTemplate: searchQueryTemplate,
@@ -582,6 +588,7 @@ export default function LeagueSearchPage() {
     enableDvr: boolean,
     _keepAllEvents?: boolean,
     monitoredFacets?: string | null,
+    sessionTypeRetentionDays?: string | null,
   ) => {
     void _keepAllEvents;
     const modalData = addModalDataRef.current;
@@ -614,7 +621,8 @@ export default function LeagueSearchPage() {
         sessionTypeQualityProfiles,
         rootFolderId,
         enableDvr,
-        monitoredFacets
+        monitoredFacets,
+        sessionTypeRetentionDays
       });
     } else {
       addLeagueMutation.mutate({
@@ -641,7 +649,8 @@ export default function LeagueSearchPage() {
         allowHighlights,
         sessionTypeQualityProfiles,
         enableDvr,
-        monitoredFacets
+        monitoredFacets,
+        sessionTypeRetentionDays
       });
     }
   };

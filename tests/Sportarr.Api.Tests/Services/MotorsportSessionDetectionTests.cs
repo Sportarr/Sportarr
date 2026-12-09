@@ -1,3 +1,5 @@
+using Microsoft.Extensions.Logging;
+using Moq;
 using Sportarr.Api.Services;
 using FluentAssertions;
 
@@ -59,5 +61,48 @@ public class MotorsportSessionDetectionTests
         // No session vocabulary present — should not be force-mapped to anything.
         EventPartDetector.DetectMultilingualSession("formula 1 2026 monaco 1080p web")
             .Should().BeNull();
+    }
+
+    // --- MotoGP "Gear Up" pre-show (issue #462) ---
+
+    [Theory]
+    [InlineData("MotoGP.2026.Round06.Spain.Catalunya.Gear.Up.WEB-DL.1080p.H264.English-MWR")]
+    [InlineData("MotoGP 2026 Round18 Australia Gear Up WEB DL 1080p H264 English MWR")]
+    public void GearUpRelease_IsDetectedAsPreShow(string title)
+    {
+        EventPartDetector.DetectMotorsportSessionFromFilename(title, "MotoGP")
+            .Should().Be("Pre-Show");
+
+        EventPartDetector.DetectMotorsportSessionIdentity(title, "MotoGP", releaseTitle: true)
+            .Should().Be("Pre-Show");
+    }
+
+    [Fact]
+    public void GearUpRelease_WithNonSessionWord_IsStillDetectedAsPreShow()
+    {
+        // A Gear Up title is the pre-show programme even when an incidental
+        // word ("Preview") sits alongside it.
+        const string title = "MotoGP.2026.Round06.Spain.Catalunya.Gear.Up.Preview.WEB-DL.1080p.H264.English-MWR";
+
+        EventPartDetector.DetectMotorsportSessionFromFilename(title, "MotoGP")
+            .Should().Be("Pre-Show");
+
+        EventPartDetector.DetectMotorsportSessionIdentity(title, "MotoGP", releaseTitle: true)
+            .Should().Be("Pre-Show");
+    }
+
+    [Fact]
+    public void GearUpRelease_DetectorAgreesWithParser()
+    {
+        // The search path and the file name parser must keep naming the show the same.
+        const string title = "MotoGP.2026.Round06.Spain.Catalunya.Gear.Up.WEB-DL.1080p.H264.English-MWR";
+
+        var parser = new SportsFileNameParser(Mock.Of<ILogger<SportsFileNameParser>>());
+
+        var parserSession = parser.Parse(title).Session;
+        var detectorSession = EventPartDetector.DetectMotorsportSessionIdentity(title, "MotoGP", releaseTitle: true);
+
+        detectorSession.Should().Be("Pre-Show");
+        parserSession.Should().Be(detectorSession);
     }
 }

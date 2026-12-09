@@ -137,6 +137,11 @@ public class DownloadClient
     public bool RemoveCompletedDownloads { get; set; } = true; // Default ON for backwards compatibility
     public bool RemoveFailedDownloads { get; set; } = true;
 
+    // Keep the download in the client when RSS replaces it with a better release,
+    // instead of unconditionally deleting it. Used when an external manager owns
+    // retention (e.g. a tracker-tagged seed service).
+    public bool PreserveOnReplacement { get; set; } = false;
+
     // Blackhole client settings (TorrentBlackhole / UsenetBlackhole only).
     // BlackholeFolder is where grabbed .torrent/.nzb/.magnet files are written for the
     // external downloader to pick up; WatchFolder is where finished downloads appear.

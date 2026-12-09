@@ -15,6 +15,7 @@ public class LeagueEventSyncService
     private readonly SportarrApiClient _sportarrApiClient;
     private readonly FileRenameService _fileRenameService;
     private readonly IMetadataWriterService _metadataWriterService;
+    private readonly INotificationService _notificationService;
     private readonly ILogger<LeagueEventSyncService> _logger;
 
     // Track seasons that need episode renumbering due to date changes
@@ -24,6 +25,12 @@ public class LeagueEventSyncService
     // limits the events one sync asks about. The events past the cap stay
     // as they are until a later sync.
     private const int MaxStaleEventLookups = 50;
+
+    // TheSportsDB answers one season with at most this many events on its
+    // premium tier, and the hub seeds a season from that answer. This is
+    // the fallback count only: with no episode map to measure against, a
+    // season arriving at exactly this count may be missing events.
+    internal const int SeasonEventLimit = 3000;
 
     // Moves the lookup window on each sync in this process.
     private static int _lookupRound;
@@ -36,21 +43,36 @@ public class LeagueEventSyncService
     // Forgets the ids the hub answered with no event.
     internal static void ForgetEmptyLookups() => _emptyLookups.Clear();
 
+    // League-season pairs already announced as short, and when to
+    // announce them again. A season that stays short is announced at
+    // most once per TTL, not on every sync.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _shortSeasonNotices = new();
+    private static readonly TimeSpan ShortSeasonNoticeTtl = TimeSpan.FromHours(24);
+
+    // Forgets the short-season announcements.
+    internal static void ForgetShortSeasonNotices() => _shortSeasonNotices.Clear();
+
     public LeagueEventSyncService(
         SportarrDbContext db,
         SportarrApiClient sportarrApiClient,
         FileRenameService fileRenameService,
         IMetadataWriterService metadataWriterService,
         EventStreamService eventStream,
-        ILogger<LeagueEventSyncService> logger)
+        INotificationService notificationService,
+        ILogger<LeagueEventSyncService> logger,
+        EpgSchedulingService epgSchedulingService)
     {
         _db = db;
         _sportarrApiClient = sportarrApiClient;
         _fileRenameService = fileRenameService;
         _metadataWriterService = metadataWriterService;
         _eventStream = eventStream;
+        _notificationService = notificationService;
         _logger = logger;
+        _epgSchedulingService = epgSchedulingService;
     }
+
+    private readonly EpgSchedulingService _epgSchedulingService;
 
     private readonly EventStreamService _eventStream;
 
@@ -687,6 +709,22 @@ public class LeagueEventSyncService
                     season);
             }
 
+            // A season the source answered short of the events the hub holds
+            // is cut. The hub numbers a season sequentially, so the highest
+            // episode number is the count the hub holds, and an answer below
+            // it is short at any size. The source limit is the fallback when
+            // no episode map arrives.
+            var seasonIsShort = apiEpisodeMap is { Count: > 0 }
+                ? events.Count < apiEpisodeMap.Values.Max()
+                : events.Count == SeasonEventLimit;
+            if (seasonIsShort)
+            {
+                result.PossiblyTruncatedSeasons.Add(season);
+                _logger.LogWarning(
+                    "[League Event Sync] Season {Season}: the data source answered with {Answered} events. The season may be missing events; a later sync may bring more.",
+                    season, events.Count);
+            }
+
             // Filter events by monitored teams if team-based filtering is enabled.
             // Finals and playoff rounds can bypass the filter when the league
             // opts in (MonitorFinals / MonitorPlayoffs) — users who follow one
@@ -884,7 +922,7 @@ public class LeagueEventSyncService
             {
                 try
                 {
-                    ProcessEvent(apiEvent, league, result, currentSeason, latestSeasonWithData, apiEpisodeMap,
+                    await ProcessEventAsync(apiEvent, league, result, currentSeason, latestSeasonWithData, apiEpisodeMap,
                         existingByExternalId, teamsByExternalId, scheduledRecordingsByEventId,
                         localByDateTitle, apiIds, adoptedLocalEventIds, cupStageSizes, monitoredTeamIds,
                         existingByTsdbId, staleByDateTitle, repeatedSignatures);
@@ -932,10 +970,19 @@ public class LeagueEventSyncService
                 processingFailedSeasons.Add(season);
             }
 
+            // A short answer is not a complete season: the events the
+            // answer left out can still be local. Record the season as
+            // failed so the removal pass holds those rows until a sync
+            // gets the whole season.
+            //
             // An empty answer, or one with no ids, is not proof that the
-            // season holds nothing. The stale cleanup checks these seasons
-            // again below.
-            if (originalEventCount > 0 && apiExternalIds.Count > 0)
+            // season holds nothing either. The stale cleanup checks these
+            // seasons again below.
+            if (seasonIsShort)
+            {
+                failedSeasons.Add(season);
+            }
+            else if (originalEventCount > 0 && apiExternalIds.Count > 0)
             {
                 completeSeasons.Add(season);
             }
@@ -1848,6 +1895,45 @@ public class LeagueEventSyncService
         result.Message = $"Synced {result.NewCount} new events, updated {result.UpdatedCount} events, skipped {result.SkippedCount} duplicates";
         _logger.LogInformation("[League Event Sync] Completed: {Message}", result.Message);
 
+        // The system notification. The scheduled sync passes discard the
+        // result, so the note goes out from here, naming every season the
+        // source answered short. A season that stays short is announced
+        // once per TTL, not on every sync.
+        var noticeNow = DateTime.UtcNow;
+        var unannouncedSeasons = result.PossiblyTruncatedSeasons
+            .Where(s => !_shortSeasonNotices.TryGetValue($"{league.Id}|{s}", out var announced) || announced <= noticeNow)
+            .ToList();
+        if (unannouncedSeasons.Count > 0)
+        {
+            try
+            {
+                var delivered = await _notificationService.SendNotificationAsync(
+                    NotificationTrigger.OnHealthIssue,
+                    $"Incomplete season: {league.Name}",
+                    result.DescribePossiblyTruncatedSeasons()!,
+                    new NotificationEventData
+                    {
+                        League = league.Name,
+                        LeagueId = league.Id,
+                        Sport = league.Sport,
+                    },
+                    league.Tags);
+                // Remember only a delivered announcement, so a season
+                // nobody was told about is announced again next sync.
+                if (delivered)
+                {
+                    foreach (var s in result.PossiblyTruncatedSeasons)
+                    {
+                        _shortSeasonNotices[$"{league.Id}|{s}"] = noticeNow + ShortSeasonNoticeTtl;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "[League Event Sync] Failed to send the short-season notification for '{League}'", league.Name);
+            }
+        }
+
         // Baseline/proof line. eventsProcessed is the work the per-event
         // loop actually touched; dbCommands divided by eventsProcessed is
         // the N+1 ratio we expect to collapse toward ~1-per-season.
@@ -2262,7 +2348,10 @@ public class LeagueEventSyncService
                 league.Name = fullDetails.Name;
             }
             league.SportFormat = LeagueSportRules.NormalizeSportFormat(fullDetails.SportFormat) ?? league.SportFormat;
-            if (!string.IsNullOrEmpty(fullDetails.AlternateName)) league.AlternateName = fullDetails.AlternateName;
+            // Names the user added in league settings stay. Upstream's list
+            // comes first and any extra names the row already had are kept
+            // after it, so an alias like "Формула 1" survives a refresh.
+            league.AlternateName = MergeAlternateNames(fullDetails.AlternateName, league.AlternateName);
             if (!string.IsNullOrEmpty(fullDetails.LogoUrl))       league.LogoUrl = fullDetails.LogoUrl;
             if (!string.IsNullOrEmpty(fullDetails.BannerUrl))     league.BannerUrl = fullDetails.BannerUrl;
             if (!string.IsNullOrEmpty(fullDetails.PosterUrl))     league.PosterUrl = fullDetails.PosterUrl;
@@ -2292,21 +2381,39 @@ public class LeagueEventSyncService
     }
 
     /// <summary>
-    /// Move a scheduled recording to a new start and keep its length. The
-    /// end and the extension baseline move by the same amount, so a time
-    /// change does not count as an extension. The write runs only when the
-    /// row still holds the times that were read, so it cannot undo an
-    /// extension that came in the meantime. Returns false when the row
-    /// changed. The tracked row gets the new times as saved values, so a
-    /// later save does not write them again.
+    /// Combine upstream's alternate league names with the ones already on the
+    /// row. Upstream's text is kept as it is, and every existing name it does
+    /// not list (compared without case) is added after it. With no upstream
+    /// value the existing names are left alone. Separators match the ones
+    /// release matching splits on.
     /// </summary>
-    internal static bool TryRealignScheduledRecording(SportarrDbContext db, DvrRecording rec, DateTime newStart)
+    internal static string? MergeAlternateNames(string? upstream, string? existing)
+    {
+        if (string.IsNullOrWhiteSpace(upstream)) return existing;
+        var separators = new[] { ',', '|', '/' };
+        var options = StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries;
+        var known = new HashSet<string>(upstream.Split(separators, options), StringComparer.OrdinalIgnoreCase);
+        var kept = string.IsNullOrWhiteSpace(existing)
+            ? new List<string>()
+            : existing.Split(separators, options).Where(name => known.Add(name)).ToList();
+        return kept.Count == 0 ? upstream : upstream + ", " + string.Join(", ", kept);
+    }
+
+    /// <summary>
+    /// Move a scheduled recording to new start and end times. The extension
+    /// baseline moves by the same amount as the end, so a time change does
+    /// not count as an extension. The write runs only when the row still
+    /// holds the times that were read, so it cannot undo an extension that
+    /// came in the meantime. Returns false when the row changed. The tracked
+    /// row gets the new times as saved values, so a later save does not
+    /// write them again.
+    /// </summary>
+    internal static bool TryMoveScheduledRecording(SportarrDbContext db, DvrRecording rec, DateTime newStart, DateTime newEnd)
     {
         var oldStart = rec.ScheduledStart;
         var oldEnd = rec.ScheduledEnd;
-        var drift = newStart - oldStart;
-        var newEnd = oldEnd + drift;
-        var newOriginal = rec.OriginalScheduledEnd + drift;
+        var endDrift = newEnd - oldEnd;
+        var newOriginal = rec.OriginalScheduledEnd + endDrift;
         var changed = db.DvrRecordings
             .Where(r => r.Id == rec.Id && r.Status == DvrRecordingStatus.Scheduled &&
                         r.ScheduledStart == oldStart && r.ScheduledEnd == oldEnd)
@@ -2329,6 +2436,28 @@ public class LeagueEventSyncService
             property.OriginalValue = value;
             property.IsModified = false;
         }
+    }
+
+    /// <summary>
+    /// Move a scheduled recording to a new start and keep its length.
+    /// </summary>
+    internal static bool TryRealignScheduledRecording(SportarrDbContext db, DvrRecording rec, DateTime newStart)
+        => TryMoveScheduledRecording(db, rec, newStart, rec.ScheduledEnd + (newStart - rec.ScheduledStart));
+
+    /// <summary>
+    /// Whether the guide lists the event on this recording's channel. The
+    /// recording row does not carry its channel, so it is loaded fresh.
+    /// </summary>
+    private async Task<bool> GuideListsEventAsync(DvrRecording rec, Event evt)
+    {
+        var channel = await _db.IptvChannels
+            .AsNoTracking()
+            .FirstOrDefaultAsync(c => c.Id == rec.ChannelId);
+        if (channel == null)
+        {
+            return false;
+        }
+        return await _epgSchedulingService.FindMatchingEpgProgramAsync(evt, channel) != null;
     }
 
     internal static (bool Changed, bool DateChanged) ApplyBroadcastDate(Event existingEvent, Event apiEvent)
@@ -2357,7 +2486,7 @@ public class LeagueEventSyncService
     /// Process a single event from Sportarr API API
     /// </summary>
     /// <param name="apiEpisodeMap">Episode numbers from sportarr.net API (ExternalId -> EpisodeNumber). If null, falls back to local calculation.</param>
-    private void ProcessEvent(Event apiEvent, League league, LeagueEventSyncResult result, string currentSeason, string latestSeasonWithData,
+    private async Task ProcessEventAsync(Event apiEvent, League league, LeagueEventSyncResult result, string currentSeason, string latestSeasonWithData,
         Dictionary<string, int>? apiEpisodeMap,
         Dictionary<string, Event> existingByExternalId,
         Dictionary<string, Team> teamsByExternalId,
@@ -2542,6 +2671,15 @@ public class LeagueEventSyncService
             {
                 if (rec.ScheduledStart == existingEvent.EventDate)
                 {
+                    continue;
+                }
+                // The guide is evidence: a recording that follows it keeps
+                // its times when the event time did not change in this sync.
+                if (!dateChanged && await GuideListsEventAsync(rec, existingEvent))
+                {
+                    _logger.LogInformation(
+                        "[League Event Sync] Recording {RecordingId} follows the guide; its times stay",
+                        rec.Id);
                     continue;
                 }
                 var drift = existingEvent.EventDate - rec.ScheduledStart;
@@ -3432,6 +3570,11 @@ public class LeagueEventSyncResult
     // events that involve none of the followed teams.
     public int FilteredOutCount { get; set; }
 
+    // Seasons the data source answered short of the events the hub
+    // holds. A short season may be missing events the source has not
+    // sent yet.
+    public List<string> PossiblyTruncatedSeasons { get; } = new();
+
     /// <summary>
     /// A plain sentence that says why a sync found nothing, or null when it
     /// found, changed or removed at least one event. A sync with an empty
@@ -3456,5 +3599,24 @@ public class LeagueEventSyncResult
             return "Sportarr's data source did not return any events for this league. It may be busy or offline. Try Sync again later.";
 
         return "Sportarr's data source has no events for this league yet. Try Sync again later.";
+    }
+
+    /// <summary>
+    /// Names the seasons the data source answered short, or null when
+    /// none were. A short season may hold more events; the rest can
+    /// arrive on a later sync.
+    /// </summary>
+    public string? DescribePossiblyTruncatedSeasons()
+    {
+        if (PossiblyTruncatedSeasons.Count == 0)
+            return null;
+
+        var seasons = string.Join(", ", PossiblyTruncatedSeasons);
+        if (PossiblyTruncatedSeasons.Count == 1)
+        {
+            return $"The data source answered season {seasons} with fewer events than the hub holds. The season may have more events. Try Sync again later.";
+        }
+
+        return $"The data source answered seasons {seasons} with fewer events than the hub holds. These seasons may have more events. Try Sync again later.";
     }
 }

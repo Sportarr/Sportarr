@@ -1359,4 +1359,9 @@ public class ScheduleDvrRecordingRequest
     /// provider's timeshift archive after the event ends.
     /// </summary>
     public DvrRecordingMethod Method { get; set; } = DvrRecordingMethod.Live;
+
+    /// <summary>
+    /// Manual schedules replace the event's own Scheduled rows and skip them in the conflict check.
+    /// </summary>
+    public bool IsManual { get; set; }
 }

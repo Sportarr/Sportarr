@@ -279,7 +279,8 @@
   background-color: var(--sportarr-panel-hover);
   border-color: var(--sportarr-red, #dc2626);
 }
-.md-typeset .server-cards .server-card img {
+.md-typeset .server-cards .server-card img,
+.md-typeset .server-cards .server-card svg {
   border: none;
   background: transparent;
   flex-shrink: 0;

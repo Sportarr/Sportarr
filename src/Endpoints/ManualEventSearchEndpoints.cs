@@ -275,7 +275,8 @@ app.MapPost("/api/event/{eventId:int}/search", async (
                     useCategoryFilter: false,
                     forceRefresh: forceRefresh,
                     cacheSuccessfulSources: true,
-                    leagueName: evt.League?.Name);
+                    leagueName: evt.League?.Name,
+                    monitoredParts: evt.MonitoredParts ?? evt.League?.MonitoredParts);
 
                 results = outcome.Releases;
                 searchDiagnostics.AddRange(outcome.Diagnostics);
@@ -334,16 +335,21 @@ app.MapPost("/api/event/{eventId:int}/search", async (
             await indexerSearchService.EvaluateReleasesAsync(allResults, qualityProfileId, part, evt.Sport,
                 usesParts, evt.Title, evt.League?.Tags,
                 allowHighlights: evt.League?.AllowHighlights ?? false,
-                leagueName: evt.League?.Name);
+                leagueName: evt.League?.Name,
+                monitoredParts: evt.MonitoredParts ?? evt.League?.MonitoredParts,
+                acceptAnyMonitoredPart: config.AcceptAnyMonitoredPart);
         }
-        else
+        // Fresh results from indexers are already evaluated; the part the
+        // release fills is stamped onto the release below.
+
+        // The accept-any-monitored-part toggle accepts a release that names a
+        // monitored part even when it misses the requested part; stamp that
+        // part instead of the requested one.
+        foreach (var release in allResults)
         {
-            // Fresh results from indexers - IndexerSearchService already evaluated with quality profile
-            // Just set the part for tracking. Caching happened per query above.
-            foreach (var release in allResults)
-            {
-                release.Part = part;
-            }
+            release.Part = config.AcceptAnyMonitoredPart
+                ? MonitoredEffectivePart(release, part, evt, partDetector)
+                : part;
         }
     }
 
@@ -366,7 +372,8 @@ app.MapPost("/api/event/{eventId:int}/search", async (
         var earlyLimit = ReleaseMatchingService.ResolveEarlyReleaseLimit(result, earlyReleaseLimits);
         var matchResult = releaseMatchingService.ValidateRelease(result, evt, part, usesParts,
             earlyReleaseLimitDays: earlyLimit, roundRaceNumbers: roundRaceNumbers,
-            knownLeagues: knownLeagues, datePeers: datePeers);
+            knownLeagues: knownLeagues, datePeers: datePeers,
+            acceptAnyMonitoredPart: config.AcceptAnyMonitoredPart);
 
         if (matchResult.IsHardRejection)
         {
@@ -428,14 +435,27 @@ app.MapPost("/api/event/{eventId:int}/search", async (
             await indexerSearchService.EvaluateReleasesAsync(uniqueProbeResults, qualityProfileId, part, evt.Sport,
                 usesParts, evt.Title, evt.League?.Tags,
                 allowHighlights: evt.League?.AllowHighlights ?? false,
-                leagueName: evt.League?.Name);
+                leagueName: evt.League?.Name,
+                monitoredParts: evt.MonitoredParts ?? evt.League?.MonitoredParts,
+                acceptAnyMonitoredPart: config.AcceptAnyMonitoredPart);
+
+            // The accept-any-monitored-part toggle accepts a release that
+            // names a monitored part even when it misses the requested part;
+            // stamp that part instead of the requested one.
+            foreach (var release in uniqueProbeResults)
+            {
+                release.Part = config.AcceptAnyMonitoredPart
+                    ? MonitoredEffectivePart(release, part, evt, partDetector)
+                    : part;
+            }
 
             foreach (var release in uniqueProbeResults)
             {
                 var earlyLimit = ReleaseMatchingService.ResolveEarlyReleaseLimit(release, earlyReleaseLimits);
                 var matchResult = releaseMatchingService.ValidateRelease(release, evt, part,
                     usesParts, earlyReleaseLimitDays: earlyLimit,
-                    roundRaceNumbers: roundRaceNumbers, knownLeagues: knownLeagues, datePeers: datePeers);
+                    roundRaceNumbers: roundRaceNumbers, knownLeagues: knownLeagues, datePeers: datePeers,
+                    acceptAnyMonitoredPart: config.AcceptAnyMonitoredPart);
                 if (matchResult.IsHardRejection)
                 {
                     release.Rejections.AddRange(matchResult.Rejections);
@@ -593,7 +613,8 @@ app.MapPost("/api/event/{eventId:int}/search-pack", async (
                     sportarrId: sportarrId,
                     useCategoryFilter: false,
                     cacheSuccessfulSources: true,
-                    leagueName: evt.League?.Name);
+                    leagueName: evt.League?.Name,
+                    monitoredParts: evt.MonitoredParts ?? evt.League?.MonitoredParts);
                 if (outcome.CanCache)
                     searchResultCache.Store(cacheKey, outcome.Releases, packConfig.SearchCacheDuration,
                         searchComplete: outcome.SatisfiesRequest, diagnostics: outcome.Diagnostics,
@@ -606,7 +627,8 @@ app.MapPost("/api/event/{eventId:int}/search-pack", async (
         skippedIndexers.AddRange(cached.SkippedIndexers);
         var results = searchResultCache.ToSearchResults(cached);
         await indexerSearchService.EvaluateReleasesAsync(results, qualityProfile?.Id, null, evt.Sport,
-            true, evt.Title, evt.League?.Tags, evt.League?.AllowHighlights ?? false, evt.League?.Name);
+            true, evt.Title, evt.League?.Tags, evt.League?.AllowHighlights ?? false, evt.League?.Name,
+            evt.MonitoredParts ?? evt.League?.MonitoredParts, packConfig.AcceptAnyMonitoredPart);
         return results;
     }
 
@@ -652,7 +674,8 @@ app.MapPost("/api/event/{eventId:int}/search-pack", async (
         var matchResult = releaseMatchingService.ValidateRelease(
             result, evt, null, packUsesParts,
             roundRaceNumbers: roundRaceNumbers, knownLeagues: knownLeagues,
-            datePeers: datePeers);
+            datePeers: datePeers,
+            acceptAnyMonitoredPart: packConfig.AcceptAnyMonitoredPart);
         if (matchResult.Rejections.Any())
         {
             result.Rejections.AddRange(matchResult.Rejections);
@@ -764,5 +787,15 @@ app.MapPost("/api/event/{eventId:int}/search-pack", async (
                 result.Rejections.Add("Release is blocklisted");
             }
         }
+    }
+
+    /// <summary>
+    /// The part a release fills when the accept-any-monitored-part toggle is on.
+    /// Delegates to the shared rule in PartIdentityResolver.MonitoredPartFill.
+    /// </summary>
+    private static string? MonitoredEffectivePart(ReleaseSearchResult release, string? requestedPart, Event evt, EventPartDetector partDetector)
+    {
+        var detected = partDetector.DetectPart(release.Title, evt.Sport ?? string.Empty, evt.Title, evt.League?.Name)?.SegmentName;
+        return PartIdentityResolver.MonitoredPartFill(evt, release.Title, detected, requestedPart, true);
     }
 }

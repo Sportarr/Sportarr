@@ -157,6 +157,27 @@ public class DownloadOwnershipGuardControlTests
         Assert.Equal(1, rig.ClientTransport.Adds); Assert.Empty(state.Pending);
     }
 
+    // A grab replaced by a better release stays in the client. The superseded
+    // grab must not be re-adopted even though it is still in the client's category.
+    [Fact]
+    public async Task SupersededGrabStillInClient_IsNotReadopted()
+    {
+        await using var rig = await DownloadOwnershipRaceHttpHarness.CreateAsync();
+        await rig.GrabAsync().WaitAsync(DownloadOwnershipRaceHttpHarness.TestTimeout);
+        await rig.WithDatabaseAsync(async db =>
+        {
+            db.DownloadQueue.Remove(await db.DownloadQueue.SingleAsync());
+            var grab = await db.GrabHistory.SingleAsync();
+            grab.Superseded = true;
+            await db.SaveChangesAsync();
+        });
+        await rig.DetectExternalAsync().WaitAsync(DownloadOwnershipRaceHttpHarness.TestTimeout);
+        await rig.DetectExternalAsync().WaitAsync(DownloadOwnershipRaceHttpHarness.TestTimeout);
+        var state = await rig.ReadAsync();
+        Assert.Empty(state.Queue); Assert.Empty(state.Pending); Assert.Empty(state.Files);
+        Assert.Equal(1, rig.ClientTransport.Adds);
+    }
+
     // Issue #442. A title match moved the queue row to another job id. The
     // grab still has its row, so it must not go into the queue a second time.
     [Fact]

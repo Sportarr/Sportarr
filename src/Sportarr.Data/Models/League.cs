@@ -257,6 +257,16 @@ public class League
     public string? SessionTypeQualityProfiles { get; set; }
 
     /// <summary>
+    /// Optional retention window per session/event type, stored as a JSON map of
+    /// type name to days (e.g. {"Qualifying":14} for motorsport sessions,
+    /// {"PPV":30} for fighting/wrestling event types). Types absent from the map
+    /// use League.RetentionDays. A mapped 0 keeps that type forever even when the
+    /// league window is positive; a positive mapped value applies even when the
+    /// league window is 0.
+    /// </summary>
+    public string? SessionTypeRetentionDays { get; set; }
+
+    /// <summary>
     /// Also monitor finals/championship events (Super Bowl, NBA Finals,
     /// cup finals) even when team-based filtering is active and the
     /// monitored teams are not playing. Users who follow one team usually
@@ -536,6 +546,9 @@ public class AddLeagueRequest
     /// <summary>JSON map of session/event type name to quality profile id (see League).</summary>
     public string? SessionTypeQualityProfiles { get; set; }
 
+    /// <summary>JSON map of session/event type name to retention days (see League).</summary>
+    public string? SessionTypeRetentionDays { get; set; }
+
     /// <summary>Monitor finals/championship events even when monitored teams aren't playing.</summary>
     public bool MonitorFinals { get; set; } = false;
 
@@ -590,6 +603,7 @@ public class AddLeagueRequest
             MonitoredEventTypes = MonitoredEventTypes,
             MonitoredFacets = MonitoredFacets,
             SessionTypeQualityProfiles = SessionTypeQualityProfiles,
+            SessionTypeRetentionDays = SessionTypeRetentionDays,
             MonitorFinals = FinalTeamMode.HasValue ? FinalTeamMode == SpecialEventTeamMode.AllTeams : MonitorFinals,
             MonitorPlayoffs = PlayoffTeamMode.HasValue ? PlayoffTeamMode == SpecialEventTeamMode.AllTeams : MonitorPlayoffs,
             MonitorPreseason = PreseasonTeamMode.HasValue ? PreseasonTeamMode == SpecialEventTeamMode.AllTeams : MonitorPreseason,
@@ -648,6 +662,7 @@ public class LeagueResponse
     public string? MonitoredEventTypes { get; set; }
     public string? MonitoredFacets { get; set; }
     public string? SessionTypeQualityProfiles { get; set; }
+    public string? SessionTypeRetentionDays { get; set; }
     public bool MonitorFinals { get; set; }
     public bool MonitorPlayoffs { get; set; }
     public bool MonitorPreseason { get; set; }
@@ -811,6 +826,7 @@ public class LeagueResponse
             MonitoredEventTypes = league.MonitoredEventTypes,
             MonitoredFacets = league.MonitoredFacets,
             SessionTypeQualityProfiles = league.SessionTypeQualityProfiles,
+            SessionTypeRetentionDays = league.SessionTypeRetentionDays,
             MonitorFinals = league.MonitorFinals,
             MonitorPlayoffs = league.MonitorPlayoffs,
             MonitorPreseason = league.MonitorPreseason,

@@ -21,7 +21,8 @@ public class FormulaOneSessionIndexTests
         IReadOnlyDictionary<int, int?> earlyLimits,
         IReadOnlyCollection<League> knownLeagues, IReadOnlyCollection<Event> datePeers,
         IReadOnlyDictionary<(int? LeagueId, string? Season, string? Round), List<int>> roundRaceNumbersByRound,
-        IReadOnlyDictionary<(int? LeagueId, string? Season), NascarVenueMatchContext> nascarVenues);
+        IReadOnlyDictionary<(int? LeagueId, string? Season), NascarVenueMatchContext> nascarVenues,
+        bool acceptAnyMonitoredPart);
 
     private static readonly League FormulaOne = new() { Id = 1, Name = "Formula 1", Sport = "Motorsport" };
 
@@ -229,7 +230,8 @@ public class FormulaOneSessionIndexTests
             new[] { FormulaOne },
             events,
             new Dictionary<(int? LeagueId, string? Season, string? Round), List<int>>(),
-            new Dictionary<(int? LeagueId, string? Season), NascarVenueMatchContext>());
+            new Dictionary<(int? LeagueId, string? Season), NascarVenueMatchContext>(),
+            false);
 
         result.Should().NotBeNull();
         result!.Id.Should().Be(expectedId);

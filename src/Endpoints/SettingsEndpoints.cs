@@ -64,6 +64,7 @@ app.MapGet("/api/settings", async (ConfigService configService, SportarrDbContex
         ReplaceIllegalCharacters = config.ReplaceIllegalCharacters,
         DownloadPropersAndRepacks = config.DownloadPropersAndRepacks,
         EnableMultiPartEpisodes = config.EnableMultiPartEpisodes,
+        AcceptAnyMonitoredPart = config.AcceptAnyMonitoredPart,
         StandardFileFormat = dbMediaSettings?.StandardFileFormat ?? "{Series} - {Season}{Episode}{Part} - {Event Title} - {Quality Full}",
         // Granular folder format settings
         LeagueFolderFormat = dbMediaSettings?.LeagueFolderFormat ?? "{Series}",
@@ -551,6 +552,10 @@ app.MapPut("/api/settings", async (AppSettings updatedSettings, ConfigService co
                 _ => "preferAndUpgrade",
             };
             config.EnableMultiPartEpisodes = mediaManagementSettings.EnableMultiPartEpisodes;
+            // A block without the new field, as from a cached pre-upgrade page,
+            // keeps the stored tick.
+            if (mediaManagementSettings.AcceptAnyMonitoredPart is bool acceptAnyMonitoredPart)
+                config.AcceptAnyMonitoredPart = acceptAnyMonitoredPart;
             config.CreateEventFolders = mediaManagementSettings.CreateEventFolders;
             config.DeleteEmptyFolders = mediaManagementSettings.DeleteEmptyFolders;
             config.SkipFreeSpaceCheck = mediaManagementSettings.SkipFreeSpaceCheck;

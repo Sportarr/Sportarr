@@ -101,6 +101,7 @@ app.MapPut("/api/downloadclient/{id:int}", async (int id, DownloadClient updated
     client.OlderPriority = updatedClient.OlderPriority;
     client.RemoveCompletedDownloads = updatedClient.RemoveCompletedDownloads;
     client.RemoveFailedDownloads = updatedClient.RemoveFailedDownloads;
+    client.PreserveOnReplacement = updatedClient.PreserveOnReplacement;
     client.PostImportMode = updatedClient.PostImportMode;
     client.BlackholeFolder = updatedClient.BlackholeFolder;
     client.WatchFolder = updatedClient.WatchFolder;
