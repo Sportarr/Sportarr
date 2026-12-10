@@ -161,6 +161,36 @@ public class IndexerStatusService
     public Task RecordSuccessHealthAsync(int indexerId) =>
         WithStatusLockAsync(indexerId, () => RecordSuccessCoreAsync(indexerId, countQuery: false));
 
+    // A saved test must not erase a failure or restriction which arrived while
+    // its request was in flight, or apply proof to a subsequently edited row.
+    // Query admission already reserved the request, so never count it again.
+    public Task<bool> RecordSavedTestSuccessAsync(Indexer tested, DateTime startedAt) =>
+        WithStatusLockAsync(tested.Id, async () =>
+        {
+            await using var db = await _dbFactory.CreateDbContextAsync();
+            var current = await db.Indexers.AsNoTracking().SingleOrDefaultAsync(i => i.Id == tested.Id);
+            if (current == null || !current.Enabled || current.Created != tested.Created
+                || current.LastModified != tested.LastModified || current.Type != tested.Type
+                || current.Url != tested.Url || current.ApiPath != tested.ApiPath
+                || current.ApiKey != tested.ApiKey || current.AdditionalParameters != tested.AdditionalParameters
+                || current.DisableSslCertificateValidation != tested.DisableSslCertificateValidation
+                || !current.Categories.SequenceEqual(tested.Categories))
+                return false;
+
+            var status = await db.IndexerStatuses.SingleOrDefaultAsync(s => s.IndexerId == tested.Id);
+            var now = DateTime.UtcNow;
+            if (status == null
+                || status.LastQueryFailure >= startedAt || status.LastFailure >= startedAt
+                || status.LastConnectionError >= startedAt
+                || status.QueryDisabledUntil > now || status.DisabledUntil > now
+                || status.RateLimitedUntil > now)
+                return false;
+
+            ApplyQuerySuccess(status, now);
+            await db.SaveChangesAsync();
+            return true;
+        });
+
     public Task RecordQueryFailureHealthAsync(int indexerId, string reason) =>
         WithStatusLockAsync(indexerId, () => RecordQueryFailureCoreAsync(indexerId, reason, countQuery: false));
 
@@ -371,31 +401,7 @@ public class IndexerStatusService
             db.IndexerStatuses.Add(status);
         }
 
-        // Reset query failure counters on success
-        status.QueryFailures = 0;
-        status.QueryDisabledUntil = null;
-        status.LastQueryFailure = null;
-        status.LastQueryFailureReason = null;
-
-        // Legacy: Reset old failure counters for backward compatibility
-        status.ConsecutiveFailures = 0;
-        status.LastFailure = null;
-        status.LastFailureReason = null;
-        status.DisabledUntil = null;
-
-        // Clear rate limiting only once it has actually elapsed. A request
-        // already in flight when the 429 landed would finish, report success,
-        // and wipe a backoff the indexer had just asked for.
-        if (status.RateLimitedUntil.HasValue && status.RateLimitedUntil.Value <= DateTime.UtcNow)
-        {
-            status.RateLimitedUntil = null;
-        }
-
-        // Reset connection error tracking on success
-        status.ConnectionErrors = 0;
-        status.LastConnectionError = null;
-
-        status.LastSuccess = DateTime.UtcNow;
+        ApplyQuerySuccess(status, DateTime.UtcNow);
 
         // Reset hourly counters if needed
         if (countQuery)
@@ -412,6 +418,35 @@ public class IndexerStatusService
         await db.SaveChangesAsync();
 
         _logger.LogDebug("[Indexer Status] Recorded success for indexer {IndexerId}", indexerId);
+    }
+
+    private static void ApplyQuerySuccess(IndexerStatus status, DateTime now)
+    {
+        // Reset query failure counters on success
+        status.QueryFailures = 0;
+        status.QueryDisabledUntil = null;
+        status.LastQueryFailure = null;
+        status.LastQueryFailureReason = null;
+
+        // Legacy: Reset old failure counters for backward compatibility
+        status.ConsecutiveFailures = 0;
+        status.LastFailure = null;
+        status.LastFailureReason = null;
+        status.DisabledUntil = null;
+
+        // Clear rate limiting only once it has actually elapsed. A request
+        // already in flight when the 429 landed would finish, report success,
+        // and wipe a backoff the indexer had just asked for.
+        if (status.RateLimitedUntil.HasValue && status.RateLimitedUntil.Value <= now)
+        {
+            status.RateLimitedUntil = null;
+        }
+
+        // Reset connection error tracking on success
+        status.ConnectionErrors = 0;
+        status.LastConnectionError = null;
+
+        status.LastSuccess = now;
     }
 
     /// <summary>

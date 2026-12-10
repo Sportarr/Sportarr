@@ -586,13 +586,16 @@ export default function IndexersSettings() {
     }
   };
 
-  const handleTestIndexer = async (indexer: Indexer | Partial<Indexer>) => {
+  const handleTestIndexer = async (indexer: Indexer | Partial<Indexer>, saved = false) => {
     try {
 
-      // Convert to API format for testing
-      const apiIndexer = toApiIndexer(indexer);
-
-      const response = await apiClient.post('/indexer/test', apiIndexer);
+      // Card tests use the persisted configuration and normal query admission.
+      // Add/edit form tests must never update the health of a saved row.
+      const savedQuery = saved && !!indexer.id &&
+        /^(Torznab|Newznab)$/i.test(indexer.implementation || '');
+      const response = savedQuery
+        ? await apiClient.post(`/indexer/${indexer.id}/test`)
+        : await apiClient.post('/indexer/test', toApiIndexer(indexer));
       const successMessage = response.data?.message || 'Connection successful!';
 
 
@@ -602,7 +605,7 @@ export default function IndexersSettings() {
       // <description>"). Surface it so the user can verify the
       // detection picked the right shape before saving.
       toast.success('Test Successful', {
-        description: successMessage.startsWith('Detected')
+        description: savedQuery || successMessage.startsWith('Detected')
           ? successMessage
           : `Successfully connected to ${indexer.name || 'indexer'}`,
       });
@@ -1399,7 +1402,7 @@ export default function IndexersSettings() {
                 {/* Actions */}
                 <div className="flex items-center space-x-2 ml-auto">
                   <button
-                    onClick={() => handleTestIndexer(indexer)}
+                    onClick={() => handleTestIndexer(indexer, true)}
                     className="p-2 text-gray-400 hover:text-white hover:bg-gray-800 rounded transition-colors"
                     title="Test"
                   >

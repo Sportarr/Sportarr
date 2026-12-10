@@ -624,7 +624,23 @@ app.MapPost("/api/indexer/caps", async (
     }
 });
 
-// API: Test indexer connection
+// Test the persisted row, not arbitrary or unsaved client-supplied settings.
+app.MapPost("/api/indexer/{id:int}/test", async (
+    int id,
+    SportarrDbContext db,
+    IndexerSearchService indexerSearchService) =>
+{
+    var indexer = await db.Indexers.AsNoTracking().SingleOrDefaultAsync(i => i.Id == id);
+    if (indexer is null)
+        return Results.NotFound(new { success = false, message = "Indexer not found" });
+
+    var (success, message) = await indexerSearchService.TestSavedIndexerAsync(indexer);
+    return success
+        ? Results.Ok(new { success, message })
+        : Results.BadRequest(new { success, message });
+});
+
+// API: Test indexer connection (diagnostic only; unsaved settings)
 app.MapPost("/api/indexer/test", async (
     HttpRequest request,
     IndexerSearchService indexerSearchService,

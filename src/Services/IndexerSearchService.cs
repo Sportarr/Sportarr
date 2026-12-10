@@ -719,6 +719,47 @@ public class IndexerSearchService : IIndexerSearchService
     }
 
     /// <summary>
+    /// Test a saved Torznab/Newznab row with a fresh bounded query using the
+    /// normal request admission and pacing path. A capabilities response alone
+    /// is not query success. Unsaved configuration tests remain diagnostic.
+    /// </summary>
+    public async Task<(bool Success, string Message)> TestSavedIndexerAsync(Indexer indexer)
+    {
+        if (indexer.Id <= 0 || !indexer.Enabled || !UsesQueryAdmission(indexer))
+            return (false, "An enabled saved Torznab or Newznab indexer is required");
+
+        var startedAt = DateTime.UtcNow;
+        IndexerSearchOutcome outcome;
+        try
+        {
+            outcome = indexer.Type == IndexerType.Torznab
+                ? await SearchTorznabAsync(indexer, "", 1)
+                : await SearchNewznabAsync(indexer, "", 1);
+        }
+        catch (Exception failure)
+        {
+            outcome = IndexerSearchOutcome.Failed(failure);
+        }
+
+        if (outcome.Failure is IndexerQueryAdmissionException admission)
+            return (false, admission.Kind == QueryAdmissionFailure.Denied
+                ? admission.Message : "The saved query could not be admitted");
+        if (outcome.Failure is IndexerRateLimitException rateLimit)
+        {
+            await _indexerStatus.RecordRateLimitedAsync(indexer.Id, rateLimit.RetryAfter);
+            return (false, "The indexer is rate limited; recovery status was not cleared");
+        }
+
+        if (outcome.Failure != null || !outcome.SatisfiesRequest || outcome.FromCache || outcome.Pages.Count == 0)
+            return (false, "The saved indexer did not return a complete valid query response");
+
+        if (!await _indexerStatus.RecordSavedTestSuccessAsync(indexer, startedAt))
+            return (false, "The query succeeded, but the saved configuration or health state changed during the test");
+
+        return (true, "Query successful; saved indexer query health updated");
+    }
+
+    /// <summary>
     /// Test connection to an indexer
     /// </summary>
     public async Task<bool> TestIndexerAsync(Indexer indexer)

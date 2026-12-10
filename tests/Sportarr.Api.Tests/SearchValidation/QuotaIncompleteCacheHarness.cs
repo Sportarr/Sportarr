@@ -95,6 +95,7 @@ internal sealed class QuotaIncompleteCacheHarness : IAsyncDisposable
             builder.Services.AddSingleton(provider => new SearchResultCache(provider.GetRequiredService<ILogger<SearchResultCache>>(), cacheClock));
             app = builder.Build();
             app.MapManualEventSearchEndpoints();
+            app.MapIndexerEndpoints();
             using var startup = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             await app.StartAsync(startup.Token);
             var rig = new QuotaIncompleteCacheHarness(app, directory, transport, output);
@@ -323,6 +324,7 @@ internal sealed class QuotaIncompleteCacheHarness : IAsyncDisposable
         public bool SupportsSportarrId { get; set; } = true;
         public string[] SearchQueries { get; set; } = Queries;
         public bool ReturnAllReleasesForEachQuery { get; set; }
+        public (int Status, string Body)? SavedTestReply { get; set; }
         public string Url { get; private set; } = "";
         public ReleaseSearchResult[] Releases { get; private set; } = Array.Empty<ReleaseSearchResult>();
         public Attempt[] Attempts => _attempts.ToArray();
@@ -382,6 +384,13 @@ internal sealed class QuotaIncompleteCacheHarness : IAsyncDisposable
             { Reject("unexpected-source-request"); context.Response.StatusCode = 400; return; }
             else if (mode == "caps")
                 xml = $"<caps><limits max=\"2\" default=\"2\"/><searching><search available=\"yes\" supportedParams=\"{(SupportsSportarrId ? "q,sportarrid" : "q")}\"/></searching><categories><category id=\"5000\" name=\"TV\"><subcat id=\"5060\" name=\"Sport\"/></category></categories></caps>";
+            else if (mode == "search" && text.Length == 0 && SavedTestReply is { } testReply)
+            {
+                status = testReply.Status;
+                xml = testReply.Body;
+                if (status == 429)
+                    context.Response.Headers["Retry-After"] = "120";
+            }
             else if (mode == "search" && SearchQueries.Contains(text) &&
                      (SupportsSportarrId ? eventId == "ev-2336155" : eventId.Length == 0) && offset >= 0)
             {
