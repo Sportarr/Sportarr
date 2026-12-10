@@ -1119,9 +1119,22 @@ public class EnhancedDownloadMonitorService : BackgroundService
 
         // Retry if enabled and under retry limit (respects interactive vs automatic search setting)
         var shouldRedownload = download.IsManualSearch ? redownloadFailedFromInteractive : redownloadFailed;
+        var queueReplacementSearch = false;
         if (shouldRedownload && download.RetryCount < DownloadFailurePolicy.MaxRedownloadAttempts)
         {
-            _logger.LogInformation("[Enhanced Download Monitor] Will retry download on next search cycle: {Title}", download.Title);
+            // An unmonitored event is outside the RSS and backlog candidate sets,
+            // so the next search cycle would never cover it. Queue one replacement
+            // search for the event instead.
+            if (download.IsManualSearch &&
+                await db.Events.AnyAsync(e => e.Id == download.EventId && !e.Monitored))
+            {
+                queueReplacementSearch = true;
+                _logger.LogInformation("[Enhanced Download Monitor] Queueing replacement search for unmonitored event: {Title}", download.Title);
+            }
+            else
+            {
+                _logger.LogInformation("[Enhanced Download Monitor] Will retry download on next search cycle: {Title}", download.Title);
+            }
             // The automatic search service will pick this up
             download.Status = DownloadStatus.Failed; // Keep as failed but allow retry
         }
@@ -1132,6 +1145,22 @@ public class EnhancedDownloadMonitorService : BackgroundService
         }
 
         await db.SaveChangesAsync();
+
+        if (queueReplacementSearch)
+        {
+            // Queue after the save: the search reads the Failed row and the
+            // blocklist from another scope. isManualSearch: true, because
+            // automatic searches skip unmonitored events.
+            try
+            {
+                await _serviceProvider.GetRequiredService<SearchQueueService>()
+                    .QueueSearchAsync(download.EventId, download.Part, isManualSearch: true);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "[Enhanced Download Monitor] Could not queue replacement search for: {Title}", download.Title);
+            }
+        }
     }
 
     /// <summary>

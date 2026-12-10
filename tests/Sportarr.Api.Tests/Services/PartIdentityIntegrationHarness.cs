@@ -204,6 +204,8 @@ internal sealed class PartIdentityIntegrationHarness : IAsyncDisposable
         public int ClientAdds { get; private set; }
         public string? CompletedDownloadId { get; set; }
         public string? CompletedDownloadPath { get; set; }
+        public string? FailedDownloadId { get; set; }
+        public string? FailMessage { get; set; }
         public string? RssResponse { get; set; }
         public IEnumerable<ReleaseSearchResult>? SearchResults { get; set; }
         public System.Collections.Concurrent.ConcurrentQueue<Uri> SourceRequests { get; } = new();
@@ -252,6 +254,16 @@ internal sealed class PartIdentityIntegrationHarness : IAsyncDisposable
             }
             if (uri.Host == "part-source.invalid") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {
                 Content = new StringContent("<?xml version=\"1.0\"?><nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\"><file poster=\"fixture\" subject=\"fixture\" date=\"1599004800\"><groups><group>alt.test</group></groups><segments><segment bytes=\"4096\" number=\"1\">fixture@invalid</segment></segments></file></nzb>", Encoding.UTF8, "application/x-nzb") });
+            if (uri.Host == "part-client.invalid" && uri.Query.Contains("mode=history") &&
+                uri.Query.Contains("nzo_ids=") && FailedDownloadId != null)
+            {
+                var json = System.Text.Json.JsonSerializer.Serialize(new { history = new { slots = new[] {
+                    new { nzo_id = FailedDownloadId, status = "Failed", fail_message = FailMessage ?? "",
+                        storage = "", category = "sportarr", bytes = 0L }
+                } } });
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json") });
+            }
             if (uri.Host == "part-client.invalid" && uri.Query.Contains("mode=history") && CompletedDownloadPath != null)
             {
                 var json = System.Text.Json.JsonSerializer.Serialize(new { history = new { slots = new[] {
