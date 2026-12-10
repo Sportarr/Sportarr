@@ -206,6 +206,43 @@ public sealed class RequestQuotaAdmissionTests(ITestOutputHelper output)
         Assert.NotNull(after.LastSuccess);
     }
 
+    [Theory]
+    [InlineData("changed")]
+    [InlineData("newFailure")]
+    [InlineData("newRateLimit")]
+    [InlineData("elapsedDuringTest")]
+    public async Task SavedTestSuccessCannotOverwriteNewerState(string change)
+    {
+        await using var fixture = await StatusFixture.CreateAsync(5);
+        await fixture.Status.ReserveQueryAttemptAsync(fixture.Row.Id);
+        var started = DateTime.UtcNow.AddSeconds(-1);
+        await using (var db = fixture.Factory.CreateDbContext())
+        {
+            var state = await db.IndexerStatuses.SingleAsync();
+            state.QueryFailures = 2;
+            state.LastQueryFailure = started.AddMinutes(-2);
+            if (change == "changed")
+            {
+                var row = await db.Indexers.SingleAsync();
+                row.LastModified = DateTime.UtcNow;
+                row.Url = "http://changed.invalid/api";
+            }
+            else if (change == "newFailure")
+                state.LastQueryFailure = DateTime.UtcNow;
+            else if (change == "elapsedDuringTest")
+                state.RateLimitedUntil = started.AddMilliseconds(100);
+            else
+                state.RateLimitedUntil = DateTime.UtcNow.AddMinutes(3);
+            await db.SaveChangesAsync();
+        }
+        Assert.False(await fixture.Status.RecordSavedTestSuccessAsync(fixture.Row, started));
+        await using var read = fixture.Factory.CreateDbContext();
+        var after = await read.IndexerStatuses.SingleAsync();
+        Assert.Equal(2, after.QueryFailures);
+        Assert.Null(after.LastSuccess);
+        Assert.Equal(1, after.QueriesThisHour);
+    }
+
     [Fact]
     public async Task LongRetryAfterKeepsIndexerUnavailableUntilServerDeadline()
     {

@@ -179,12 +179,30 @@ All read endpoints return, and write endpoints accept, this shape:
 | POST | `/api/indexer` | Create; returns the created object including `id` |
 | PUT | `/api/indexer/{id}` | Update; returns the updated object |
 | DELETE | `/api/indexer/{id}` | Remove |
-| POST | `/api/indexer/test` | Validate a payload by querying the target feed; 200 on success |
+| POST | `/api/indexer/test` | Diagnose a configuration payload; 200 on connectivity success |
+| POST | `/api/indexer/{id}/test` | Verify saved Torznab/Newznab query health; 200 on verified success, 400 when unsuccessful or not eligible, 404 when unknown |
 
 `POST /api/indexer/test` accepts the same object shape (an `id` is not
-required) and performs a live query against the indexer's `baseUrl`, so a
-sync proxy can verify Sportarr can actually reach it. Like every response,
-it carries the `X-Application-Version` header.
+required) and tests connectivity to the supplied `baseUrl`. A capabilities
+response can suffice; this diagnostic does not establish saved query health
+or clear saved failure state, even when a payload contains an ID.
+
+`POST /api/indexer/{id}/test` uses the persisted configuration, not a request
+body. It performs a fresh bounded query through normal admission, pacing and
+quota accounting. A valid empty result can succeed. It records query recovery
+only when the row and health state still match the test; it does not clear
+independent grab failures or double-count requests. The response contains
+`success` and `message`.
+
+Active query/legacy cooldowns, provider rate limits, disabled rows and
+exhausted query quotas prevent the saved test. In particular, the existing
+query backoff does not distinguish all local and provider failure causes,
+so a Test cannot override an unexpired cooldown. A successful test after
+eligibility clears stale query failure state, not a provider restriction.
+The test proves the configured endpoint responded to a query; it does not
+establish recovery of every upstream provider behind an aggregate proxy.
+
+Both endpoints carry the `X-Application-Version` header.
 
 ### Recognizing your own indexers
 
