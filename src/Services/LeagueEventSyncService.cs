@@ -245,12 +245,20 @@ public class LeagueEventSyncService
             recording.EventId = to.Id;
             recording.Event = to;
             if (recording.Status == DvrRecordingStatus.Scheduled &&
-                recording.ScheduledStart != to.EventDate &&
-                !TryRealignScheduledRecording(_db, recording, to.EventDate))
+                recording.ScheduledStart != to.EventDate)
             {
-                _logger.LogInformation(
-                    "[League Event Sync] Recording {RecordingId} changed during the sync; its times stay as they are",
-                    recording.Id);
+                if (recording.TimesPinned)
+                {
+                    _logger.LogInformation(
+                        "[League Event Sync] Recording {RecordingId} keeps the times the user set",
+                        recording.Id);
+                }
+                else if (!TryRealignScheduledRecording(_db, recording, to.EventDate))
+                {
+                    _logger.LogInformation(
+                        "[League Event Sync] Recording {RecordingId} changed during the sync; its times stay as they are",
+                        recording.Id);
+                }
             }
         }
 
@@ -1165,12 +1173,20 @@ public class LeagueEventSyncService
                                 // Keep the recording window aligned to the
                                 // replacement's time, preserving its duration.
                                 if (rec.Status == DvrRecordingStatus.Scheduled &&
-                                    rec.ScheduledStart != replacement.EventDate &&
-                                    !TryRealignScheduledRecording(_db, rec, replacement.EventDate))
+                                    rec.ScheduledStart != replacement.EventDate)
                                 {
-                                    _logger.LogInformation(
-                                        "[League Event Sync] Recording {RecordingId} changed during the sync; its times stay as they are",
-                                        rec.Id);
+                                    if (rec.TimesPinned)
+                                    {
+                                        _logger.LogInformation(
+                                            "[League Event Sync] Recording {RecordingId} keeps the times the user set",
+                                            rec.Id);
+                                    }
+                                    else if (!TryRealignScheduledRecording(_db, rec, replacement.EventDate))
+                                    {
+                                        _logger.LogInformation(
+                                            "[League Event Sync] Recording {RecordingId} changed during the sync; its times stay as they are",
+                                            rec.Id);
+                                    }
                                 }
                             }
                             _logger.LogInformation(
@@ -2414,9 +2430,10 @@ public class LeagueEventSyncService
         var oldEnd = rec.ScheduledEnd;
         var endDrift = newEnd - oldEnd;
         var newOriginal = rec.OriginalScheduledEnd + endDrift;
+        // The TimesPinned guard lets a hand edit that lands during the pass win.
         var changed = db.DvrRecordings
             .Where(r => r.Id == rec.Id && r.Status == DvrRecordingStatus.Scheduled &&
-                        r.ScheduledStart == oldStart && r.ScheduledEnd == oldEnd)
+                        r.ScheduledStart == oldStart && r.ScheduledEnd == oldEnd && !r.TimesPinned)
             .ExecuteUpdate(setters => setters
                 .SetProperty(r => r.ScheduledStart, newStart)
                 .SetProperty(r => r.ScheduledEnd, newEnd)
@@ -2671,6 +2688,13 @@ public class LeagueEventSyncService
             {
                 if (rec.ScheduledStart == existingEvent.EventDate)
                 {
+                    continue;
+                }
+                if (rec.TimesPinned)
+                {
+                    _logger.LogInformation(
+                        "[League Event Sync] Recording {RecordingId} keeps the times the user set",
+                        rec.Id);
                     continue;
                 }
                 // The guide is evidence: a recording that follows it keeps

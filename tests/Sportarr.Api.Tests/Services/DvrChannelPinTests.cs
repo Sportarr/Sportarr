@@ -137,6 +137,7 @@ public class DvrChannelPinTests
                     .AddSingleton(Db)
                     .AddSingleton(configService)
                     .AddSingleton(new EventChannelResolverService(Db, NullLogger<EventChannelResolverService>.Instance))
+                    .AddSingleton(new EpgSchedulingService(NullLogger<EpgSchedulingService>.Instance, Db))
                     .BuildServiceProvider();
                 var service = new DvrChannelReresolveService(services, NullLogger<DvrChannelReresolveService>.Instance);
                 return await service.RunPassAsync();
@@ -352,6 +353,7 @@ public class DvrChannelPinTests
         var failed = await rig.Db.DvrRecordings.SingleAsync();
         failed.FallbackChannelIds = "[2]";
         failed.Status = DvrRecordingStatus.Failed;
+        failed.TimesPinned = pinned;
         await rig.Db.SaveChangesAsync();
         var service = (DvrRecordingService)RuntimeHelpers.GetUninitializedObject(typeof(DvrRecordingService));
         typeof(DvrRecordingService).GetField("_db", BindingFlags.Instance | BindingFlags.NonPublic)!
@@ -365,6 +367,11 @@ public class DvrChannelPinTests
         var rotated = await rig.Db.DvrRecordings.AsNoTracking().SingleAsync(r => r.Id == rotatedId);
         rotated.ChannelId.Should().Be(2);
         rotated.ChannelPinned.Should().Be(pinned);
+        // The rotation carries the failed row's times, so a hand-set window
+        // must not lose its pin on the way across.
+        rotated.TimesPinned.Should().Be(pinned);
+        rotated.ScheduledStart.Should().Be(failed.ScheduledStart);
+        rotated.ScheduledEnd.Should().Be(failed.ScheduledEnd);
     }
 
     // The scheduler records a team's events on the channel the user mapped

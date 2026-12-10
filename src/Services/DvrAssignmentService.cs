@@ -78,6 +78,7 @@ public sealed class DvrAssignmentService(
             throw new ArgumentException("Catchup assignments require Xtream channels with credentials and valid stream IDs.");
 
         var channelChanged = channelId != recording.ChannelId;
+        var timesChanged = start != recording.ScheduledStart || end != recording.ScheduledEnd;
         var fallbackJson = fallbackIds.Count == 0 ? null : JsonSerializer.Serialize(fallbackIds);
         var updatedAt = DateTime.UtcNow;
         // A new end from the user is the new plan. The extension budget then
@@ -94,6 +95,7 @@ public sealed class DvrAssignmentService(
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(r => r.ChannelId, channelId)
                 .SetProperty(r => r.ChannelPinned, r => r.ChannelPinned || channelChanged)
+                .SetProperty(r => r.TimesPinned, r => r.TimesPinned || timesChanged)
                 .SetProperty(r => r.FallbackChannelIds, fallbackJson)
                 .SetProperty(r => r.ScheduledStart, start)
                 .SetProperty(r => r.ScheduledEnd, end)

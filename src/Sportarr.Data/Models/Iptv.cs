@@ -865,6 +865,12 @@ public class DvrRecording
     /// re-resolve then leaves the recording alone. Failover rotation ignores it.
     /// </summary>
     public bool ChannelPinned { get; set; }
+
+    /// <summary>
+    /// True once the user set the recording times by hand. Background time
+    /// writers never overwrite them.
+    /// </summary>
+    public bool TimesPinned { get; set; }
 }
 
 /// <summary>

@@ -488,6 +488,9 @@ public class DvrRecordingService
             Status = DvrRecordingStatus.Scheduled,
             Quality = qualityName, // Set quality based on channel's detected quality
             Method = request.Method,
+            // The schedule form is where the user picks the times. Pin a
+            // manual booking so league sync and the guide never move it.
+            TimesPinned = request.IsManual,
             Created = DateTime.UtcNow
         };
 
@@ -548,12 +551,20 @@ public class DvrRecordingService
 
         if (request.ChannelId != recording.ChannelId) recording.ChannelPinned = true;
         recording.ChannelId = request.ChannelId;
-        recording.ScheduledStart = request.ScheduledStart;
+        // The same instant written in another zone is not an edit. Compare
+        // normalised times, the way DvrAssignmentService does.
+        var start = NormalizeToUtc(request.ScheduledStart);
+        var end = NormalizeToUtc(request.ScheduledEnd);
+        if (start != recording.ScheduledStart || end != recording.ScheduledEnd)
+        {
+            recording.TimesPinned = true;
+        }
+        recording.ScheduledStart = start;
         // A new end that the user sets is the new plan. The extension budget
         // then starts again from it. The same end keeps the budget.
-        if (request.ScheduledEnd != recording.ScheduledEnd)
+        if (end != recording.ScheduledEnd)
         {
-            recording.ScheduledEnd = request.ScheduledEnd;
+            recording.ScheduledEnd = end;
             recording.OriginalScheduledEnd = null;
         }
         recording.PrePadding = request.PrePadding;
@@ -957,6 +968,7 @@ public class DvrRecordingService
             FallbackChannelIds = remainingBackups.Count > 0 ? JsonSerializer.Serialize(remainingBackups) : null,
             AutoRetryCount = failed.AutoRetryCount + 1,
             ChannelPinned = failed.ChannelPinned,
+            TimesPinned = failed.TimesPinned,
             Created = DateTime.UtcNow,
         };
         _db.DvrRecordings.Add(rotated);
@@ -2145,6 +2157,11 @@ public class DvrRecordingService
             var total = extension.Used;
             var droppedFinish = _finishRequests.TryRemove(id, out _);
 
+            // A hand extend is the user's new plan. Background time writers
+            // keep it, so the row is pinned.
+            recording.TimesPinned = true;
+            await _db.SaveChangesAsync(cancellationToken);
+
             _logger.LogInformation(
                 "[DVR] Extend request from {Caller}: recording {Id} ({Status}) end moved from {OldEnd:o} to {NewEnd:o} " +
                 "(+{Applied}m of {Requested}m asked, {Total}m/{Cap}m used){Dropped}",
@@ -2206,7 +2223,8 @@ public class DvrRecordingService
             }
 
             // The recording has not started. Its padding still applies when it runs.
-            var newEnd = finishAt < NormalizeToUtc(recording.ScheduledEnd) ? finishAt : NormalizeToUtc(recording.ScheduledEnd);
+            var currentEnd = NormalizeToUtc(recording.ScheduledEnd);
+            var newEnd = finishAt < currentEnd ? finishAt : currentEnd;
             if (newEnd <= NormalizeToUtc(recording.ScheduledStart) ||
                 (recording.Method == DvrRecordingMethod.Live && newEnd.AddMinutes(recording.PostPadding) <= now))
             {
@@ -2214,7 +2232,11 @@ public class DvrRecordingService
                     "The recording has not started, and this end leaves nothing to record. Cancel it instead.");
             }
 
+            // A finish that moves the end is the user's new plan. A finish
+            // that changes nothing must not freeze the window.
+            var endChanged = newEnd != currentEnd;
             recording.ScheduledEnd = newEnd;
+            if (endChanged) recording.TimesPinned = true;
             recording.LastUpdated = now;
             await _db.SaveChangesAsync(cancellationToken);
             _logger.LogInformation(
