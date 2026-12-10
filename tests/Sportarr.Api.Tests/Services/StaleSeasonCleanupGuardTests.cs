@@ -1375,6 +1375,75 @@ public class StaleSeasonCleanupGuardTests
         row.Files.Select(f => f.Id).Should().Equal(fileId);
     }
 
+    // Issue #486. A league history can hold more events than SQLite lets one
+    // statement carry as parameters. The protection checks used to send every
+    // league event id as one parameter, so the Deep Sync of a big league died
+    // with "too many SQL variables" before the cleanup could run.
+    [Fact]
+    public async Task LargeLeagueDeepSync_CompletesPastTheSqliteVariableLimit()
+    {
+        var (rig, leagueId) = await RigAsync();
+        await using var _ = rig;
+        rig.Db.Events.AddRange(Enumerable.Range(0, 35_000).Select(i => new Event
+        {
+            ExternalId = "ev-bulk-" + i, Title = "Bulk Race " + i, Sport = "Motorsport", LeagueId = leagueId,
+            EventDate = new DateTime(1999, 1, 1, 12, 0, 0, DateTimeKind.Utc).AddDays(i),
+            Season = "1999", SeasonNumber = 1999, Status = "Completed", Monitored = true,
+        }));
+        await rig.Db.SaveChangesAsync();
+        var hub = new FakeHub(new[] { "2024" });
+        hub.Serve("2024", new[] { RaceA });
+
+        var result = await Sync(rig, hub).SyncLeagueEventsAsync(leagueId, fullHistoricalSync: true);
+
+        result.Success.Should().BeTrue(result.Message);
+        result.RemovedCount.Should().Be(0);
+        rig.Db.ChangeTracker.Clear();
+        (await rig.Db.Events.AsNoTracking().CountAsync(e => e.LeagueId == leagueId && e.Season == "1999"))
+            .Should().Be(35_000, "the stale events outweigh half the league, so the halfway guard keeps them");
+    }
+
+    // The same league size, through the orphan pass: a targeted sync removes
+    // the orphan the hub dropped, keeps the one its grab history protects,
+    // and leaves the stale-season bulk alone.
+    [Fact]
+    public async Task LargeLeagueSync_KeepsAGrabbedOrphanAndRemovesABareOne()
+    {
+        var (rig, leagueId) = await RigAsync();
+        await using var _ = rig;
+        var season2024 = Enumerable.Range(0, 20).Select(i => new Event
+        {
+            ExternalId = "ev-2024-" + i, Title = "Race 2024 " + i, Sport = "Motorsport", LeagueId = leagueId,
+            EventDate = new DateTime(2024, 3, 1, 14, 0, 0, DateTimeKind.Utc).AddDays(i),
+            Season = "2024", SeasonNumber = 2024, Status = "Completed", Monitored = true,
+        }).ToList();
+        rig.Db.Events.AddRange(season2024.Concat(Enumerable.Range(0, 34_980).Select(i => new Event
+        {
+            ExternalId = "ev-bulk-" + i, Title = "Bulk Race " + i, Sport = "Motorsport", LeagueId = leagueId,
+            EventDate = new DateTime(1999, 1, 1, 12, 0, 0, DateTimeKind.Utc).AddDays(i),
+            Season = "1999", SeasonNumber = 1999, Status = "Completed", Monitored = true,
+        })));
+        await rig.Db.SaveChangesAsync();
+        rig.Db.GrabHistory.Add(new GrabHistory { EventId = season2024[0].Id, Title = "Race.2024.0.720p",
+            Indexer = "Fixture", DownloadUrl = "http://fixture.invalid/486.nzb", Guid = "guid-486", Protocol = "Usenet" });
+        await rig.Db.SaveChangesAsync();
+        // The hub returns 18 of the 20 local events. The other two look cancelled.
+        var hub = new FakeHub(new[] { "2024" });
+        hub.Serve("2024", season2024.Skip(2)
+            .Select(e => new WireEvent(e.ExternalId!, e.Title, e.EventDate)).ToArray());
+
+        var result = await Sync(rig, hub).SyncLeagueEventsAsync(leagueId, seasons: new List<string> { "2024" });
+
+        result.Success.Should().BeTrue(result.Message);
+        result.RemovedCount.Should().Be(1);
+        rig.Db.ChangeTracker.Clear();
+        (await rig.Db.Events.AsNoTracking().AnyAsync(e => e.Id == season2024[1].Id))
+            .Should().BeFalse("the hub dropped it and nothing protects it");
+        (await rig.Db.Events.AsNoTracking().AnyAsync(e => e.Id == season2024[0].Id))
+            .Should().BeTrue("its grab history protects the row");
+        (await rig.Db.Events.AsNoTracking().CountAsync(e => e.LeagueId == leagueId)).Should().Be(34_999);
+    }
+
     // Answers the season list and the schedules it is given. Everything
     // else is a 404, like a hub route that has no data.
     private sealed class FakeHub : HttpMessageHandler
