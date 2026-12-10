@@ -210,6 +210,7 @@ public sealed class RequestQuotaAdmissionTests(ITestOutputHelper output)
     [InlineData("changed")]
     [InlineData("newFailure")]
     [InlineData("newRateLimit")]
+    [InlineData("elapsedDuringTest")]
     public async Task SavedTestSuccessCannotOverwriteNewerState(string change)
     {
         await using var fixture = await StatusFixture.CreateAsync(5);
@@ -228,6 +229,8 @@ public sealed class RequestQuotaAdmissionTests(ITestOutputHelper output)
             }
             else if (change == "newFailure")
                 state.LastQueryFailure = DateTime.UtcNow;
+            else if (change == "elapsedDuringTest")
+                state.RateLimitedUntil = started.AddMilliseconds(100);
             else
                 state.RateLimitedUntil = DateTime.UtcNow.AddMinutes(3);
             await db.SaveChangesAsync();

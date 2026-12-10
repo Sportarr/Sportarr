@@ -119,10 +119,16 @@ public class IndexerStatusService
                     db.IndexerStatuses.Add(status);
                 }
 
-                if ((status.QueryDisabledUntil.HasValue && status.QueryDisabledUntil.Value > now)
-                    || (status.DisabledUntil.HasValue && status.DisabledUntil.Value > now)
-                    || (status.RateLimitedUntil.HasValue && status.RateLimitedUntil.Value > now))
-                    throw new IndexerQueryAdmissionException(indexerId, QueryAdmissionFailure.Denied, "Indexer query cooldown is active");
+                // Provider Retry-After and ambiguous failure cooldowns remain
+                // binding for every saved query, including manual Test.
+                if (status.RateLimitedUntil > now)
+                    throw new IndexerQueryAdmissionException(indexerId, QueryAdmissionFailure.Denied,
+                        $"Indexer provider rate limit is active until {status.RateLimitedUntil:O}");
+
+                var cooldown = new[] { status.QueryDisabledUntil, status.DisabledUntil }.Max();
+                if (cooldown > now)
+                    throw new IndexerQueryAdmissionException(indexerId, QueryAdmissionFailure.Denied,
+                        $"Indexer query cooldown is active until {cooldown:O}");
 
                 var reset = !status.HourResetTime.HasValue || now >= status.HourResetTime.Value;
                 if (reset)
@@ -135,7 +141,8 @@ public class IndexerStatusService
                 if (indexer.QueryLimit.HasValue && status.QueriesThisHour >= indexer.QueryLimit.Value)
                 {
                     if (reset) await db.SaveChangesAsync(cancellationToken);
-                    throw new IndexerQueryAdmissionException(indexerId, QueryAdmissionFailure.Denied, "Indexer query limit reached");
+                    throw new IndexerQueryAdmissionException(indexerId, QueryAdmissionFailure.Denied,
+                        $"Indexer query limit reached; window resets at {status.HourResetTime:O}");
                 }
 
                 status.QueriesThisHour++;
@@ -183,7 +190,9 @@ public class IndexerStatusService
                 || status.LastQueryFailure >= startedAt || status.LastFailure >= startedAt
                 || status.LastConnectionError >= startedAt
                 || status.QueryDisabledUntil > now || status.DisabledUntil > now
-                || status.RateLimitedUntil > now)
+                // Even a restriction that expired during the probe may have
+                // arrived after it began. Let the next eligible query prove recovery.
+                || status.RateLimitedUntil > startedAt)
                 return false;
 
             ApplyQuerySuccess(status, now);

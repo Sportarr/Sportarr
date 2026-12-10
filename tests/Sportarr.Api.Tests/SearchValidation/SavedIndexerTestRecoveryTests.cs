@@ -1,4 +1,6 @@
 using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Sportarr.Api.Models;
 using Xunit.Abstractions;
@@ -82,6 +84,16 @@ public sealed class SavedIndexerTestRecoveryTests(ITestOutputHelper output)
 
         using var response = await rig.Client.PostAsync($"/api/indexer/{rig.Indexer.Id}/test", null);
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var result = await response.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.False(result.GetProperty("success").GetBoolean());
+        var message = result.GetProperty("message").GetString()!;
+        Assert.Contains(restriction switch
+        {
+            "rateLimit" => "provider rate limit",
+            "queryCooldown" or "legacyCooldown" => "query cooldown",
+            "quota" => "window resets at",
+            _ => "enabled saved"
+        }, message);
         Assert.Empty(rig.Transport.Attempts);
         var after = await rig.Db.IndexerStatuses.AsNoTracking().SingleAsync();
         Assert.Equal(expectedCount, after.QueriesThisHour);
@@ -90,6 +102,71 @@ public sealed class SavedIndexerTestRecoveryTests(ITestOutputHelper output)
         Assert.Equal(expectedQueryCooldown, after.QueryDisabledUntil);
         Assert.Equal(expectedLegacyCooldown, after.DisabledUntil);
         Assert.Null(after.LastSuccess);
+    }
+
+    [Fact]
+    public async Task EmptyValidQueryCanRecoverAfterCooldown()
+    {
+        await using var rig = await QuotaIncompleteCacheHarness.CreateAsync(output);
+        rig.Transport.SavedTestReply = (200, "<rss><channel><title>Empty feed</title></channel></rss>");
+        var state = await rig.Db.IndexerStatuses.SingleAsync();
+        state.QueryFailures = 2;
+        state.QueryDisabledUntil = DateTime.UtcNow.AddMinutes(-1);
+        await rig.Db.SaveChangesAsync();
+        rig.Db.ChangeTracker.Clear();
+
+        using var response = await rig.Client.PostAsync($"/api/indexer/{rig.Indexer.Id}/test", null);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Single(rig.Transport.Attempts);
+        var after = await rig.Db.IndexerStatuses.AsNoTracking().SingleAsync();
+        Assert.Equal(0, after.QueryFailures);
+        Assert.Null(after.QueryDisabledUntil);
+        Assert.NotNull(after.LastSuccess);
+        Assert.Equal(7, after.QueriesThisHour);
+    }
+
+    [Fact]
+    public async Task UnknownSavedRowReturnsNotFoundWithoutSendingRequest()
+    {
+        await using var rig = await QuotaIncompleteCacheHarness.CreateAsync(output);
+        using var response = await rig.Client.PostAsync($"/api/indexer/{rig.Indexer.Id + 1000}/test", null);
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.Empty(rig.Transport.Attempts);
+        var after = await rig.Db.IndexerStatuses.AsNoTracking().SingleAsync();
+        Assert.Null(after.LastSuccess);
+        Assert.Equal(6, after.QueriesThisHour);
+    }
+
+    [Fact]
+    public async Task ConfigurationDiagnosticDoesNotRecordSavedQuerySuccess()
+    {
+        await using var rig = await QuotaIncompleteCacheHarness.CreateAsync(output);
+        var state = await rig.Db.IndexerStatuses.SingleAsync();
+        state.QueryFailures = 2;
+        state.QueryDisabledUntil = DateTime.UtcNow.AddMinutes(-1);
+        await rig.Db.SaveChangesAsync();
+        rig.Db.ChangeTracker.Clear();
+
+        var payload = new
+        {
+            id = rig.Indexer.Id,
+            name = rig.Indexer.Name,
+            implementation = "Newznab",
+            fields = new[]
+            {
+                new { name = "baseUrl", value = rig.Indexer.Url },
+                new { name = "apiPath", value = "/api" },
+                new { name = "apiKey", value = "fixture" }
+            }
+        };
+        using var response = await rig.Client.PostAsJsonAsync("/api/indexer/test", payload);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("caps", Assert.Single(rig.Transport.Attempts).Mode);
+        var after = await rig.Db.IndexerStatuses.AsNoTracking().SingleAsync();
+        Assert.Equal(2, after.QueryFailures);
+        Assert.NotNull(after.QueryDisabledUntil);
+        Assert.Null(after.LastSuccess);
+        Assert.Equal(6, after.QueriesThisHour);
     }
 
     [Theory]
