@@ -29,7 +29,7 @@ The easiest way to install - Jellyfin will automatically check for updates!
 
 1. Go to [GitHub Releases](https://github.com/sportarr/Sportarr/releases)
 2. Find the latest `jellyfin-plugin-v*` release
-3. Download the `sportarr-jellyfin-plugin_*.zip` file
+3. Download the `sportarr-jellyfin-plugin_*.zip` file. On Jellyfin 12 or later, download `sportarr-jellyfin12-plugin_*.zip` instead
 4. Extract the ZIP contents to your Jellyfin plugins folder:
    - **Docker:** `/config/plugins/Sportarr/`
    - **Windows:** `%APPDATA%\Jellyfin\Server\plugins\Sportarr\`
@@ -44,7 +44,7 @@ cd agents/jellyfin/Sportarr
 dotnet build -c Release
 ```
 
-Copy `bin/Release/net8.0/Jellyfin.Plugin.Sportarr.dll` to your plugins directory.
+Copy `bin/Release/net8.0/Jellyfin.Plugin.Sportarr.dll` to your plugins directory. On Jellyfin 12 or later, build with `dotnet build -c Release -p:JellyfinLine=12` and copy `bin/Release/net10.0/Jellyfin.Plugin.Sportarr.dll` instead.
 
 ## Configuration
 
@@ -192,6 +192,7 @@ events are skipped), so when the upstream schedule shifts, the number shifts:
 - Look for `[Sportarr]` entries
 - Verify the DLL is in the correct plugins folder
 - Ensure you're running Jellyfin 10.9.x or later
+- On Jellyfin 12 or later, a 10.x build loads but never registers: install the `sportarr-jellyfin12-plugin_*.zip` build instead
 
 ### No Metadata Found
 - Ensure files follow the naming convention above

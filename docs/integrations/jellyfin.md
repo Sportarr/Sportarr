@@ -28,11 +28,15 @@ Installing through a plugin repository means Jellyfin checks for plugin updates 
 
 ## Manual install
 
-Download `sportarr-jellyfin-plugin_*.zip` from the [latest release](https://github.com/Sportarr/Sportarr/releases/latest), extract it into your Jellyfin plugins directory, and restart Jellyfin:
+Download `sportarr-jellyfin-plugin_*.zip` from the [latest release](https://github.com/Sportarr/Sportarr/releases/latest), extract it into your Jellyfin plugins directory, and restart Jellyfin. On Jellyfin 12 or later, download `sportarr-jellyfin12-plugin_*.zip` instead:
 
 - Docker: `/config/plugins/Sportarr/` (some images use `/config/data/plugins/`)
 - Windows: `%APPDATA%\Jellyfin\Server\plugins\Sportarr\`
 - Linux/macOS: `~/.local/share/jellyfin/plugins/Sportarr/`
+
+The two zips serve different server lines. `sportarr-jellyfin-plugin_*.zip` is the Jellyfin 10.x build. `sportarr-jellyfin12-plugin_*.zip` is the Jellyfin 12.x build.
+
+The in-app Jellyfin plugin download is the 10.x build. The `/api/system/agents/jellyfin/download` endpoint always points at the `sportarr-jellyfin-plugin_*.zip` asset, whatever Jellyfin version you run, and falls back to the releases page when GitHub cannot be reached. On Jellyfin 12 or later, use the releases page instead: the **Download Jellyfin Plugin** button in the **Media Server Agents** section of the app's settings opens it, and it lists both zips. The rolling development build carries only the 10.x `sportarr-jellyfin-plugin_*-dev.zip`. On Jellyfin 12 or later, use the stable `sportarr-jellyfin12-plugin_*.zip`.
 
 ## Configure and add a library
 
