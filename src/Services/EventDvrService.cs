@@ -54,6 +54,32 @@ public class EventDvrService
         _libraryImport = libraryImport;
     }
 
+    private async Task<List<(DateTime Start, DateTime End)>> FailedLiveWindowsAsync(int eventId) =>
+        (await _db.DvrRecordings.AsNoTracking()
+            .Where(r => r.EventId == eventId && r.Status == DvrRecordingStatus.Failed &&
+                        r.Method == DvrRecordingMethod.Live)
+            .Select(r => new { r.ScheduledStart, r.ScheduledEnd })
+            .ToListAsync())
+        .Select(r => (r.ScheduledStart, r.ScheduledEnd))
+        .ToList();
+
+    /// <summary>
+    /// Widens a computed recording window to cover every failed recording
+    /// window of the same event that overlaps it. Only overlapping windows
+    /// count, so a failure from before the event moved to another day
+    /// cannot drag the new recording back to the old date. Never narrows.
+    /// </summary>
+    internal static (DateTime Start, DateTime End) WidenToFailedWindows(
+        DateTime start, DateTime end, IEnumerable<(DateTime Start, DateTime End)> failedWindows)
+    {
+        foreach (var failed in failedWindows.Where(w => w.Start < end && w.End > start))
+        {
+            if (failed.Start < start) start = failed.Start;
+            if (failed.End > end) end = failed.End;
+        }
+        return (start, end);
+    }
+
     /// <summary>
     /// Schedule DVR recording for an event when it becomes monitored.
     /// Only schedules if:
@@ -256,15 +282,24 @@ public class EventDvrService
                 eventId, evt.Title, evt.EventDate.ToString("HH:mm"), timeOptimization.TimeMismatchMinutes);
         }
 
+        // A re-book after a failure keeps the window the failed recording
+        // had: the user (or an integration) may have widened it, and the
+        // EPG/default times recomputed here know nothing about that.
+        var failedWindows = await FailedLiveWindowsAsync(eventId);
+
         // Schedule the recording with EPG-optimized times
         try
         {
+            var (primaryStart, primaryEnd) = WidenToFailedWindows(
+                timeOptimization.OptimizedStartTime.AddMinutes(prePadding), // Remove double padding
+                timeOptimization.OptimizedEndTime.AddMinutes(-postPadding), // Remove double padding
+                failedWindows);
             var recording = await _dvrService.ScheduleRecordingAsync(new ScheduleDvrRecordingRequest
             {
                 EventId = eventId,
                 ChannelId = channel.Id,
-                ScheduledStart = timeOptimization.OptimizedStartTime.AddMinutes(prePadding), // Remove double padding
-                ScheduledEnd = timeOptimization.OptimizedEndTime.AddMinutes(-postPadding), // Remove double padding
+                ScheduledStart = primaryStart,
+                ScheduledEnd = primaryEnd,
                 PrePadding = prePadding,
                 PostPadding = postPadding,
                 Method = useCatchup ? DvrRecordingMethod.Catchup : DvrRecordingMethod.Live
@@ -307,12 +342,16 @@ public class EventDvrService
                     {
                         var extraTimes = await _epgSchedulingService.GetOptimizedRecordingTimesAsync(
                             evt, extra, prePadding, postPadding);
+                        var (extraStart, extraEnd) = WidenToFailedWindows(
+                            extraTimes.OptimizedStartTime.AddMinutes(prePadding),
+                            extraTimes.OptimizedEndTime.AddMinutes(-postPadding),
+                            failedWindows);
                         var extraRecording = await _dvrService.ScheduleRecordingAsync(new ScheduleDvrRecordingRequest
                         {
                             EventId = eventId,
                             ChannelId = extra.Id,
-                            ScheduledStart = extraTimes.OptimizedStartTime.AddMinutes(prePadding),
-                            ScheduledEnd = extraTimes.OptimizedEndTime.AddMinutes(-postPadding),
+                            ScheduledStart = extraStart,
+                            ScheduledEnd = extraEnd,
                             PrePadding = prePadding,
                             PostPadding = postPadding,
                             Method = DvrRecordingMethod.Live

@@ -311,6 +311,59 @@ public class EventDvrTeamChannelScheduleTests : IAsyncLifetime
 
         (await TeamChannelRanking.GetAsync(_db, HomeTeam)).Select(e => e.ChannelId).Should().Equal(2, 3);
     }
+
+    private async Task AddFailedRecordingAsync(DateTime start, DateTime end)
+    {
+        _db.DvrRecordings.Add(new DvrRecording
+        {
+            EventId = _eventId,
+            ChannelId = 1,
+            Title = "Failed",
+            ScheduledStart = start,
+            ScheduledEnd = end,
+            Status = DvrRecordingStatus.Failed,
+            Method = DvrRecordingMethod.Live,
+        });
+        await _db.SaveChangesAsync();
+        _db.ChangeTracker.Clear();
+    }
+
+    [Fact]
+    public async Task ReBookAfterAFailureKeepsTheWiderWindowOfTheFailedRecording()
+    {
+        // No guide entry, so the computed window is the 3 h default. The
+        // failed recording had been extended to 5 h (#491).
+        await AddFailedRecordingAsync(_eventStart, _eventStart.AddHours(5));
+
+        var (primary, _, _) = await ScheduleAsync();
+
+        primary.ScheduledStart.Should().Be(_eventStart);
+        primary.ScheduledEnd.Should().Be(_eventStart.AddHours(5));
+    }
+
+    [Fact]
+    public async Task ReBookIgnoresAFailedRecordingThatDoesNotOverlapTheEvent()
+    {
+        // A failure from before the event moved to another day.
+        await AddFailedRecordingAsync(_eventStart.AddDays(-7), _eventStart.AddDays(-7).AddHours(5));
+
+        var (primary, _, _) = await ScheduleAsync();
+
+        primary.ScheduledStart.Should().Be(_eventStart);
+        primary.ScheduledEnd.Should().Be(_eventStart.AddHours(EpgSchedulingService.DefaultDurationHours));
+    }
+
+    [Fact]
+    public void WidenToFailedWindowsNeverNarrowsTheComputedWindow()
+    {
+        var start = new DateTime(2026, 12, 12, 17, 0, 0, DateTimeKind.Utc);
+        var end = start.AddHours(3);
+
+        EventDvrService.WidenToFailedWindows(start, end, new[] { (start.AddHours(1), start.AddHours(2)) })
+            .Should().Be((start, end));
+        EventDvrService.WidenToFailedWindows(start, end, new[] { (start.AddMinutes(-15), start.AddHours(5)) })
+            .Should().Be((start.AddMinutes(-15), start.AddHours(5)));
+    }
 }
 
 /// <summary>
