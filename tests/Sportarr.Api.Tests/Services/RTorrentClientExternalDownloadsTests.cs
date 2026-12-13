@@ -1,83 +1,104 @@
 using System.Net;
 using System.Text;
-using FluentAssertions;
-using Microsoft.Extensions.Logging.Abstractions;
 using Sportarr.Api.Models;
 using Sportarr.Api.Services;
+using FluentAssertions;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Sportarr.Api.Tests.Services;
 
+/// <summary>
+/// Regression coverage for issue #482: on a shared rTorrent with a category set
+/// and no download directory, every torrent without a d.custom1 label was still
+/// listed as an external download, which filled Activity with pending imports
+/// for unrelated content. The listing must require a label match or a directory
+/// match. Directory-only setups keep working.
+/// </summary>
 public class RTorrentClientExternalDownloadsTests
 {
-    private sealed class StubHandler : HttpMessageHandler
+    private class FakeRTorrentHandler : HttpMessageHandler
     {
-        private readonly string _responseBody;
+        private readonly Func<string, string> _responder;
 
-        public StubHandler(string responseBody) => _responseBody = responseBody;
+        public FakeRTorrentHandler(Func<string, string> responder) => _responder = responder;
 
-        protected override Task<HttpResponseMessage> SendAsync(
-            HttpRequestMessage request, CancellationToken cancellationToken) =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(_responseBody, Encoding.UTF8, "text/xml")
-            });
-    }
-
-    private static string Row(string hash, string name, string directory, string label)
-    {
-        var fields = new[]
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            hash, name, "1000", "1000", "0", "1", "0", "0",
-            directory, $"{directory}/{name}", label, "1700000000"
-        };
-        var values = string.Concat(fields.Select(f => $"<value><string>{f}</string></value>"));
-        return $"<value><array><data>{values}</data></array></value>";
+            var body = await request.Content!.ReadAsStringAsync(cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(_responder(body), Encoding.UTF8, "text/xml")
+            };
+        }
     }
 
-    private static string Multicall(params string[] rows) =>
-        "<?xml version=\"1.0\"?><methodResponse><params><param><value><array><data>" +
-        string.Concat(rows) +
-        "</data></array></value></param></params></methodResponse>";
+    // Field order matches RTorrentClient.GetTorrentsAsync multicall:
+    // hash, name, size, completed, uploaded, state, dlrate, ulrate, directory,
+    // base_path, custom1 (label), timestamp.finished.
+    private sealed record TorrentRow(string Hash, string Name, string Directory, string Label);
 
-    private static DownloadClient Config(string? directory = null) => new()
+    private static string BuildMulticallResponse(params TorrentRow[] rows)
+    {
+        var entries = string.Join("", rows.Select(t => $@"
+    <value><array><data>
+        <value><string>{t.Hash}</string></value>
+        <value><string>{t.Name}</string></value>
+        <value><i8>1000000000</i8></value>
+        <value><i8>1000000000</i8></value>
+        <value><i8>0</i8></value>
+        <value><i4>1</i4></value>
+        <value><i8>0</i8></value>
+        <value><i8>0</i8></value>
+        <value><string>{t.Directory}</string></value>
+        <value><string>{t.Directory}/{t.Name}</string></value>
+        <value><string>{t.Label}</string></value>
+        <value><i8>0</i8></value>
+    </data></array></value>"));
+
+        return $@"<?xml version=""1.0""?>
+<methodResponse><params><param><value><array><data>{entries}
+</data></array></value></param></params></methodResponse>";
+    }
+
+    private static RTorrentClient CreateClient(Func<string, string> responder) =>
+        new(new HttpClient(new FakeRTorrentHandler(responder)), NullLogger<RTorrentClient>.Instance);
+
+    private static DownloadClient MakeConfig(string? directory) => new()
     {
         Name = "Test rTorrent",
         Type = DownloadClientType.RTorrent,
-        Host = "seedbox.example",
-        Port = 8443,
-        UseSsl = true,
-        Category = "sportarr",
+        Host = "localhost",
+        Port = 8080,
         Directory = directory
     };
-
-    private static async Task<List<string>> ListAsync(DownloadClient config, string category, params string[] rows)
-    {
-        using var handler = new StubHandler(Multicall(rows));
-        using var httpClient = new HttpClient(handler);
-        var client = new RTorrentClient(httpClient, NullLogger<RTorrentClient>.Instance);
-
-        var results = await client.GetAllDownloadsByCategoryAsync(config, category);
-        return results.Select(r => r.DownloadId).ToList();
-    }
 
     [Fact]
     public async Task GetAllDownloadsByCategoryAsync_ExcludesUnlabelledTorrents_WhenNoDirectoryConfigured()
     {
-        var ids = await ListAsync(Config(), "sportarr",
-            Row("AAA", "UFC.300.1080p", "/downloads", "sportarr"),
-            Row("BBB", "Some.Movie.1080p", "/downloads", ""),
-            Row("CCC", "Other.Movie.1080p", "/downloads", "radarr"));
+        // Shared rTorrent with category "sportarr" and no download directory.
+        // BBB has no label and CCC has another app's label. Before the fix BBB
+        // was listed anyway and showed up in Activity as a pending import.
+        var client = CreateClient(_ => BuildMulticallResponse(
+            new TorrentRow("AAA", "Sportarr.Release.2026.1080p.WEB.x264", "/downloads", "sportarr"),
+            new TorrentRow("BBB", "Unrelated.Show.S01E01.1080p.WEB.x264", "/downloads", ""),
+            new TorrentRow("CCC", "Other.Movie.2026.1080p.WEB.x264", "/downloads", "movies")));
 
-        ids.Should().Equal("AAA");
+        var results = await client.GetAllDownloadsByCategoryAsync(MakeConfig(directory: null), "sportarr");
+
+        results.Select(r => r.DownloadId).Should().Equal("AAA");
     }
 
     [Fact]
     public async Task GetAllDownloadsByCategoryAsync_MatchesUnlabelledTorrentsByDirectory()
     {
-        var ids = await ListAsync(Config("/downloads/sportarr"), "sportarr",
-            Row("AAA", "UFC.300.1080p", "/downloads/sportarr", ""),
-            Row("BBB", "Some.Movie.1080p", "/downloads/movies", ""));
+        // Directory-only setup: an unlabelled torrent inside the configured
+        // directory is still listed, one outside it is not.
+        var client = CreateClient(_ => BuildMulticallResponse(
+            new TorrentRow("AAA", "Sportarr.Release.2026.1080p.WEB.x264", "/downloads/sportarr", ""),
+            new TorrentRow("BBB", "Other.Movie.2026.1080p.WEB.x264", "/downloads/movies", "")));
 
-        ids.Should().Equal("AAA");
+        var results = await client.GetAllDownloadsByCategoryAsync(MakeConfig(directory: "/downloads/sportarr"), "");
+
+        results.Select(r => r.DownloadId).Should().Equal("AAA");
     }
 }
