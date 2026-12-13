@@ -179,30 +179,33 @@ All read endpoints return, and write endpoints accept, this shape:
 | POST | `/api/indexer` | Create; returns the created object including `id` |
 | PUT | `/api/indexer/{id}` | Update; returns the updated object |
 | DELETE | `/api/indexer/{id}` | Remove |
-| POST | `/api/indexer/test` | Diagnose a configuration payload; 200 on connectivity success |
-| POST | `/api/indexer/{id}/test` | Verify saved Torznab/Newznab query health; 200 on verified success, 400 when unsuccessful or not eligible, 404 when unknown |
+| POST | `/api/indexer/test` | Validate a payload by querying the target feed; 200 on success |
+| POST | `/api/indexer/{id}/test` | Verify a saved indexer with one real query; refreshes its query health on success |
 
 `POST /api/indexer/test` accepts the same object shape (an `id` is not
-required) and tests connectivity to the supplied `baseUrl`. A capabilities
-response can suffice; this diagnostic does not establish saved query health
-or clear saved failure state, even when a payload contains an ID.
+required) and performs a live query against the indexer's `baseUrl`, so a
+sync proxy can verify Sportarr can actually reach it. Like every response,
+it carries the `X-Application-Version` header.
 
-`POST /api/indexer/{id}/test` uses the persisted configuration, not a request
-body. It performs a fresh bounded query through normal admission, pacing and
-quota accounting. A valid empty result can succeed. It records query recovery
-only when the row and health state still match the test; it does not clear
-independent grab failures or double-count requests. The response contains
-`success` and `message`.
+### Saved indexer query test
 
-Active query/legacy cooldowns, provider rate limits, disabled rows and
-exhausted query quotas prevent the saved test. In particular, the existing
-query backoff does not distinguish all local and provider failure causes,
-so a Test cannot override an unexpired cooldown. A successful test after
-eligibility clears stale query failure state, not a provider restriction.
-The test proves the configured endpoint responded to a query; it does not
-establish recovery of every upstream provider behind an aggregate proxy.
+`POST /api/indexer/{id}/test` verifies a saved `Torznab` or `Newznab` indexer
+by running one empty-query search through the same admission, pacing and
+quota accounting as a real search. It takes no request body.
 
-Both endpoints carry the `X-Application-Version` header.
+| HTTP status | Response | Meaning |
+|---|---|---|
+| 200 | `{"success":true,"message":"Query successful; saved indexer query health updated"}` | The search succeeded and the row's query health was refreshed |
+| 400 | `{"success":false,"message":"..."}` | The row is disabled or not Torznab/Newznab; admission denied the query (provider rate limit, query cooldown or query limit); the provider rate-limited or errored the query, or returned an incomplete or invalid query response; or the row or health state changed while the test ran |
+| 404 | `{"success":false,"message":"Indexer not found"}` | Unknown indexer id |
+
+A success clears the row's stale query failures and records the query as
+healthy. The probe's admission increments the hourly query counter like any
+real search. Grab backoffs and grab counters keep their own trackers and
+are not touched. Admission denies the query while an active cooldown or
+provider rate limit is in force, so those windows survive a test. The
+payload diagnostic `POST /api/indexer/test` never writes saved health; this
+endpoint is the only Test that refreshes a saved row's query health.
 
 ### Recognizing your own indexers
 
