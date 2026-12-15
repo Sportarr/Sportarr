@@ -191,14 +191,21 @@ Sportarr is made better by everyone who has contributed code. Thank you.
                 </a>
             </td>
             <td align="center">
+                <a href="https://github.com/safetyp1">
+                    <img src="https://avatars.githubusercontent.com/u/33685132?v=4" width="72;" alt="safetyp1"/>
+                    <br />
+                    <sub><b>safetyp1</b></sub>
+                </a>
+            </td>
+		</tr>
+		<tr>
+            <td align="center">
                 <a href="https://github.com/TRusselo">
                     <img src="https://avatars.githubusercontent.com/u/1154815?v=4" width="72;" alt="TRusselo"/>
                     <br />
                     <sub><b>TRusselo</b></sub>
                 </a>
             </td>
-		</tr>
-		<tr>
             <td align="center">
                 <a href="https://github.com/cdude5464">
                     <img src="https://avatars.githubusercontent.com/u/157808172?v=4" width="72;" alt="cdude5464"/>
@@ -228,13 +235,6 @@ Sportarr is made better by everyone who has contributed code. Thank you.
                 </a>
             </td>
             <td align="center">
-                <a href="https://github.com/safetyp1">
-                    <img src="https://avatars.githubusercontent.com/u/33685132?v=4" width="72;" alt="safetyp1"/>
-                    <br />
-                    <sub><b>safetyp1</b></sub>
-                </a>
-            </td>
-            <td align="center">
                 <a href="https://github.com/scottrobertson">
                     <img src="https://avatars.githubusercontent.com/u/68361?v=4" width="72;" alt="scottrobertson"/>
                     <br />
@@ -251,10 +251,24 @@ Sportarr is made better by everyone who has contributed code. Thank you.
                 </a>
             </td>
             <td align="center">
+                <a href="https://github.com/ArjanSoetevent">
+                    <img src="https://avatars.githubusercontent.com/u/83159131?v=4" width="72;" alt="ArjanSoetevent"/>
+                    <br />
+                    <sub><b>ArjanSoetevent</b></sub>
+                </a>
+            </td>
+            <td align="center">
                 <a href="https://github.com/benjamin-decreusefond">
                     <img src="https://avatars.githubusercontent.com/u/34320855?v=4" width="72;" alt="benjamin-decreusefond"/>
                     <br />
                     <sub><b>benjamin-decreusefond</b></sub>
+                </a>
+            </td>
+            <td align="center">
+                <a href="https://github.com/benjohngf">
+                    <img src="https://avatars.githubusercontent.com/u/7750978?v=4" width="72;" alt="benjohngf"/>
+                    <br />
+                    <sub><b>benjohngf</b></sub>
                 </a>
             </td>
             <td align="center">
@@ -271,11 +285,20 @@ Sportarr is made better by everyone who has contributed code. Thank you.
                     <sub><b>gilesw</b></sub>
                 </a>
             </td>
+		</tr>
+		<tr>
             <td align="center">
                 <a href="https://github.com/Hypertoken">
                     <img src="https://avatars.githubusercontent.com/u/6494401?v=4" width="72;" alt="Hypertoken"/>
                     <br />
                     <sub><b>Hypertoken</b></sub>
+                </a>
+            </td>
+            <td align="center">
+                <a href="https://github.com/icco">
+                    <img src="https://avatars.githubusercontent.com/u/20201?v=4" width="72;" alt="icco"/>
+                    <br />
+                    <sub><b>icco</b></sub>
                 </a>
             </td>
             <td align="center">
@@ -285,8 +308,6 @@ Sportarr is made better by everyone who has contributed code. Thank you.
                     <sub><b>johnboes</b></sub>
                 </a>
             </td>
-		</tr>
-		<tr>
             <td align="center">
                 <a href="https://github.com/jpaull-nz">
                     <img src="https://avatars.githubusercontent.com/u/209406876?v=4" width="72;" alt="jpaull-nz"/>
@@ -308,6 +329,8 @@ Sportarr is made better by everyone who has contributed code. Thank you.
                     <sub><b>kristofferR</b></sub>
                 </a>
             </td>
+		</tr>
+		<tr>
             <td align="center">
                 <a href="https://github.com/lenaxia">
                     <img src="https://avatars.githubusercontent.com/u/6321838?v=4" width="72;" alt="lenaxia"/>
@@ -329,8 +352,6 @@ Sportarr is made better by everyone who has contributed code. Thank you.
                     <sub><b>lyrova-andy</b></sub>
                 </a>
             </td>
-		</tr>
-		<tr>
             <td align="center">
                 <a href="https://github.com/nathanjcollins">
                     <img src="https://avatars.githubusercontent.com/u/53304818?v=4" width="72;" alt="nathanjcollins"/>
@@ -352,6 +373,8 @@ Sportarr is made better by everyone who has contributed code. Thank you.
                     <sub><b>Percentnineteen</b></sub>
                 </a>
             </td>
+		</tr>
+		<tr>
             <td align="center">
                 <a href="https://github.com/Pukabyte">
                     <img src="https://avatars.githubusercontent.com/u/120460627?v=4" width="72;" alt="Pukabyte"/>
@@ -367,14 +390,19 @@ Sportarr is made better by everyone who has contributed code. Thank you.
                 </a>
             </td>
             <td align="center">
+                <a href="https://github.com/Shafty199">
+                    <img src="https://avatars.githubusercontent.com/u/311242719?v=4" width="72;" alt="Shafty199"/>
+                    <br />
+                    <sub><b>Shafty199</b></sub>
+                </a>
+            </td>
+            <td align="center">
                 <a href="https://github.com/skjaere">
                     <img src="https://avatars.githubusercontent.com/u/183823742?v=4" width="72;" alt="skjaere"/>
                     <br />
                     <sub><b>skjaere</b></sub>
                 </a>
             </td>
-		</tr>
-		<tr>
             <td align="center">
                 <a href="https://github.com/slflowfoon">
                     <img src="https://avatars.githubusercontent.com/u/94804320?v=4" width="72;" alt="slflowfoon"/>
@@ -389,6 +417,8 @@ Sportarr is made better by everyone who has contributed code. Thank you.
                     <sub><b>soile1991</b></sub>
                 </a>
             </td>
+		</tr>
+		<tr>
             <td align="center">
                 <a href="https://github.com/stormshaker">
                     <img src="https://avatars.githubusercontent.com/u/2807460?v=4" width="72;" alt="stormshaker"/>
