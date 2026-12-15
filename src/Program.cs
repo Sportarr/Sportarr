@@ -813,78 +813,85 @@ app.Use(async (context, next) =>
                        normalizedPath.StartsWith("/swagger", StringComparison.OrdinalIgnoreCase) ||
                        normalizedPath.Contains(".");  // Has file extension (e.g., .js, .css, .svg)
 
-    if (!isApiOrAsset)
+    // Serve index.html with urlBase injected and the asset paths rewritten.
+    if (!isApiOrAsset && await ServeIndexHtmlAsync(context))
     {
-        // Serve index.html with urlBase injected
-        // Fall back to the wwwroot beside the binary if the host did not resolve
-        // a web root, so a null path can never crash the SPA fallback (see the
-        // UseWebRoot note at startup).
-        var webRootPath = app.Environment.WebRootPath;
-        if (string.IsNullOrEmpty(webRootPath))
-            webRootPath = Path.Combine(AppContext.BaseDirectory, "wwwroot");
-        var indexPath = Path.Combine(webRootPath, "index.html");
-
-        if (File.Exists(indexPath))
-        {
-            var html = await File.ReadAllTextAsync(indexPath);
-
-            // Use the startup-captured URL base so the rewritten asset paths
-            // always agree with UsePathBase above (changing it needs a restart).
-            var configService = context.RequestServices.GetRequiredService<Sportarr.Api.Services.ConfigService>();
-            var config = await configService.GetConfigAsync();
-            var urlBase = configuredUrlBase;
-
-            // Inject the full window.Sportarr object before the first script tag,
-            // regardless of whether a URL base is configured. axios.create() in the
-            // frontend reads urlBase + apiRoot at module-load time, and the X-Api-Key
-            // interceptor reads apiKey per request. Previously this was only injected
-            // when urlBase was non-empty, so the common case (blank URL base, a
-            // (sub)domain running at its own root) left window.Sportarr undefined
-            // until /initialize.json resolved, racing the first React Query refetch
-            // and returning auth-less requests that get rejected mid-render. Mirror
-            // the /initialize.json shape so the client has a complete object before
-            // any import evaluates. System.Text.Json's default HTML-safe encoder
-            // escapes angle brackets, so embedding the serialized object inside a
-            // script tag cannot be closed early by a value containing a literal
-            // closing tag.
-            // Same rule as /initialize.json: never embed the master API key in the
-            // page for an unauthenticated caller when UI auth is enabled.
-            var db = context.RequestServices.GetRequiredService<SportarrDbContext>();
-            var exposeApiKey = await ShouldExposeApiKeyAsync(context, db);
-            var initialState = new
-            {
-                apiRoot = "",
-                apiKey = exposeApiKey ? config.ApiKey : "",
-                release = Sportarr.Api.Version.GetFullVersion(),
-                version = Sportarr.Api.Version.GetFullVersion(),
-                instanceName = "Sportarr",
-                theme = "auto",
-                branch = "main",
-                analytics = false,
-                urlBase = urlBase,
-                isProduction = !app.Environment.IsDevelopment()
-            };
-            var initialStateJson = JsonSerializer.Serialize(initialState);
-            var urlBaseScript = $"<script>window.Sportarr = {initialStateJson};</script>";
-            html = html.Replace("<script", urlBaseScript + "<script");
-
-            if (!string.IsNullOrEmpty(urlBase))
-            {
-                // Rewrite asset paths to include urlBase
-                // /assets/ -> /sportarr/assets/
-                // /logo.svg -> /sportarr/logo.svg
-                html = html.Replace("href=\"/", $"href=\"{urlBase}/");
-                html = html.Replace("src=\"/", $"src=\"{urlBase}/");
-            }
-
-            context.Response.ContentType = "text/html";
-            await context.Response.WriteAsync(html);
-            return;
-        }
+        return;
     }
 
     await next();
 });
+
+// Serve the built index.html with window.Sportarr injected and the asset
+// paths rewritten for the UrlBase. The SPA middleware above and the
+// endpoint fallback near the end of this file both call it, so every
+// document the app serves goes through the same rewrite.
+async Task<bool> ServeIndexHtmlAsync(HttpContext context)
+{
+    // Fall back to the wwwroot beside the binary if the host did not resolve
+    // a web root, so a null path can never crash the SPA fallback (see the
+    // UseWebRoot note at startup).
+    var webRootPath = app.Environment.WebRootPath;
+    if (string.IsNullOrEmpty(webRootPath))
+        webRootPath = Path.Combine(AppContext.BaseDirectory, "wwwroot");
+    var indexPath = Path.Combine(webRootPath, "index.html");
+
+    if (!File.Exists(indexPath))
+    {
+        return false;
+    }
+
+    var html = await File.ReadAllTextAsync(indexPath);
+
+    // Use the startup-captured URL base so the rewritten asset paths
+    // always agree with UsePathBase above (changing it needs a restart).
+    var configService = context.RequestServices.GetRequiredService<Sportarr.Api.Services.ConfigService>();
+    var config = await configService.GetConfigAsync();
+    var urlBase = configuredUrlBase;
+
+    // Inject the full window.Sportarr object before the first script tag,
+    // regardless of whether a URL base is configured. axios.create() in the
+    // frontend reads urlBase + apiRoot at module-load time, and the X-Api-Key
+    // interceptor reads apiKey per request. Previously this was only injected
+    // when urlBase was non-empty, so the common case (blank URL base, a
+    // (sub)domain running at its own root) left window.Sportarr undefined
+    // until /initialize.json resolved, racing the first React Query refetch
+    // and returning auth-less requests that get rejected mid-render. Mirror
+    // the /initialize.json shape so the client has a complete object before
+    // any import evaluates. System.Text.Json's default HTML-safe encoder
+    // escapes angle brackets, so embedding the serialized object inside a
+    // script tag cannot be closed early by a value containing a literal
+    // closing tag.
+    // Same rule as /initialize.json: never embed the master API key in the
+    // page for an unauthenticated caller when UI auth is enabled.
+    var db = context.RequestServices.GetRequiredService<SportarrDbContext>();
+    var exposeApiKey = await ShouldExposeApiKeyAsync(context, db);
+    var initialState = new
+    {
+        apiRoot = "",
+        apiKey = exposeApiKey ? config.ApiKey : "",
+        release = Sportarr.Api.Version.GetFullVersion(),
+        version = Sportarr.Api.Version.GetFullVersion(),
+        instanceName = "Sportarr",
+        theme = "auto",
+        branch = "main",
+        analytics = false,
+        urlBase = urlBase,
+        isProduction = !app.Environment.IsDevelopment()
+    };
+    var initialStateJson = JsonSerializer.Serialize(initialState);
+    var urlBaseScript = $"<script>window.Sportarr = {initialStateJson};</script>";
+    html = html.Replace("<script", urlBaseScript + "<script");
+
+    // Make the built asset paths absolute and prefix them with the
+    // UrlBase. The build base is './', so index.html carries relative
+    // paths that a deep route would resolve against its own directory.
+    html = SpaIndexHtmlRewriter.RewriteAssetPaths(html, urlBase);
+
+    context.Response.ContentType = "text/html";
+    await context.Response.WriteAsync(html);
+    return true;
+}
 
 app.UseDefaultFiles();
 app.UseStaticFiles(new StaticFileOptions
@@ -1219,11 +1226,19 @@ app.MapSonarrReleasePushEndpoint();
 // param rather than a header, and the hub carries no sensitive data.
 app.MapHub<Sportarr.Api.Hubs.SonarrMessageHub>("/signalr/messages");
 
-// Fallback to index.html for SPA routing. Same no-cache rule as the direct
-// index.html route above: deep links must not pin an outdated bundle either.
-app.MapFallbackToFile("index.html", new StaticFileOptions
+// Fallback to index.html for SPA routing. The middleware above skips paths
+// with a file extension, so a miss like /legacy/bundle.js reaches here and
+// must get the same rewritten document: the built index.html carries
+// relative ./assets/ paths that would resolve against the miss's directory.
+// Same no-cache rule as the direct index.html route: deep links must not
+// pin an outdated bundle either.
+app.MapFallback(async context =>
 {
-    OnPrepareResponse = ctx => ctx.Context.Response.Headers.CacheControl = "no-cache"
+    context.Response.Headers.CacheControl = "no-cache";
+    if (!await ServeIndexHtmlAsync(context))
+    {
+        context.Response.StatusCode = StatusCodes.Status404NotFound;
+    }
 });
 
 Log.Information("========================================");

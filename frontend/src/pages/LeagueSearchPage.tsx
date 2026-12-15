@@ -219,6 +219,10 @@ export default function LeagueSearchPage() {
       enableDvr,
       monitoredFacets,
       sessionTypeRetentionDays,
+      automaticMissingEnabled,
+      automaticMissingMaxAgeDays,
+      automaticUpgradeEnabled,
+      automaticUpgradeMaxAgeDays,
     }: {
       league: League;
       monitoredTeamIds: string[];
@@ -245,6 +249,10 @@ export default function LeagueSearchPage() {
       enableDvr?: boolean;
       monitoredFacets?: string | null;
       sessionTypeRetentionDays?: string | null;
+      automaticMissingEnabled?: boolean;
+      automaticMissingMaxAgeDays?: number;
+      automaticUpgradeEnabled?: boolean;
+      automaticUpgradeMaxAgeDays?: number;
     }) => {
       // Teamless sports (motorsport, golf, darts, climbing, gambling, individual
       // tennis, badminton, table tennis, snooker) and fighting leagues that
@@ -284,6 +292,10 @@ export default function LeagueSearchPage() {
         preseasonTeamMode: preseasonTeamMode ?? 'Off',
         allowHighlights: allowHighlights ?? false,
         retentionDays: retentionDays ?? 0,
+        automaticMissingEnabled: automaticMissingEnabled ?? true,
+        automaticMissingMaxAgeDays: automaticMissingMaxAgeDays ?? 0,
+        automaticUpgradeEnabled: automaticUpgradeEnabled ?? true,
+        automaticUpgradeMaxAgeDays: automaticUpgradeMaxAgeDays ?? 0,
         enableDvr: enableDvr ?? true,
         logoUrl: league.strBadge || league.strLogo,
         bannerUrl: league.strBanner,
@@ -376,7 +388,11 @@ export default function LeagueSearchPage() {
       rootFolderId,
       enableDvr,
       monitoredFacets,
-      sessionTypeRetentionDays
+      sessionTypeRetentionDays,
+      automaticMissingEnabled,
+      automaticMissingMaxAgeDays,
+      automaticUpgradeEnabled,
+      automaticUpgradeMaxAgeDays
     }: {
       leagueId: number;
       monitoredTeamIds: string[];
@@ -407,6 +423,10 @@ export default function LeagueSearchPage() {
       enableDvr?: boolean;
       monitoredFacets?: string | null;
       sessionTypeRetentionDays?: string | null;
+      automaticMissingEnabled?: boolean;
+      automaticMissingMaxAgeDays?: number;
+      automaticUpgradeEnabled?: boolean;
+      automaticUpgradeMaxAgeDays?: number;
     }) => {
       // Teamless sports auto-monitor; other sports require at least one selected team.
       const teamless = isTeamlessSport(sport, leagueName, sportFormat) || usesFightingEventTypes(sport, leagueName);
@@ -437,6 +457,10 @@ export default function LeagueSearchPage() {
         preseasonTeamMode: preseasonTeamMode ?? 'Off',
         allowHighlights: allowHighlights ?? false,
         retentionDays: retentionDays ?? 0,
+        automaticMissingEnabled: automaticMissingEnabled ?? true,
+        automaticMissingMaxAgeDays: automaticMissingMaxAgeDays ?? 0,
+        automaticUpgradeEnabled: automaticUpgradeEnabled ?? true,
+        automaticUpgradeMaxAgeDays: automaticUpgradeMaxAgeDays ?? 0,
       });
 
       if (!settingsResponse.ok) {
@@ -589,6 +613,10 @@ export default function LeagueSearchPage() {
     _keepAllEvents?: boolean,
     monitoredFacets?: string | null,
     sessionTypeRetentionDays?: string | null,
+    automaticMissingEnabled?: boolean,
+    automaticMissingMaxAgeDays?: number,
+    automaticUpgradeEnabled?: boolean,
+    automaticUpgradeMaxAgeDays?: number,
   ) => {
     void _keepAllEvents;
     const modalData = addModalDataRef.current;
@@ -622,7 +650,11 @@ export default function LeagueSearchPage() {
         rootFolderId,
         enableDvr,
         monitoredFacets,
-        sessionTypeRetentionDays
+        sessionTypeRetentionDays,
+        automaticMissingEnabled,
+        automaticMissingMaxAgeDays,
+        automaticUpgradeEnabled,
+        automaticUpgradeMaxAgeDays
       });
     } else {
       addLeagueMutation.mutate({
@@ -650,7 +682,11 @@ export default function LeagueSearchPage() {
         sessionTypeQualityProfiles,
         enableDvr,
         monitoredFacets,
-        sessionTypeRetentionDays
+        sessionTypeRetentionDays,
+        automaticMissingEnabled,
+        automaticMissingMaxAgeDays,
+        automaticUpgradeEnabled,
+        automaticUpgradeMaxAgeDays
       });
     }
   };

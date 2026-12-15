@@ -2602,7 +2602,45 @@ public class LibraryImportService
             or PartIdentityKind.UnsupportedLabel)
             return null;
 
+        // A ptN token names Sportarr's own part files. A missing league name
+        // does not stop it: the segment definitions fall back to the default
+        // set, the same set the DetectPart call below uses.
+        if ((fromFilename.Kind == PartIdentityKind.Unlabelled ||
+             fromFilename.Kind == PartIdentityKind.ContextUnavailable) &&
+            PartFromNumberToken(filePath, sport, eventTitle, leagueName) is { } numbered)
+            return numbered;
+
         return _partDetector.DetectPart(parsedInfo.EventTitle, sport, eventTitle, leagueName);
+    }
+
+    /// <summary>
+    /// The part a ptN file-name token names. Sportarr writes ptN into part
+    /// file names, so the number names the part. The number maps through the
+    /// event's own segment set: pt1 is Early Prelims on a numbered UFC PPV,
+    /// but Prelims on a Fight Night.
+    /// </summary>
+    private static EventPartInfo? PartFromNumberToken(string filePath, string sport, string? eventTitle, string? leagueName)
+    {
+        var numbers = System.Text.RegularExpressions.Regex.Matches(Path.GetFileName(filePath),
+                @"(?<![a-zA-Z])pt(\d+)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+            .Select(match => int.TryParse(match.Groups[1].Value, out var number) ? number : (int?)null)
+            .Where(number => number.HasValue)
+            .Select(number => number!.Value)
+            .Distinct()
+            .ToArray();
+        if (numbers.Length != 1) return null;
+
+        var definition = EventPartDetector.GetSegmentDefinitions(sport, eventTitle, leagueName)
+            .FirstOrDefault(d => d.PartNumber > 0 && d.PartNumber == numbers[0]);
+        if (definition == null) return null;
+
+        return new EventPartInfo
+        {
+            SegmentName = definition.Name,
+            PartNumber = definition.PartNumber,
+            PartSuffix = $"pt{definition.PartNumber}",
+            SportCategory = "Fighting"
+        };
     }
 
     private async Task<(List<string> Rejections, bool InPlace)> UpgradeRejectionsAsync(Event evt, string filePath, ParsedFileInfo parsedInfo)

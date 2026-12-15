@@ -178,6 +178,39 @@ public class League
     public int RetentionDays { get; set; } = 0;
 
     /// <summary>
+    /// Per-league automatic acquisition windows. These gate automatic
+    /// acquisition only: RSS, pushed releases, scheduled and backlog searches
+    /// and automatic DVR. Manual search, manual grab, regrab and manual DVR
+    /// are the user's own action and bypass them. Monitoring, files, season
+    /// selection and retention are untouched by any of them.
+    /// </summary>
+    /// <remarks>
+    /// The windows measure event age (now minus the event's air date), not
+    /// release publish age. 0 means unlimited, so the default preserves the
+    /// behaviour every league had before the windows existed. An event
+    /// exactly at the cutoff is still eligible.
+    /// </remarks>
+    public bool AutomaticMissingEnabled { get; set; } = true;
+
+    /// <summary>
+    /// How old an event without a file may be for automatic missing-download
+    /// acquisition. 0 = unlimited.
+    /// </summary>
+    public int AutomaticMissingMaxAgeDays { get; set; } = 0;
+
+    /// <summary>
+    /// Whether automatic acquisition may replace the file an event already
+    /// has (upgrades, cutoff passes and automatic DVR of a held event).
+    /// </summary>
+    public bool AutomaticUpgradeEnabled { get; set; } = true;
+
+    /// <summary>
+    /// How old an event with a file may be for automatic upgrade
+    /// acquisition. 0 = unlimited.
+    /// </summary>
+    public int AutomaticUpgradeMaxAgeDays { get; set; } = 0;
+
+    /// <summary>
     /// The RootFolder this league's media should live under. Set at add time
     /// from the Add League modal and used by the import path builder so a
     /// single league always lands in the same root regardless of which root
@@ -568,6 +601,18 @@ public class AddLeagueRequest
     /// <summary>Per-league retention window in days (0 = keep forever).</summary>
     public int RetentionDays { get; set; } = 0;
 
+    /// <summary>Whether automatic missing-download acquisition may run for this league.</summary>
+    public bool AutomaticMissingEnabled { get; set; } = true;
+
+    /// <summary>Event-age window in days for automatic missing downloads (0 = unlimited).</summary>
+    public int AutomaticMissingMaxAgeDays { get; set; } = 0;
+
+    /// <summary>Whether automatic upgrade acquisition may run for this league.</summary>
+    public bool AutomaticUpgradeEnabled { get; set; } = true;
+
+    /// <summary>Event-age window in days for automatic upgrades (0 = unlimited).</summary>
+    public int AutomaticUpgradeMaxAgeDays { get; set; } = 0;
+
     /// <summary>
     /// Custom search query template. Supports tokens: {League}, {Year}, {Month}, {Day},
     /// {Round}, {Week}, {EventTitle}, {HomeTeam}, {AwayTeam}, {vs}, {Season}
@@ -614,6 +659,10 @@ public class AddLeagueRequest
             AllowHighlights = AllowHighlights,
             KeepAllEvents = KeepAllEvents,
             RetentionDays = Math.Max(0, RetentionDays),
+            AutomaticMissingEnabled = AutomaticMissingEnabled,
+            AutomaticMissingMaxAgeDays = Math.Max(0, AutomaticMissingMaxAgeDays),
+            AutomaticUpgradeEnabled = AutomaticUpgradeEnabled,
+            AutomaticUpgradeMaxAgeDays = Math.Max(0, AutomaticUpgradeMaxAgeDays),
             SearchQueryTemplate = SearchQueryTemplate,
             LogoUrl = LogoUrl,
             BannerUrl = BannerUrl,
@@ -643,6 +692,10 @@ public class LeagueResponse
     public MonitorType MonitorType { get; set; }
     public int? QualityProfileId { get; set; }
     public int RetentionDays { get; set; }
+    public bool AutomaticMissingEnabled { get; set; } = true;
+    public int AutomaticMissingMaxAgeDays { get; set; }
+    public bool AutomaticUpgradeEnabled { get; set; } = true;
+    public int AutomaticUpgradeMaxAgeDays { get; set; }
     public int? RootFolderId { get; set; }
 
     /// <summary>
@@ -839,6 +892,10 @@ public class LeagueResponse
             KeepAllEvents = league.KeepAllEvents,
             AlternateName = league.AlternateName,
             RetentionDays = league.RetentionDays,
+            AutomaticMissingEnabled = league.AutomaticMissingEnabled,
+            AutomaticMissingMaxAgeDays = league.AutomaticMissingMaxAgeDays,
+            AutomaticUpgradeEnabled = league.AutomaticUpgradeEnabled,
+            AutomaticUpgradeMaxAgeDays = league.AutomaticUpgradeMaxAgeDays,
             SearchQueryTemplate = league.SearchQueryTemplate,
             LogoUrl = league.LogoUrl,
             BannerUrl = league.BannerUrl,

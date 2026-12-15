@@ -266,7 +266,11 @@ public class QueueRemovalService
 
         if (blocklistAction == "blocklistAndSearch")
         {
-            await _searchQueueService.QueueSearchAsync(item.EventId, part: item.Part, isManualSearch: false);
+            // The user removed the release and asked for a replacement, so the
+            // queued search is their own action. Automatic must not run it:
+            // the league acquisition windows refuse automatic searches, and
+            // a user's own action is never refused.
+            await _searchQueueService.QueueSearchAsync(item.EventId, part: item.Part, isManualSearch: true);
         }
 
         if (clientRemovalFailed)

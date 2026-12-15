@@ -1000,6 +1000,9 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
                     b.Property<DateTime?>("ImportedAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<bool>("IsAutomatic")
+                        .HasColumnType("boolean");
+
                     b.Property<DateTime?>("LastUpdated")
                         .HasColumnType("timestamp with time zone");
 
@@ -1038,6 +1041,9 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
 
                     b.Property<int>("Status")
                         .HasColumnType("integer");
+
+                    b.Property<bool>("TimesPinned")
+                        .HasColumnType("boolean");
 
                     b.Property<string>("Title")
                         .IsRequired()
@@ -2314,6 +2320,18 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
                     b.Property<string>("AlternateName")
                         .HasColumnType("text")
                         .HasAnnotation("Relational:JsonPropertyName", "strLeagueAlternate");
+
+                    b.Property<bool>("AutomaticMissingEnabled")
+                        .HasColumnType("boolean");
+
+                    b.Property<int>("AutomaticMissingMaxAgeDays")
+                        .HasColumnType("integer");
+
+                    b.Property<bool>("AutomaticUpgradeEnabled")
+                        .HasColumnType("boolean");
+
+                    b.Property<int>("AutomaticUpgradeMaxAgeDays")
+                        .HasColumnType("integer");
 
                     b.Property<string>("BannerUrl")
                         .HasMaxLength(500)

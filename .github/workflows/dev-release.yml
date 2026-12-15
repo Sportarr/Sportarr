@@ -166,6 +166,24 @@ jobs:
           cd ..
           mv sportarr-jellyfin-plugin_${DEV_VERSION}.zip ../../../
 
+          # Jellyfin 12 build, same as the stable workflow. Its zip keeps its
+          # own name and declares the 12.0.0.0 ABI in the publish12 copy only.
+          dotnet restore Sportarr.csproj -p:JellyfinLine=12
+          dotnet publish Sportarr.csproj -c Release -p:JellyfinLine=12 -o publish12
+          python3 -c "
+          import json
+          with open('publish12/meta.json', 'r') as f:
+            meta = json.load(f)
+          meta['targetAbi'] = '12.0.0.0'
+          with open('publish12/meta.json', 'w') as f:
+            json.dump(meta, f, indent=2)
+            f.write('\n')
+          "
+          cd publish12
+          zip -j ../sportarr-jellyfin12-plugin_${DEV_VERSION}.zip Jellyfin.Plugin.Sportarr.dll meta.json
+          cd ..
+          mv sportarr-jellyfin12-plugin_${DEV_VERSION}.zip ../../../
+
       - name: Build Emby Plugin (dev)
         run: |
           BASE_VERSION=$(grep 'AppVersion =' src/Version.cs | sed 's/.*"\(.*\)".*/\1/')
@@ -243,6 +261,7 @@ jobs:
 
             ### Media-server plugins (manual install only; not in the public catalog)
             - **Jellyfin**: sportarr-jellyfin-plugin_${{ steps.version.outputs.version }}.zip
+            - **Jellyfin 12**: sportarr-jellyfin12-plugin_${{ steps.version.outputs.version }}.zip
             - **Emby**: sportarr-emby-plugin_${{ steps.version.outputs.version }}.zip
             - **Plex (legacy bundle)**: sportarr-plex-legacy-plugin_${{ steps.version.outputs.version }}.zip
           draft: false
@@ -254,6 +273,7 @@ jobs:
             Sportarr-osx-x64-${{ steps.version.outputs.version }}.tar.gz
             Sportarr-osx-arm64-${{ steps.version.outputs.version }}.tar.gz
             sportarr-jellyfin-plugin_${{ steps.version.outputs.version }}.zip
+            sportarr-jellyfin12-plugin_${{ steps.version.outputs.version }}.zip
             sportarr-emby-plugin_${{ steps.version.outputs.version }}.zip
             sportarr-plex-legacy-plugin_${{ steps.version.outputs.version }}.zip
         env:

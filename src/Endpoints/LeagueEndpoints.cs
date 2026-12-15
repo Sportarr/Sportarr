@@ -65,6 +65,25 @@ public static class LeagueEndpoints
     }
 
     /// <summary>
+    /// Reads one automatic acquisition window from a request body. Whole
+    /// days of 0 or more, 0 = unlimited. Non-numeric, fractional and
+    /// negative values fail with the reason instead of being clamped.
+    /// </summary>
+    internal static bool TryReadWholeAgeDays(JsonElement prop, out int days, out string? error)
+    {
+        days = 0;
+        if (prop.ValueKind == JsonValueKind.Number && prop.TryGetInt32(out var parsed) && parsed >= 0)
+        {
+            days = parsed;
+            error = null;
+            return true;
+        }
+
+        error = "Acquisition window days must be a whole number of 0 or more (0 = unlimited)";
+        return false;
+    }
+
+    /// <summary>
     /// Copy the league's monitored parts to one event. Each event keeps, or on
     /// a restore gets back, its own earlier parts.
     /// </summary>
@@ -229,6 +248,10 @@ app.MapGet("/api/leagues/{id:int}", async (int id, SportarrDbContext db, FileNam
         league.KeepAllEvents,
         league.AllowHighlights,
         league.RetentionDays,
+        league.AutomaticMissingEnabled,
+        league.AutomaticMissingMaxAgeDays,
+        league.AutomaticUpgradeEnabled,
+        league.AutomaticUpgradeMaxAgeDays,
         league.RootFolderId,
         Path = leaguePath,
         league.SearchQueryTemplate,
@@ -977,6 +1000,35 @@ app.MapPut("/api/leagues/{id:int}", async (int id, JsonElement body, SportarrDbC
                 league.RetentionDays, newRetentionDays);
             league.RetentionDays = newRetentionDays;
         }
+    }
+
+    // Per-league automatic acquisition windows (issue #281). A field left
+    // out never resets a stored value. Days are whole numbers of 0 or
+    // more, 0 = unlimited; anything else is a bad request, not a clamp.
+    if (body.TryGetProperty("automaticMissingEnabled", out var autoMissingProp) &&
+        (autoMissingProp.ValueKind == JsonValueKind.True || autoMissingProp.ValueKind == JsonValueKind.False))
+    {
+        league.AutomaticMissingEnabled = autoMissingProp.GetBoolean();
+    }
+
+    if (body.TryGetProperty("automaticMissingMaxAgeDays", out var autoMissingAgeProp))
+    {
+        if (!TryReadWholeAgeDays(autoMissingAgeProp, out var autoMissingAgeDays, out var autoMissingAgeError))
+            return Results.BadRequest(new { error = autoMissingAgeError });
+        league.AutomaticMissingMaxAgeDays = autoMissingAgeDays;
+    }
+
+    if (body.TryGetProperty("automaticUpgradeEnabled", out var autoUpgradeProp) &&
+        (autoUpgradeProp.ValueKind == JsonValueKind.True || autoUpgradeProp.ValueKind == JsonValueKind.False))
+    {
+        league.AutomaticUpgradeEnabled = autoUpgradeProp.GetBoolean();
+    }
+
+    if (body.TryGetProperty("automaticUpgradeMaxAgeDays", out var autoUpgradeAgeProp))
+    {
+        if (!TryReadWholeAgeDays(autoUpgradeAgeProp, out var autoUpgradeAgeDays, out var autoUpgradeAgeError))
+            return Results.BadRequest(new { error = autoUpgradeAgeError });
+        league.AutomaticUpgradeMaxAgeDays = autoUpgradeAgeDays;
     }
 
     // Per-session-type retention overrides (JSON map of type name to days).
@@ -1995,6 +2047,13 @@ app.MapPost("/api/leagues", async (HttpContext context, LeagueAddService leagueA
     }
     request.SessionTypeRetentionDays = normalizedSessionRetention;
 
+    // Automatic acquisition windows (issue #281): whole days of 0 or more,
+    // 0 = unlimited. A negative window is a bad request, not a clamp.
+    if (request.AutomaticMissingMaxAgeDays < 0 || request.AutomaticUpgradeMaxAgeDays < 0)
+    {
+        return Results.BadRequest(new { error = "Acquisition window days must be a whole number of 0 or more (0 = unlimited)" });
+    }
+
     // Core add-league logic (dedup, root-folder/quality-profile cascade,
     // teamless-sport detection, team monitoring setup, initial sync
     // queueing) lives in LeagueAddService so the SportarrList import list
@@ -2738,6 +2797,28 @@ app.MapPut("/api/leagues/bulk", async (BulkEditLeaguesRequest request, SportarrD
         if (request.RetentionDays.HasValue)
         {
             league.RetentionDays = Math.Max(0, request.RetentionDays.Value);
+        }
+
+        // Per-league automatic acquisition windows (issue #281). Clamped
+        // like retention: a negative window would refuse every event.
+        if (request.AutomaticMissingEnabled.HasValue)
+        {
+            league.AutomaticMissingEnabled = request.AutomaticMissingEnabled.Value;
+        }
+
+        if (request.AutomaticMissingMaxAgeDays.HasValue)
+        {
+            league.AutomaticMissingMaxAgeDays = Math.Max(0, request.AutomaticMissingMaxAgeDays.Value);
+        }
+
+        if (request.AutomaticUpgradeEnabled.HasValue)
+        {
+            league.AutomaticUpgradeEnabled = request.AutomaticUpgradeEnabled.Value;
+        }
+
+        if (request.AutomaticUpgradeMaxAgeDays.HasValue)
+        {
+            league.AutomaticUpgradeMaxAgeDays = Math.Max(0, request.AutomaticUpgradeMaxAgeDays.Value);
         }
 
         // Tags: "replace" applies even with an empty list (clear all);

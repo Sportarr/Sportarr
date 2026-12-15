@@ -1,11 +1,34 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildAbsoluteStreamUrl,
   detectStreamType,
   getFfmpegStartPath,
   getHlsPlaybackConfig,
   getAutomaticPlaybackRecovery,
   isPlaybackGenerationCurrent,
 } from './streamPlaybackConfig';
+
+describe('buildAbsoluteStreamUrl', () => {
+  it('prefixes the channel proxy path with the UrlBase', () => {
+    expect(buildAbsoluteStreamUrl('/api/iptv/stream/24', '/sportarr', 'http://host:8989'))
+      .toBe('http://host:8989/sportarr/api/iptv/stream/24');
+  });
+
+  it('prefixes the FFmpeg playlist path with the UrlBase', () => {
+    expect(buildAbsoluteStreamUrl('/api/v1/stream/7/playlist.m3u8', '/sportarr', 'http://host:8989'))
+      .toBe('http://host:8989/sportarr/api/v1/stream/7/playlist.m3u8');
+  });
+
+  it('passes absolute URLs through', () => {
+    expect(buildAbsoluteStreamUrl('https://provider.example/live.m3u8', '/sportarr', 'http://host:8989'))
+      .toBe('https://provider.example/live.m3u8');
+  });
+
+  it('keeps the root form for an empty UrlBase', () => {
+    expect(buildAbsoluteStreamUrl('/api/iptv/stream/24', '', 'http://host:8989'))
+      .toBe('http://host:8989/api/iptv/stream/24');
+  });
+});
 
 describe('detectStreamType', () => {
   it('uses HLS playback for extensionless provider streams', () => {

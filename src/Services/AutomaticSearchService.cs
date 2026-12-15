@@ -166,6 +166,55 @@ public class AutomaticSearchService : IAutomaticSearchService
                 usesParts = false;
             }
 
+            // PER-LEAGUE AUTOMATIC ACQUISITION WINDOWS (issue #281). Event
+            // age, not release publish age, and a manual search is the user's
+            // own decision, so only automatic searches pass through the gate.
+            // The trace starts here so the refusal lands in search history
+            // with the plain reason instead of vanishing. The side is the
+            // file state of what is searched, the same per-part logic the
+            // release-level filter below uses: a named part is judged by its
+            // own held file, and a partless search over a multi-part event
+            // that already holds files can still fill missing parts, so it
+            // is refused only when both windows refuse.
+            if (!isManualSearch)
+            {
+                string? policyRefusal;
+                if (!string.IsNullOrEmpty(part))
+                {
+                    var gateHeldFiles = await _db.EventFiles.AsNoTracking().HeldFiles(eventId).ToListAsync();
+                    var gatePartHasFile = HeldFileForPart(gateHeldFiles, part, evt) != null
+                        || gateHeldFiles.Any(EventPartDetector.IsWholeEventFile);
+                    policyRefusal = Helpers.AutomaticAcquisitionPolicy.RefusalReason(
+                        evt.League, evt.EventDate, gatePartHasFile, DateTime.UtcNow);
+                }
+                else if (!evt.HasFile || !usesParts ||
+                    !EventPartDetector.EventUsesMultiPart(evt.Title, evt.Sport ?? string.Empty, evt.League?.Name))
+                {
+                    // Nothing is held, or the event is one file: the
+                    // aggregate state picks the side.
+                    policyRefusal = Helpers.AutomaticAcquisitionPolicy.RefusalReason(
+                        evt.League, evt.EventDate, evt.HasFile, DateTime.UtcNow);
+                }
+                else
+                {
+                    var missingRefusal = Helpers.AutomaticAcquisitionPolicy.RefusalReason(
+                        evt.League, evt.EventDate, hasFile: false, DateTime.UtcNow);
+                    var upgradeRefusal = Helpers.AutomaticAcquisitionPolicy.RefusalReason(
+                        evt.League, evt.EventDate, hasFile: true, DateTime.UtcNow);
+                    policyRefusal = missingRefusal != null && upgradeRefusal != null ? upgradeRefusal : null;
+                }
+
+                if (policyRefusal != null)
+                {
+                    result.Success = false;
+                    result.Message = policyRefusal;
+                    trace.Start(evt.Title, part);
+                    _logger.LogInformation("[{SearchType}] Skipping {Title}: {Reason}",
+                        searchType, evt.Title, policyRefusal);
+                    return result;
+                }
+            }
+
             // MONITORED CHECK: Only applies to automatic background searches
             // Manual searches (user clicking search button) should always work
             // Individual event monitoring takes precedence over league monitoring
@@ -954,6 +1003,57 @@ public class AutomaticSearchService : IAutomaticSearchService
             if (matchedReleases == null)
                 return result;
 
+            // PER-LEAGUE AUTOMATIC ACQUISITION WINDOWS, release level. The
+            // event-level check above judged the event's own file state. A
+            // multi-part event can hold some parts and still miss others, so
+            // every release is judged by the part it would fill. A restrictive
+            // policy cannot verify what a pack covers and refuses it. A manual
+            // search is the user's own decision and bypasses the gate.
+            string? AcquisitionPart(ReleaseSearchResult release) => wholeEventRequest
+                ? EventPartDetector.FullEventSegmentName
+                : EffectivePart(Helpers.PartIdentityResolver.Resolve(
+                    part, release.Title, null, evt.Sport, evt.Title, evt.League?.Name,
+                    usesParts, release.IsPack), part, evt, release.Title, release.IsPack, config.AcceptAnyMonitoredPart);
+
+            if (!isManualSearch)
+            {
+                var policyHeldFiles = await _db.EventFiles.AsNoTracking()
+                    .HeldFiles(eventId)
+                    .ToListAsync();
+                var firstPolicyRefusal = (string?)null;
+                var policyCandidates = new List<ReleaseSearchResult>();
+                foreach (var release in matchedReleases)
+                {
+                    var releasePart = AcquisitionPart(release);
+                    var releaseHasFile = string.IsNullOrEmpty(releasePart) || EventPartDetector.IsFullEvent(releasePart)
+                        ? evt.HasFile
+                        : HeldFileForPart(policyHeldFiles, releasePart, evt) != null
+                          || policyHeldFiles.Any(EventPartDetector.IsWholeEventFile);
+                    var refusal = Helpers.AutomaticAcquisitionPolicy.RefusalReason(
+                        evt.League, evt.EventDate, releaseHasFile, DateTime.UtcNow, release.IsPack);
+                    if (refusal == null)
+                    {
+                        policyCandidates.Add(release);
+                        continue;
+                    }
+                    // The dropped release shows in search history as rejected,
+                    // with the plain reason beside it.
+                    if (!release.Rejections.Contains(refusal))
+                        release.Rejections.Add(refusal);
+                    release.Approved = false;
+                    firstPolicyRefusal ??= refusal;
+                }
+                matchedReleases = policyCandidates;
+                if (matchedReleases.Count == 0)
+                {
+                    result.Success = false;
+                    result.Message = firstPolicyRefusal ?? "No releases fit the league acquisition windows";
+                    _logger.LogInformation("[{SearchType}] Skipping {Title}: {Reason}",
+                        searchType, evt.Title, result.Message);
+                    return result;
+                }
+            }
+
             // A search with no part fills the missing parts first, whoever starts it.
             var isIncompletePartlessSearch = string.IsNullOrEmpty(part) && !evt.HasFile &&
                 usesParts &&
@@ -1376,6 +1476,36 @@ public class AutomaticSearchService : IAutomaticSearchService
                     result.Message = $"Already downloading '{activeSelectedPart.Title}' for this event ({activeSelectedPart.Status})";
                     _logger.LogInformation("[Automatic Search] Selected part {Part} already has an active download for event {EventId}",
                         effectivePart, eventId);
+                    return result;
+                }
+            }
+
+            // Recheck before the transfer: the league's windows or the
+            // event's file state may have moved while the search ran. The
+            // event was reloaded under the decision lease above; the league
+            // policy is read fresh. The side is the file state of the
+            // selected release's part, read fresh too, the same per-part
+            // logic the release-level filter uses.
+            if (!isManualSearch)
+            {
+                var recheckHasFile = evt.HasFile;
+                if (!string.IsNullOrEmpty(effectivePart) && !EventPartDetector.IsFullEvent(effectivePart))
+                {
+                    var recheckHeldFiles = await _db.EventFiles.AsNoTracking().HeldFiles(eventId).ToListAsync();
+                    recheckHasFile = HeldFileForPart(recheckHeldFiles, effectivePart, evt) != null
+                        || recheckHeldFiles.Any(EventPartDetector.IsWholeEventFile);
+                }
+                var transferRefusal = Helpers.AutomaticAcquisitionPolicy.RefusalReason(
+                    evt.LeagueId.HasValue
+                        ? await _db.Leagues.AsNoTracking().FirstOrDefaultAsync(l => l.Id == evt.LeagueId.Value)
+                        : null,
+                    evt.EventDate, recheckHasFile, DateTime.UtcNow, bestRelease.IsPack);
+                if (transferRefusal != null)
+                {
+                    result.Success = false;
+                    result.Message = transferRefusal;
+                    _logger.LogInformation("[Automatic Search] Recheck before transfer refused {Title}: {Reason}",
+                        evt.Title, transferRefusal);
                     return result;
                 }
             }

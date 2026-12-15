@@ -972,6 +972,9 @@ namespace Sportarr.Api.Migrations
                     b.Property<DateTime?>("ImportedAt")
                         .HasColumnType("TEXT");
 
+                    b.Property<bool>("IsAutomatic")
+                        .HasColumnType("INTEGER");
+
                     b.Property<DateTime?>("LastUpdated")
                         .HasColumnType("TEXT");
 
@@ -1009,6 +1012,9 @@ namespace Sportarr.Api.Migrations
                         .HasColumnType("TEXT");
 
                     b.Property<int>("Status")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("TimesPinned")
                         .HasColumnType("INTEGER");
 
                     b.Property<string>("Title")
@@ -2252,6 +2258,18 @@ namespace Sportarr.Api.Migrations
                     b.Property<string>("AlternateName")
                         .HasColumnType("TEXT")
                         .HasAnnotation("Relational:JsonPropertyName", "strLeagueAlternate");
+
+                    b.Property<bool>("AutomaticMissingEnabled")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("AutomaticMissingMaxAgeDays")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("AutomaticUpgradeEnabled")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("AutomaticUpgradeMaxAgeDays")
+                        .HasColumnType("INTEGER");
 
                     b.Property<string>("BannerUrl")
                         .HasMaxLength(500)

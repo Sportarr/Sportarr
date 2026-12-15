@@ -5,6 +5,10 @@ import path from 'path';
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react()],
+  // Relative base: built chunks resolve preload URLs against their own URL,
+  // so a lazy chunk finds the shared CSS under a reverse proxy prefix such as
+  // /sportarr. Dev ignores a relative base and serves at /.
+  base: './',
   build: {
     outDir: path.resolve(__dirname, '../_output/UI'),
     emptyOutDir: true,

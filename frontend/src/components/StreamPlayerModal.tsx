@@ -17,7 +17,9 @@ import Hls from 'hls.js';
 import mpegts from 'mpegts.js';
 import apiClient from '../api/client';
 import { BUTTON_SECONDARY } from '../utils/designTokens';
+import { createRequestUrl } from '../utils/request';
 import {
+  buildAbsoluteStreamUrl,
   detectStreamType,
   getAutomaticPlaybackRecovery,
   getFfmpegStartPath,
@@ -254,14 +256,11 @@ export default function StreamPlayerModal({
     }
   };
 
-  // Convert relative URL to absolute URL (needed for Web Workers like mpegts.js)
-  const toAbsoluteUrl = (url: string): string => {
-    if (url.startsWith('http://') || url.startsWith('https://')) {
-      return url;
-    }
-    // For relative URLs, prepend the current origin
-    return `${window.location.origin}${url.startsWith('/') ? '' : '/'}${url}`;
-  };
+  // Convert a relative URL to an absolute one, adding the configured UrlBase
+  // so an install behind a reverse proxy prefix reaches the right endpoint.
+  // Needed for Web Workers like mpegts.js.
+  const toAbsoluteUrl = (url: string): string =>
+    buildAbsoluteStreamUrl(url, window.Sportarr?.urlBase || '', window.location.origin);
 
   // Get the stream URL to use (proxy, direct, or ffmpeg HLS)
   const getStreamUrl = (): string | null => {
@@ -620,7 +619,7 @@ export default function StreamPlayerModal({
           }
 
           // Use HLS to play the FFmpeg-generated stream
-          const hlsUrl = `/api/v1/stream/${sessionId}/playlist.m3u8`;
+          const hlsUrl = toAbsoluteUrl(`/api/v1/stream/${sessionId}/playlist.m3u8`);
           log('info', 'Playing FFmpeg HLS stream', { hlsUrl, hlsSupported: Hls.isSupported(), videoElement: !!video });
 
           if (Hls.isSupported()) {
@@ -1166,7 +1165,8 @@ export default function StreamPlayerModal({
   // would double the upstream load.
   const popOut = useCallback(() => {
     if (channelId == null) return;
-    window.open(`/iptv/watch/${channelId}`, '_blank', 'noopener,noreferrer');
+    // The watch route lives under the UrlBase like every other SPA route.
+    window.open(createRequestUrl(`/iptv/watch/${channelId}`), '_blank', 'noopener,noreferrer');
     setPlaybackMode('proxy');
     setRetryCount(0);
     setVideoReady(false);
@@ -1328,7 +1328,7 @@ export default function StreamPlayerModal({
                         user shouldn't be offered. */}
                     {channelId != null &&
                      typeof window !== 'undefined' &&
-                     !window.location.pathname.startsWith('/iptv/watch/') && (
+                     !window.location.pathname.startsWith(createRequestUrl('/iptv/watch/')) && (
                       <button
                         onClick={popOut}
                         className="p-1.5 rounded-lg hover:bg-gray-700 transition-colors"

@@ -245,12 +245,20 @@ public class LeagueEventSyncService
             recording.EventId = to.Id;
             recording.Event = to;
             if (recording.Status == DvrRecordingStatus.Scheduled &&
-                recording.ScheduledStart != to.EventDate &&
-                !TryRealignScheduledRecording(_db, recording, to.EventDate))
+                recording.ScheduledStart != to.EventDate)
             {
-                _logger.LogInformation(
-                    "[League Event Sync] Recording {RecordingId} changed during the sync; its times stay as they are",
-                    recording.Id);
+                if (recording.TimesPinned)
+                {
+                    _logger.LogInformation(
+                        "[League Event Sync] Recording {RecordingId} keeps the times the user set",
+                        recording.Id);
+                }
+                else if (!TryRealignScheduledRecording(_db, recording, to.EventDate))
+                {
+                    _logger.LogInformation(
+                        "[League Event Sync] Recording {RecordingId} changed during the sync; its times stay as they are",
+                        recording.Id);
+                }
             }
         }
 
@@ -1165,12 +1173,20 @@ public class LeagueEventSyncService
                                 // Keep the recording window aligned to the
                                 // replacement's time, preserving its duration.
                                 if (rec.Status == DvrRecordingStatus.Scheduled &&
-                                    rec.ScheduledStart != replacement.EventDate &&
-                                    !TryRealignScheduledRecording(_db, rec, replacement.EventDate))
+                                    rec.ScheduledStart != replacement.EventDate)
                                 {
-                                    _logger.LogInformation(
-                                        "[League Event Sync] Recording {RecordingId} changed during the sync; its times stay as they are",
-                                        rec.Id);
+                                    if (rec.TimesPinned)
+                                    {
+                                        _logger.LogInformation(
+                                            "[League Event Sync] Recording {RecordingId} keeps the times the user set",
+                                            rec.Id);
+                                    }
+                                    else if (!TryRealignScheduledRecording(_db, rec, replacement.EventDate))
+                                    {
+                                        _logger.LogInformation(
+                                            "[League Event Sync] Recording {RecordingId} changed during the sync; its times stay as they are",
+                                            rec.Id);
+                                    }
                                 }
                             }
                             _logger.LogInformation(
@@ -1470,48 +1486,55 @@ public class LeagueEventSyncService
 
         // An event with files, a download in the queue or a DVR recording is
         // never removed on a guess. The sync asks the hub where the event is.
-        var candidateIds = localEventsByLeague.Select(e => e.Id).ToList();
-        // A download that is imported or failed, and a recording that is
-        // done, failed or cancelled, do not protect a row. Grab history, a
-        // blocklist entry and a choice the user made by hand do, because a
-        // removal would lose them.
-        var activeQueueStates = new[]
+        var queuedLeagueEventIds = new HashSet<int>();
+        var recordedEventIds = new HashSet<int>();
+        var historyEventIds = new HashSet<int>();
+        if (needLocalEvents)
         {
-            DownloadStatus.Queued, DownloadStatus.Downloading, DownloadStatus.Paused,
-            DownloadStatus.Warning, DownloadStatus.Importing, DownloadStatus.ImportPending,
-            // Completed waits for the import. ImportWarning holds a file the
-            // user still has to decide on.
-            DownloadStatus.Completed, DownloadStatus.ImportWarning,
-        };
-        var activeRecordingStates = new[]
-        {
-            DvrRecordingStatus.Scheduled, DvrRecordingStatus.Recording, DvrRecordingStatus.Importing,
-        };
-        var queuedLeagueEventIds = (await _db.DownloadQueue
-                .Where(q => candidateIds.Contains(q.EventId) && activeQueueStates.Contains(q.Status))
-                .Select(q => q.EventId)
-                .ToListAsync())
-            .ToHashSet();
-        var recordedEventIds = (await _db.DvrRecordings
-                .Where(r => r.EventId != null && candidateIds.Contains(r.EventId.Value) &&
-                    activeRecordingStates.Contains(r.Status))
-                .Select(r => r.EventId!.Value)
-                .ToListAsync())
-            .ToHashSet();
-        var historyEventIds = (await _db.GrabHistory
-                .Where(g => candidateIds.Contains(g.EventId))
-                .Select(g => g.EventId)
-                .ToListAsync())
-            .ToHashSet();
-        // A delayed grab is deleted with its event, so it protects the row.
-        historyEventIds.UnionWith(await _db.PendingReleases
-            .Where(p => candidateIds.Contains(p.EventId))
-            .Select(p => p.EventId)
-            .ToListAsync());
-        historyEventIds.UnionWith(await _db.Blocklist
-            .Where(b => b.EventId != null && candidateIds.Contains(b.EventId.Value))
-            .Select(b => b.EventId!.Value)
-            .ToListAsync());
+            // A league can hold more events than SQLite allows parameters. The subquery keeps the id list in the database.
+            var leagueEventIds = _db.Events.Where(e => e.LeagueId == league.Id).Select(e => e.Id);
+            // A download that is imported or failed, and a recording that is
+            // done, failed or cancelled, do not protect a row. Grab history, a
+            // blocklist entry and a choice the user made by hand do, because a
+            // removal would lose them.
+            var activeQueueStates = new[]
+            {
+                DownloadStatus.Queued, DownloadStatus.Downloading, DownloadStatus.Paused,
+                DownloadStatus.Warning, DownloadStatus.Importing, DownloadStatus.ImportPending,
+                // Completed waits for the import. ImportWarning holds a file the
+                // user still has to decide on.
+                DownloadStatus.Completed, DownloadStatus.ImportWarning,
+            };
+            var activeRecordingStates = new[]
+            {
+                DvrRecordingStatus.Scheduled, DvrRecordingStatus.Recording, DvrRecordingStatus.Importing,
+            };
+            queuedLeagueEventIds = (await _db.DownloadQueue
+                    .Where(q => leagueEventIds.Contains(q.EventId) && activeQueueStates.Contains(q.Status))
+                    .Select(q => q.EventId)
+                    .ToListAsync())
+                .ToHashSet();
+            recordedEventIds = (await _db.DvrRecordings
+                    .Where(r => r.EventId != null && leagueEventIds.Contains(r.EventId.Value) &&
+                        activeRecordingStates.Contains(r.Status))
+                    .Select(r => r.EventId!.Value)
+                    .ToListAsync())
+                .ToHashSet();
+            historyEventIds = (await _db.GrabHistory
+                    .Where(g => leagueEventIds.Contains(g.EventId))
+                    .Select(g => g.EventId)
+                    .ToListAsync())
+                .ToHashSet();
+            // A delayed grab is deleted with its event, so it protects the row.
+            historyEventIds.UnionWith(await _db.PendingReleases
+                .Where(p => leagueEventIds.Contains(p.EventId))
+                .Select(p => p.EventId)
+                .ToListAsync());
+            historyEventIds.UnionWith(await _db.Blocklist
+                .Where(b => b.EventId != null && leagueEventIds.Contains(b.EventId.Value))
+                .Select(b => b.EventId!.Value)
+                .ToListAsync());
+        }
         bool IsProtected(Event e) =>
             e.HasFile || e.Files.Any() || e.ManuallyMonitored ||
             queuedLeagueEventIds.Contains(e.Id) || recordedEventIds.Contains(e.Id) ||
@@ -2414,9 +2437,10 @@ public class LeagueEventSyncService
         var oldEnd = rec.ScheduledEnd;
         var endDrift = newEnd - oldEnd;
         var newOriginal = rec.OriginalScheduledEnd + endDrift;
+        // The TimesPinned guard lets a hand edit that lands during the pass win.
         var changed = db.DvrRecordings
             .Where(r => r.Id == rec.Id && r.Status == DvrRecordingStatus.Scheduled &&
-                        r.ScheduledStart == oldStart && r.ScheduledEnd == oldEnd)
+                        r.ScheduledStart == oldStart && r.ScheduledEnd == oldEnd && !r.TimesPinned)
             .ExecuteUpdate(setters => setters
                 .SetProperty(r => r.ScheduledStart, newStart)
                 .SetProperty(r => r.ScheduledEnd, newEnd)
@@ -2671,6 +2695,13 @@ public class LeagueEventSyncService
             {
                 if (rec.ScheduledStart == existingEvent.EventDate)
                 {
+                    continue;
+                }
+                if (rec.TimesPinned)
+                {
+                    _logger.LogInformation(
+                        "[League Event Sync] Recording {RecordingId} keeps the times the user set",
+                        rec.Id);
                     continue;
                 }
                 // The guide is evidence: a recording that follows it keeps

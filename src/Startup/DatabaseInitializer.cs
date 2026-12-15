@@ -2759,6 +2759,7 @@ public static class DatabaseInitializer
         EnsureColumn(db, "IptvChannels", "ArchiveDays", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "DvrRecordings", "Method", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "DvrRecordings", "ChannelPinned", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(db, "DvrRecordings", "TimesPinned", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "DvrRecordings", "OriginalScheduledEnd", "TEXT NULL");
         EnsureColumn(db, "Leagues", "PartsBeforeFullEvent", "TEXT NULL");
         EnsureColumn(db, "Events", "PartsBeforeFullEvent", "TEXT NULL");
@@ -2775,6 +2776,11 @@ public static class DatabaseInitializer
         EnsureColumn(db, "Leagues", "SessionTypeQualityProfiles", "TEXT NULL");
         EnsureColumn(db, "Leagues", "SessionTypeRetentionDays", "TEXT NULL");
         EnsureColumn(db, "Leagues", "MonitoredFacets", "TEXT NULL");
+        EnsureColumn(db, "Leagues", "AutomaticMissingEnabled", "INTEGER NOT NULL DEFAULT 1");
+        EnsureColumn(db, "Leagues", "AutomaticMissingMaxAgeDays", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(db, "Leagues", "AutomaticUpgradeEnabled", "INTEGER NOT NULL DEFAULT 1");
+        EnsureColumn(db, "Leagues", "AutomaticUpgradeMaxAgeDays", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(db, "DvrRecordings", "IsAutomatic", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "ChannelLeagueMappings", "PreferredSetByUser", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "MediaManagementSettings", "UnmonitorDeletedEvents", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "Teams", "UserAliases", "TEXT");

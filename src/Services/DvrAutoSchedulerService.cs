@@ -606,7 +606,10 @@ public class DvrAutoSchedulerService : BackgroundService, IManualPassService
                     ScheduledStart = matchingProgram.StartTime.AddMinutes(-pad.PrePadMinutes),
                     ScheduledEnd = matchingProgram.EndTime.AddMinutes(pad.PostRollMinutes),
                     PrePadding = pad.PrePadMinutes,
-                    PostPadding = pad.PostRollMinutes
+                    PostPadding = pad.PostRollMinutes,
+                    // Automatic origin: the acquisition windows may refuse
+                    // this row, and a late start or catchup checks it again.
+                    IsAutomatic = true
                 });
 
                 if (recording != null)

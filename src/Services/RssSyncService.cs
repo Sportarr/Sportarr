@@ -1272,6 +1272,21 @@ public class RssSyncService : BackgroundService
             ? currentFiles.FirstOrDefault(f => f.PartName == releasePart && f.Exists)
             : currentFiles.FirstOrDefault(f => f.PartName == null && f.Exists);
 
+        // Per-league automatic acquisition windows (issue #281). The event's
+        // age decides, not the release's publish age, and the file state of
+        // the part this release fills picks the side: a release filling a
+        // part that already has a file is an upgrade, anything else is a
+        // missing download. The RSS and push parsers do not set IsPack, so
+        // the pack flag comes from the same import boundary the queue and
+        // pending inserts use. A restrictive policy cannot verify pack
+        // coverage, so packs are refused.
+        var policyRefusal = Helpers.AutomaticAcquisitionPolicy.RefusalReason(
+            evt.League, evt.EventDate, existingFile != null, DateTime.UtcNow,
+            PackImportBoundary.IsPackRelease(release.Title, release.IsPack,
+                release.SportarrLeagueId, release.SportarrEventId));
+        if (policyRefusal != null)
+            return (false, policyRefusal, releasePart);
+
         if (existingFile != null)
         {
             // One decision, shared with the pending-release reaper. The rules
@@ -1517,6 +1532,26 @@ public class RssSyncService : BackgroundService
         var rssGrabCategory = !string.IsNullOrWhiteSpace(evt.League?.RootFolder?.DefaultDownloadClientCategory)
             ? evt.League.RootFolder.DefaultDownloadClientCategory!
             : downloadClient.Category;
+
+        // Recheck before the transfer: the league's windows or the event's
+        // file state may have moved since ShouldGrabReleaseAsync answered.
+        // The same pack evidence the decision used feeds the recheck.
+        var recheckFiles = await db.EventFiles.AsNoTracking()
+            .Where(f => f.EventId == evt.Id && f.Exists)
+            .ToListAsync(cancellationToken);
+        var recheckExistingFile = releasePart != null
+            ? recheckFiles.FirstOrDefault(f => f.PartName == releasePart && f.Exists)
+            : recheckFiles.FirstOrDefault(f => f.PartName == null && f.Exists);
+        var recheckRefusal = Helpers.AutomaticAcquisitionPolicy.RefusalReason(
+            evt.League, evt.EventDate, recheckExistingFile != null, DateTime.UtcNow,
+            PackImportBoundary.IsPackRelease(release.Title, release.IsPack,
+                release.SportarrLeagueId, release.SportarrEventId));
+        if (recheckRefusal != null)
+        {
+            _logger.LogInformation("[RSS Sync] Recheck before transfer refused '{Release}' for '{Event}': {Reason}",
+                release.Title, evt.Title, recheckRefusal);
+            return false;
+        }
 
         // Send to download client with seed config from indexer. Packs use
         // the pack-specific seed time when the indexer defines one.

@@ -82,6 +82,32 @@ public class DvrManualScheduleEndpointTests
         Assert.Equal("Scheduled", oldBody.GetProperty("status").GetString());
     }
 
+    [Fact]
+    public async Task AManualScheduleWithAnAutomaticBodyFlagStillCreatesTheRow()
+    {
+        await using var server = await ScheduleServer.StartAsync();
+        await server.RestrictLeagueWindowAsync(1, 14);
+        var oldEventId = 7013;
+        await server.AddEventAsync(oldEventId, DateTime.UtcNow.AddDays(-20));
+        var scheduledStart = DateTime.UtcNow.AddHours(1);
+        var scheduledEnd = DateTime.UtcNow.AddHours(2);
+
+        using var response = await server.Client.PostAsJsonAsync("api/dvr/recordings", new
+        {
+            eventId = oldEventId,
+            channelId = ChannelB,
+            scheduledStart,
+            scheduledEnd,
+            method = "Live",
+            isAutomatic = true,
+        });
+
+        // The user's own schedule is never automatic: a body flag cannot
+        // turn it into a request the league window refuses, which would
+        // leave the handler dereferencing a null recording.
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+    }
+
     private sealed class ScheduleServer : IAsyncDisposable
     {
         private readonly WebApplication _app;
@@ -109,6 +135,25 @@ public class DvrManualScheduleEndpointTests
                 Status = DvrRecordingStatus.Scheduled, Method = DvrRecordingMethod.Live,
                 ScheduledStart = start, ScheduledEnd = end, PostPadding = 0,
                 Created = DateTime.UtcNow,
+            });
+            await db.SaveChangesAsync();
+        }
+
+        public async Task RestrictLeagueWindowAsync(int leagueId, int maxAgeDays)
+        {
+            await using var db = CreateDb();
+            var league = await db.Leagues.SingleAsync(l => l.Id == leagueId);
+            league.AutomaticMissingMaxAgeDays = maxAgeDays;
+            await db.SaveChangesAsync();
+        }
+
+        public async Task AddEventAsync(int id, DateTime eventDate)
+        {
+            await using var db = CreateDb();
+            db.Events.Add(new Event
+            {
+                Id = id, LeagueId = 1, Title = $"Fixture Event {id}", Sport = "Football",
+                ExternalId = $"ev-0000{id}", EventDate = eventDate,
             });
             await db.SaveChangesAsync();
         }

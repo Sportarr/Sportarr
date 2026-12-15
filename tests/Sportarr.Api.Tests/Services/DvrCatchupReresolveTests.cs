@@ -110,6 +110,7 @@ public class DvrCatchupReresolveTests
                     .AddSingleton(Db)
                     .AddSingleton(new ConfigService(configuration, NullLogger<ConfigService>.Instance))
                     .AddSingleton(new EventChannelResolverService(Db, NullLogger<EventChannelResolverService>.Instance))
+                    .AddSingleton(new EpgSchedulingService(NullLogger<EpgSchedulingService>.Instance, Db))
                     .BuildServiceProvider();
                 var service = new DvrChannelReresolveService(services, NullLogger<DvrChannelReresolveService>.Instance);
                 return await service.RunPassAsync();
@@ -138,6 +139,9 @@ public class DvrCatchupReresolveTests
         saved.ChannelId.Should().Be(F1);
         saved.Method.Should().Be(DvrRecordingMethod.Catchup);
         saved.ChannelPinned.Should().BeFalse("a resolver move is not a user choice");
+        // The move adopts the guide programme's own start and end.
+        saved.ScheduledStart.Should().Be(rig.EventStart.AddMinutes(-5), "the recording follows the guide programme");
+        saved.ScheduledEnd.Should().Be(rig.EventStart.AddHours(1), "the programme end is the agreed window end");
     }
 
     [Fact]

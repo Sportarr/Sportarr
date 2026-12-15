@@ -101,12 +101,13 @@ public class BacklogSearchService : BackgroundService, IManualPassService
         // moment, so an event counted as missing the instant its start time
         // passed and the backlog could go looking for it, and grab something
         // partial, while it was still being played.
+        var nowUtc = DateTime.UtcNow;
         var grace = TimeSpan.FromMinutes(Math.Max(0, config.BacklogSearchGraceMinutes));
-        var searchableBefore = DateTime.UtcNow - grace;
+        var searchableBefore = nowUtc - grace;
 
         // Optional age cap - skip ancient events to keep passes bounded.
         DateTime? oldestAllowed = config.BacklogSearchMaxAgeDays > 0
-            ? DateTime.UtcNow.AddDays(-config.BacklogSearchMaxAgeDays)
+            ? nowUtc.AddDays(-config.BacklogSearchMaxAgeDays)
             : null;
 
         // Events with a download in flight are not candidates for anything: the
@@ -122,8 +123,10 @@ public class BacklogSearchService : BackgroundService, IManualPassService
         // Pull candidates: monitored events on monitored, opted-in leagues that
         // have already aired (past grace) and don't yet have a file. Cutoff
         // upgrade candidates with files are gathered separately below.
+        // Both queries load only the columns the per-league acquisition
+        // windows need: identity, title, air date, and the league's four
+        // policy fields. The full event and league entities are not needed.
         var missingQuery = db.Events
-            .Include(e => e.League)
             .Where(e => e.Monitored
                 && e.League != null
                 && e.League.Monitored
@@ -141,13 +144,31 @@ public class BacklogSearchService : BackgroundService, IManualPassService
         if (oldestAllowed.HasValue)
             missingQuery = missingQuery.Where(e => e.EventDate >= oldestAllowed.Value);
 
-        var missingEventIds = await missingQuery
+        var missingCandidates = await missingQuery
             .OrderByDescending(e => e.EventDate)
-            .Select(e => new { e.Id, e.Title })
+            .Select(e => new
+            {
+                e.Id,
+                e.Title,
+                e.EventDate,
+                e.League!.AutomaticMissingEnabled,
+                e.League!.AutomaticMissingMaxAgeDays,
+                e.League!.AutomaticUpgradeEnabled,
+                e.League!.AutomaticUpgradeMaxAgeDays,
+            })
             .ToListAsync(cancellationToken);
 
+        // The league windows filter the candidates here, mirroring the cutoff
+        // path below, so a refused event never reaches an indexer query.
+        var missingEventIds = missingCandidates
+            .Where(c => Helpers.AutomaticAcquisitionPolicy.RefusalReason(
+                c.AutomaticMissingEnabled, c.AutomaticMissingMaxAgeDays,
+                c.AutomaticUpgradeEnabled, c.AutomaticUpgradeMaxAgeDays,
+                c.EventDate, hasFile: false, nowUtc) == null)
+            .Select(c => new { c.Id, c.Title })
+            .ToList();
+
         var cutoffQuery = db.Events
-            .Include(e => e.League)
             .Where(e => e.Monitored
                 && e.League != null
                 && e.League.Monitored
@@ -174,13 +195,18 @@ public class BacklogSearchService : BackgroundService, IManualPassService
             {
                 e.Id,
                 e.Title,
+                e.EventDate,
                 EventQuality = e.Quality,
                 FileQualities = e.Files.Where(f => f.Exists).Select(f => f.Quality).ToList(),
-                HasIptvRecording = e.Files.Any(f => f.Exists && f.IsIptvRecording)
+                HasIptvRecording = e.Files.Any(f => f.Exists && f.IsIptvRecording),
+                e.League!.AutomaticMissingEnabled,
+                e.League!.AutomaticMissingMaxAgeDays,
+                e.League!.AutomaticUpgradeEnabled,
+                e.League!.AutomaticUpgradeMaxAgeDays,
             })
             .ToListAsync(cancellationToken);
 
-        var cutoffEventIds = cutoffCandidates
+        var parseableCandidates = cutoffCandidates
             .Where(c =>
             {
                 // Under source precedence an IPTV recording stays a candidate
@@ -193,10 +219,20 @@ public class BacklogSearchService : BackgroundService, IManualPassService
                     : new List<string?> { c.EventQuality };
                 return qualities.Any(q => ReleaseEvaluator.CalculateQualityScoreFromName(q) > 0);
             })
+            .ToList();
+
+        // The event has a file, so the upgrade window decides (issue #281).
+        var cutoffEventIds = parseableCandidates
+            .Where(c => Helpers.AutomaticAcquisitionPolicy.RefusalReason(
+                c.AutomaticMissingEnabled, c.AutomaticMissingMaxAgeDays,
+                c.AutomaticUpgradeEnabled, c.AutomaticUpgradeMaxAgeDays,
+                c.EventDate, hasFile: true, nowUtc) == null)
             .Select(c => new { c.Id, c.Title })
             .ToList();
 
-        var skippedUnparseable = cutoffCandidates.Count - cutoffEventIds.Count;
+        // The window refusals are not quality skips; the line below says
+        // "unparseable existing quality", so it counts only that.
+        var skippedUnparseable = cutoffCandidates.Count - parseableCandidates.Count;
         if (skippedUnparseable > 0)
         {
             _logger.LogInformation("[Backlog Search] Skipped {Count} cutoff-upgrade candidates with unparseable existing quality (use manual search to upgrade)",

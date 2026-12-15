@@ -746,6 +746,31 @@ public class IndexerSearchService : IIndexerSearchService
     }
 
     /// <summary>
+    /// Verify a saved Torznab/Newznab row with one empty-query search. The
+    /// query goes through the same admission, pacing and quota accounting as a
+    /// real search, so a success proves the saved row works and the health
+    /// write reflects a request the provider actually saw.
+    /// </summary>
+    public async Task<IndexerSearchOutcome> TestSavedIndexerAsync(Indexer indexer)
+    {
+        try
+        {
+            return indexer.Type switch
+            {
+                IndexerType.Torznab => await SearchTorznabAsync(indexer, string.Empty, 1),
+                IndexerType.Newznab => await SearchNewznabAsync(indexer, string.Empty, 1),
+                _ => IndexerSearchOutcome.Failed(new IndexerRequestException(
+                    "An enabled saved Torznab or Newznab indexer is required",
+                    System.Net.HttpStatusCode.BadRequest)),
+            };
+        }
+        catch (IndexerQueryAdmissionException ex)
+        {
+            return IndexerSearchOutcome.Failed(ex);
+        }
+    }
+
+    /// <summary>
     /// Fetch RSS feeds from all RSS-enabled indexers (RSS sync).
     /// This fetches recent releases WITHOUT a search query - used for passive discovery
     /// Much more efficient than searching per-event: O(indexers) vs O(events * indexers)

@@ -35,6 +35,30 @@ public class DvrManualScheduleReplacementTests
         return request;
     }
 
+    // TimesPinned was added with the fix, so this file reads it through
+    // reflection to keep compiling against the pre-fix model.
+    private static bool? TimesPinnedOf(DvrRecording recording) =>
+        typeof(DvrRecording).GetProperty("TimesPinned")?.GetValue(recording) as bool?;
+
+    [Fact]
+    public async Task AFreshSchedulePinsTheTimesTheUserChose()
+    {
+        await using var fixture = await Fixture.CreateAsync(sourceMaxStreams: 5);
+
+        var manual = await fixture.Service.ScheduleRecordingAsync(ManualRequest(EventE, ChannelB,
+            DateTime.UtcNow.AddHours(1), DateTime.UtcNow.AddHours(2)));
+        TimesPinnedOf(manual).Should().BeTrue("the user picked these times on the schedule form");
+
+        var automatic = await fixture.Service.ScheduleRecordingAsync(new ScheduleDvrRecordingRequest
+        {
+            EventId = EventF,
+            ChannelId = ChannelA,
+            ScheduledStart = DateTime.UtcNow.AddHours(1),
+            ScheduledEnd = DateTime.UtcNow.AddHours(2),
+        });
+        TimesPinnedOf(automatic).Should().BeFalse("the guide can still move an automatic booking");
+    }
+
     [Fact]
     public async Task Manual_schedule_replaces_the_scheduled_row_for_the_same_event()
     {

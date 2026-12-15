@@ -165,6 +165,26 @@ public class DvrEndChangeTests
 
         Assert.Equal(DateTime.UtcNow.AddMinutes(10), moved.ScheduledEnd!.Value, TimeSpan.FromSeconds(5));
         Assert.Equal(soon, kept.ScheduledEnd!.Value, TimeSpan.FromSeconds(1));
+        Assert.True((await fixture.ReadAsync(44010)).TimesPinned, "the finish moved the end by hand");
+        Assert.False((await fixture.ReadAsync(44011)).TimesPinned, "the finish changed no time");
+    }
+
+    [Fact]
+    public async Task AFinishThatLeavesTheEndAloneDoesNotPinTheTimes()
+    {
+        // A hand finish whose delay falls past the scheduled end moves
+        // nothing. Pinning it there would freeze a window the guide can
+        // still improve.
+        await using var fixture = await EndChangeFixture.CreateAsync();
+        var end = DateTime.UtcNow.AddMinutes(30);
+        await fixture.AddAsync(44060, DvrRecordingStatus.Scheduled, end, start: DateTime.UtcNow.AddMinutes(-5));
+
+        var result = await fixture.Service.FinishRecordingAsync(44060, 60, "test");
+
+        Assert.Equal(DvrEndChangeOutcome.Changed, result.Outcome);
+        var stored = await fixture.ReadAsync(44060);
+        Assert.Equal(end, stored.ScheduledEnd, TimeSpan.FromSeconds(1));
+        Assert.False(stored.TimesPinned, "the hand request changed no time");
     }
 
     [Fact]

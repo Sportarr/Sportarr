@@ -18,6 +18,7 @@ import {
 } from '../utils/leagueSportRules';
 import ConfirmationModal from './ConfirmationModal';
 import EventFacetPicker from './EventFacetPicker';
+import AcquisitionPolicyFields, { type AcquisitionPolicyValues } from './AcquisitionPolicyFields';
 import {
   describeFacetSelection,
   parseFacetRules,
@@ -105,7 +106,11 @@ interface AddLeagueModalProps {
     enableDvr: boolean,
     keepAllEvents: boolean,
     monitoredFacets: string | null,
-    sessionTypeRetentionDays: string | null
+    sessionTypeRetentionDays: string | null,
+    automaticMissingEnabled: boolean,
+    automaticMissingMaxAgeDays: number,
+    automaticUpgradeEnabled: boolean,
+    automaticUpgradeMaxAgeDays: number
   ) => void;
   isAdding: boolean;
   editMode?: boolean;
@@ -139,6 +144,14 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
   const [enableDvr, setEnableDvr] = useState(true);
   const [qualityProfileId, setQualityProfileId] = useState<number | null>(null);
   const [retentionDays, setRetentionDays] = useState(0);
+  // Per-league automatic acquisition windows (issue #281). Defaults keep
+  // the pre-window behaviour: enabled, unlimited.
+  const [acquisitionPolicy, setAcquisitionPolicy] = useState<AcquisitionPolicyValues>({
+    missingEnabled: true,
+    missingMaxAgeDays: 0,
+    upgradeEnabled: true,
+    upgradeMaxAgeDays: 0,
+  });
   const [rootFolderId, setRootFolderId] = useState<number | null>(null);
   const [searchForMissingEvents, setSearchForMissingEvents] = useState(false);
   const [searchForCutoffUnmetEvents, setSearchForCutoffUnmetEvents] = useState(false);
@@ -489,6 +502,10 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
         monitorType: existingLeague.monitorType,
         qualityProfileId: existingLeague.qualityProfileId,
         retentionDays: existingLeague.retentionDays,
+        automaticMissingEnabled: existingLeague.automaticMissingEnabled,
+        automaticMissingMaxAgeDays: existingLeague.automaticMissingMaxAgeDays,
+        automaticUpgradeEnabled: existingLeague.automaticUpgradeEnabled,
+        automaticUpgradeMaxAgeDays: existingLeague.automaticUpgradeMaxAgeDays,
         monitoredParts: existingLeague.monitoredParts,
         monitoredSessionTypes: existingLeague.monitoredSessionTypes,
         monitoredEventTypes: existingLeague.monitoredEventTypes,
@@ -522,6 +539,14 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
       setMonitorType(existingLeague.monitorType || 'All');
       setQualityProfileId(existingLeague.qualityProfileId || null);
       setRetentionDays(existingLeague.retentionDays || 0);
+      // A league saved before the windows existed reports the defaults,
+      // which is what it was doing: enabled, unlimited.
+      setAcquisitionPolicy({
+        missingEnabled: existingLeague.automaticMissingEnabled ?? true,
+        missingMaxAgeDays: existingLeague.automaticMissingMaxAgeDays ?? 0,
+        upgradeEnabled: existingLeague.automaticUpgradeEnabled ?? true,
+        upgradeMaxAgeDays: existingLeague.automaticUpgradeMaxAgeDays ?? 0,
+      });
       setRootFolderId(existingLeague.rootFolderId ?? null);
       setSearchForMissingEvents(existingLeague.searchForMissingEvents || false);
       setSearchForCutoffUnmetEvents(existingLeague.searchForCutoffUnmetEvents || false);
@@ -661,6 +686,12 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
       setPreseasonTeamMode('Off');
       setQualityProfileId(qualityProfiles.length > 0 ? qualityProfiles[0].id : null);
       setRetentionDays(0);
+      setAcquisitionPolicy({
+        missingEnabled: true,
+        missingMaxAgeDays: 0,
+        upgradeEnabled: true,
+        upgradeMaxAgeDays: 0,
+      });
       // Default to the most-free-space accessible root folder so single-root
       // setups don't require a click and multi-root setups still surface a
       // sensible pre-selection.
@@ -904,7 +935,11 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
       keepAllEvents,
       // A league without facets keeps what it has stored.
       facetSchema ? serializeFacetRules(monitoredFacets) : (existingLeague?.monitoredFacets ?? null),
-      sessionTypeRetentionString
+      sessionTypeRetentionString,
+      acquisitionPolicy.missingEnabled,
+      acquisitionPolicy.missingMaxAgeDays,
+      acquisitionPolicy.upgradeEnabled,
+      acquisitionPolicy.upgradeMaxAgeDays
     );
   };
 
@@ -1728,6 +1763,15 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
                       using the recycle bin when one is configured.
                     </p>
                   </div>
+
+                  {/* Automatic Acquisition Windows (issue #281) */}
+                  <AcquisitionPolicyFields
+                    missingEnabled={acquisitionPolicy.missingEnabled}
+                    missingMaxAgeDays={acquisitionPolicy.missingMaxAgeDays}
+                    upgradeEnabled={acquisitionPolicy.upgradeEnabled}
+                    upgradeMaxAgeDays={acquisitionPolicy.upgradeMaxAgeDays}
+                    onValuesChange={setAcquisitionPolicy}
+                  />
 
                   {/* Search Options */}
                   <div className="space-y-3">

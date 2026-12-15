@@ -7,6 +7,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Sportarr.Api.Data;
 using Sportarr.Api.Models;
@@ -155,6 +156,24 @@ public class GuideBackedRecordingTimesTests : IAsyncLifetime
         stored.ScheduledEnd.Should().Be(day.AddHours(5));
     }
 
+    [Fact]
+    public async Task A_follow_guide_times_pass_leaves_hand_edited_times_alone()
+    {
+        var day = DateTime.UtcNow.Date.AddDays(3);
+        var (_, recording) = await FixtureAsync(
+            day.AddMinutes(30), day.AddHours(3).AddMinutes(30),
+            day, day.AddHours(1).AddMinutes(55));
+        recording.TimesPinned = true;
+        await _db.SaveChangesAsync();
+
+        var updated = await Scheduler().FollowGuideTimesAsync();
+
+        updated.Should().Be(0, "the user set these times by hand");
+        var stored = await _db.DvrRecordings.AsNoTracking().SingleAsync(r => r.Id == recording.Id);
+        stored.ScheduledStart.Should().Be(day.AddMinutes(30));
+        stored.ScheduledEnd.Should().Be(day.AddHours(3).AddMinutes(30));
+    }
+
     // --- Sync side -------------------------------------------------------
 
     private sealed record WireEvent(string Id, string Title, DateTime Date, string? TsdbId = null);
@@ -208,14 +227,29 @@ public class GuideBackedRecordingTimesTests : IAsyncLifetime
         return (rig, league.Id, evt);
     }
 
-    private static LeagueEventSyncService Sync(PartIdentityIntegrationHarness rig, FakeHub hub)
+    private static LeagueEventSyncService Sync(PartIdentityIntegrationHarness rig, FakeHub hub,
+        ILogger<LeagueEventSyncService>? logger = null)
     {
         var api = new SportarrApiClient(new HttpClient(hub), NullLogger<SportarrApiClient>.Instance,
             rig.Services.GetRequiredService<IConfiguration>(), rig.Services.GetRequiredService<ConfigService>(),
             new MemoryCache(new MemoryCacheOptions()));
         var rename = ActivatorUtilities.CreateInstance<FileRenameService>(rig.Services, api);
         var stream = ActivatorUtilities.CreateInstance<EventStreamService>(rig.Services);
-        return ActivatorUtilities.CreateInstance<LeagueEventSyncService>(rig.Services, api, rename, stream);
+        return logger == null
+            ? ActivatorUtilities.CreateInstance<LeagueEventSyncService>(rig.Services, api, rename, stream)
+            : ActivatorUtilities.CreateInstance<LeagueEventSyncService>(rig.Services, api, rename, stream, logger);
+    }
+
+    private sealed class CapturingLogger : ILogger<LeagueEventSyncService>
+    {
+        public List<string> Messages { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state) => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) => Messages.Add(formatter(state, exception));
     }
 
     private static async Task<DvrRecording> SavedRecordingAsync(PartIdentityIntegrationHarness rig, Event evt)
@@ -278,17 +312,78 @@ public class GuideBackedRecordingTimesTests : IAsyncLifetime
         rec.ScheduledEnd.Should().Be(day.AddHours(4).AddMinutes(25), "the recording keeps its length");
     }
 
+    [Fact]
+    public async Task A_league_sync_leaves_hand_edited_times_alone()
+    {
+        var day = DateTime.UtcNow.Date.AddDays(3);
+        var localDate = day.AddMinutes(30);
+        var (rig, leagueId, evt) = await SyncFixtureAsync(localDate, false, day, day.AddHours(1).AddMinutes(55));
+        await using var __ = rig;
+        var recording = await rig.Db.DvrRecordings.SingleAsync(r => r.EventId == evt.Id);
+        recording.TimesPinned = true;
+        await rig.Db.SaveChangesAsync();
+        var hub = new FakeHub(new[] { "2026" });
+        hub.Serve("2026", new[] { new WireEvent("ev-guide-451", EventTitle, localDate) });
+
+        var result = await Sync(rig, hub).SyncLeagueEventsAsync(leagueId, fullHistoricalSync: true);
+
+        result.Success.Should().BeTrue(result.Message);
+        var rec = await SavedRecordingAsync(rig, evt);
+        rec.ScheduledStart.Should().Be(day, "the user set these times by hand");
+        rec.ScheduledEnd.Should().Be(day.AddHours(1).AddMinutes(55), "the user set these times by hand");
+    }
+
+    [Fact]
+    public async Task A_league_sync_merge_leaves_hand_edited_times_alone()
+    {
+        var day = DateTime.UtcNow.Date.AddDays(3);
+        var localDate = day.AddMinutes(30);
+        var (rig, leagueId, evt) = await SyncFixtureAsync(localDate, false, day, day.AddHours(1).AddMinutes(55));
+        await using var __ = rig;
+        var recording = await rig.Db.DvrRecordings.SingleAsync(r => r.EventId == evt.Id);
+        recording.TimesPinned = true;
+        await rig.Db.SaveChangesAsync();
+
+        // The hub re-identifies the event under a new id. The schedule
+        // carries the new row and the lookup of the old id points at it,
+        // so the sync merges the duplicate onto the hub's row. The hub's
+        // row has a different date, so the merge would realign the times
+        // if the pin did not stop it.
+        var newWire = new WireEvent("ev-guide-451-b", EventTitle, localDate.AddHours(2));
+        var hub = new FakeHub(new[] { "2026" });
+        hub.Serve("2026", new[] { newWire });
+        hub.ServeLookup("ev-guide-451", newWire);
+        var logs = new CapturingLogger();
+
+        var result = await Sync(rig, hub, logs).SyncLeagueEventsAsync(leagueId, fullHistoricalSync: true);
+
+        result.Success.Should().BeTrue(result.Message);
+        var replacement = await rig.Db.Events.AsNoTracking().SingleAsync(e => e.ExternalId == "ev-guide-451-b");
+        var rec = await rig.Db.DvrRecordings.AsNoTracking().SingleAsync();
+        rec.EventId.Should().Be(replacement.Id, "the recording moved onto the hub's row");
+        rec.ScheduledStart.Should().Be(day, "the user set these times by hand");
+        rec.ScheduledEnd.Should().Be(day.AddHours(1).AddMinutes(55), "the user set these times by hand");
+        rec.TimesPinned.Should().BeTrue();
+        logs.Messages.Should().Contain(m => m.Contains("keeps the times the user set"),
+            "the pin stopped the write, not a concurrent change");
+    }
+
     // Answers the season list and the schedules it is given. Everything
     // else is a 404, like a hub route that has no data.
     private sealed class FakeHub : HttpMessageHandler
     {
         private readonly string[] _seasons;
         private readonly Dictionary<string, WireEvent[]> _schedules = new();
+        private readonly Dictionary<string, WireEvent> _lookups = new();
 
         public FakeHub(string[] seasons) =>
             _seasons = seasons.OrderByDescending(s => SeasonNumberParser.Parse(s) ?? 0).ThenByDescending(s => s, StringComparer.Ordinal).ToArray();
 
         public void Serve(string season, WireEvent[] events) => _schedules[season] = events;
+
+        // The hub answers a lookup of an old id with the re-identified
+        // event, so a protected row can merge onto the hub's row.
+        public void ServeLookup(string id, WireEvent found) => _lookups[id] = found;
 
         private static object Wire(WireEvent e, string season) => new Dictionary<string, object?>
         {
@@ -312,7 +407,15 @@ public class GuideBackedRecordingTimesTests : IAsyncLifetime
             const string lookup = "/lookup/event/";
             var lookupAt = path.IndexOf(lookup, StringComparison.Ordinal);
             if (lookupAt >= 0)
-                return Task.FromResult(Json(new { data = Array.Empty<object>() }));
+            {
+                var id = Uri.UnescapeDataString(path[(lookupAt + lookup.Length)..]);
+                return Task.FromResult(Json(new
+                {
+                    data = _lookups.TryGetValue(id, out var found)
+                        ? new[] { Wire(found, "2026") }
+                        : Array.Empty<object>(),
+                }));
+            }
 
             var prefix = $"/schedule/league/{LeagueExternalId}/";
             var at = path.IndexOf(prefix, StringComparison.Ordinal);

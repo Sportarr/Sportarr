@@ -881,6 +881,10 @@ export default function LeagueDetailPage() {
       keepAllEvents?: boolean;
       monitoredFacets?: string | null;
       sessionTypeRetentionDays?: string | null;
+      automaticMissingEnabled?: boolean;
+      automaticMissingMaxAgeDays?: number;
+      automaticUpgradeEnabled?: boolean;
+      automaticUpgradeMaxAgeDays?: number;
     }) => {
       const sport = league?.sport ?? '';
       const name = league?.name ?? '';
@@ -1041,6 +1045,10 @@ export default function LeagueDetailPage() {
     keepAllEvents?: boolean,
     monitoredFacets?: string | null,
     sessionTypeRetentionDays?: string | null,
+    automaticMissingEnabled?: boolean,
+    automaticMissingMaxAgeDays?: number,
+    automaticUpgradeEnabled?: boolean,
+    automaticUpgradeMaxAgeDays?: number,
   ) => {
     void _rootFolderId;
     void league;
@@ -1070,6 +1078,10 @@ export default function LeagueDetailPage() {
       keepAllEvents,
       monitoredFacets,
       sessionTypeRetentionDays,
+      automaticMissingEnabled,
+      automaticMissingMaxAgeDays,
+      automaticUpgradeEnabled,
+      automaticUpgradeMaxAgeDays,
     });
   };
 

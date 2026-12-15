@@ -119,6 +119,42 @@ public class NotificationServiceTelegramTests : IDisposable
         body.GetProperty("text").GetString().Should().Be("*Health issue: Path\\\\*\n\nC:\\\\Media\\\\Sports\\-Shows");
     }
 
+    [Fact]
+    public async Task TelegramImport_EscapesEveryMarkdownV2ReservedCharacter()
+    {
+        await using (var setupDb = new SportarrDbContext(MakeOptions()))
+        {
+            await setupDb.Database.EnsureCreatedAsync();
+            setupDb.Notifications.Add(new Notification
+            {
+                Name = "Telegram",
+                Implementation = "Telegram",
+                Enabled = true,
+                ConfigJson = "{\"token\":\"t\",\"chatId\":\"c\",\"onDownload\":true}"
+            });
+            await setupDb.SaveChangesAsync();
+        }
+
+        var handler = new BodyCapturingHandler();
+        using var httpClient = new HttpClient(handler);
+        using var services = MakeServices();
+        var service = new NotificationService(
+            services,
+            NullLogger<NotificationService>.Instance,
+            httpClient,
+            new FixedHttpClientFactory(httpClient));
+
+        var delivered = await service.SendNotificationAsync(
+            NotificationTrigger.OnDownload,
+            "E_*[]()~`>#+-=|{}.!\\Z",
+            "Ok.");
+
+        delivered.Should().BeTrue();
+        var body = JsonDocument.Parse(handler.RequestBody!).RootElement;
+        body.GetProperty("parse_mode").GetString().Should().Be("MarkdownV2");
+        body.GetProperty("text").GetString().Should().Be("*E\\_\\*\\[\\]\\(\\)\\~\\`\\>\\#\\+\\-\\=\\|\\{\\}\\.\\!\\\\Z*\n\nOk\\.");
+    }
+
     private DbContextOptions<SportarrDbContext> MakeOptions() =>
         new DbContextOptionsBuilder<SportarrDbContext>()
             .UseSqlite(_connection)

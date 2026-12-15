@@ -746,6 +746,71 @@ app.MapPost("/api/indexer/test", async (
     }
 });
 
+// API: Verify a saved indexer with one real query. Unlike the payload
+// diagnostic above, a success refreshes the saved row's query health. The
+// query goes through the same admission, pacing and quota accounting a
+// real search uses.
+app.MapPost("/api/indexer/{id:int}/test", async (
+    int id,
+    SportarrDbContext db,
+    IndexerSearchService indexerSearchService,
+    IndexerStatusService indexerStatusService,
+    ILogger<Program> logger) =>
+{
+    try
+    {
+        var indexer = await db.Indexers.FirstOrDefaultAsync(i => i.Id == id);
+        if (indexer is null)
+        {
+            logger.LogWarning("[INDEXER TEST] Saved test requested for unknown indexer {Id}", id);
+            return Results.NotFound(new { success = false, message = "Indexer not found" });
+        }
+
+        if (!indexer.Enabled || indexer.Type is not (IndexerType.Torznab or IndexerType.Newznab))
+            return Results.BadRequest(new { success = false, message = "An enabled saved Torznab or Newznab indexer is required" });
+
+        var startedAt = DateTime.UtcNow;
+        var outcome = await indexerSearchService.TestSavedIndexerAsync(indexer);
+
+        if (outcome.Failure is IndexerQueryAdmissionException admission)
+        {
+            logger.LogInformation("[INDEXER TEST] Admission denied the saved test for {Name}: {Reason}", indexer.Name, admission.Message);
+            return Results.BadRequest(new { success = false, message = admission.Message });
+        }
+
+        if (outcome.Failure is IndexerRateLimitException rateLimit)
+        {
+            await indexerStatusService.RecordRateLimitedAsync(indexer.Id, rateLimit.RetryAfter);
+            logger.LogWarning("[INDEXER TEST] Provider rate limited the saved test for {Name}", indexer.Name);
+            return Results.BadRequest(new { success = false, message = "The indexer rate limited the test query (HTTP 429)." });
+        }
+
+        // A parsed document with broken paging metadata is not a complete
+        // valid query response, so it must not refresh the row's health.
+        if (outcome.Failure is not null || !outcome.SatisfiesRequest)
+        {
+            logger.LogWarning("[INDEXER TEST] Saved test for {Name} got no complete valid query response: {Reason}",
+                indexer.Name, outcome.Failure?.Message ?? outcome.Termination.ToString());
+            return Results.BadRequest(new { success = false, message = "The saved indexer did not return a complete valid query response." });
+        }
+
+        var healthUpdated = await indexerStatusService.RecordSavedTestSuccessAsync(indexer, startedAt);
+        if (!healthUpdated)
+        {
+            logger.LogWarning("[INDEXER TEST] Row or health state changed during the saved test for {Name}", indexer.Name);
+            return Results.BadRequest(new { success = false, message = "Configuration or health state changed during the test." });
+        }
+
+        logger.LogInformation("[INDEXER TEST] ✓ Saved test succeeded for {Name}", indexer.Name);
+        return Results.Ok(new { success = true, message = "Query successful; saved indexer query health updated" });
+    }
+    catch (Exception ex)
+    {
+        logger.LogError(ex, "[INDEXER TEST] Error running saved test for indexer {Id}: {Message}", id, ex.Message);
+        return Results.BadRequest(new { success = false, message = $"Test failed: {ex.Message}" });
+    }
+});
+
         return app;
     }
 

@@ -424,7 +424,9 @@ app.MapDelete("/api/history/{id:int}", async (
     await db.SaveChangesAsync();
     if (blocklistAction == "blocklistAndSearch" && item.EventId.HasValue)
     {
-        await searchQueueService.QueueSearchAsync(item.EventId.Value, part: replacementPart, isManualSearch: false);
+        // Removing from history and searching for a replacement is the user's
+        // own action, so the queued search runs as manual (issue #281).
+        await searchQueueService.QueueSearchAsync(item.EventId.Value, part: replacementPart, isManualSearch: true);
     }
     return Results.NoContent();
 });

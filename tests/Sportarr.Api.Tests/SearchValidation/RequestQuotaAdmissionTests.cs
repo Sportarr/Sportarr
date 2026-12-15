@@ -263,6 +263,128 @@ public sealed class RequestQuotaAdmissionTests(ITestOutputHelper output)
         Assert.Equal(1, state.ConnectionErrors);
     }
 
+    public enum SavedTestNewerState
+    {
+        ChangedRow,
+        RenamedRow,
+        DisabledRow,
+        NewFailure,
+        NewConnectionError,
+        NewRateLimit,
+        RateLimitExpiredDuringTest,
+    }
+
+    [Theory]
+    [InlineData(SavedTestNewerState.ChangedRow)]
+    [InlineData(SavedTestNewerState.RenamedRow)]
+    [InlineData(SavedTestNewerState.DisabledRow)]
+    [InlineData(SavedTestNewerState.NewFailure)]
+    [InlineData(SavedTestNewerState.NewConnectionError)]
+    [InlineData(SavedTestNewerState.NewRateLimit)]
+    [InlineData(SavedTestNewerState.RateLimitExpiredDuringTest)]
+    public async Task SavedTestSuccessCannotOverwriteNewerState(SavedTestNewerState newer)
+    {
+        await using var fixture = await StatusFixture.CreateAsync(null);
+        await using (var db = fixture.Factory.CreateDbContext())
+        {
+            var stale = DateTime.UtcNow.AddMinutes(-5);
+            db.IndexerStatuses.Add(new IndexerStatus
+            {
+                IndexerId = fixture.Row.Id,
+                HourResetTime = DateTime.UtcNow.AddHours(1),
+                QueriesThisHour = 6,
+                GrabsThisHour = 2,
+                QueryFailures = 2,
+                QueryDisabledUntil = stale,
+                LastQueryFailure = stale,
+                ConsecutiveFailures = 2,
+                LastFailure = stale,
+                DisabledUntil = stale,
+                GrabFailures = 3,
+                GrabDisabledUntil = DateTime.UtcNow.AddMinutes(10),
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var startedAt = DateTime.UtcNow;
+        switch (newer)
+        {
+            case SavedTestNewerState.ChangedRow:
+                await using (var db = fixture.Factory.CreateDbContext())
+                {
+                    var row = await db.Indexers.SingleAsync(i => i.Id == fixture.Row.Id);
+                    row.Url = "http://changed.invalid/api";
+                    await db.SaveChangesAsync();
+                }
+                break;
+            case SavedTestNewerState.RenamedRow:
+                await using (var db = fixture.Factory.CreateDbContext())
+                {
+                    var row = await db.Indexers.SingleAsync(i => i.Id == fixture.Row.Id);
+                    row.Name = "Renamed control";
+                    row.LastModified = DateTime.UtcNow;
+                    await db.SaveChangesAsync();
+                }
+                break;
+            case SavedTestNewerState.DisabledRow:
+                await using (var db = fixture.Factory.CreateDbContext())
+                {
+                    var row = await db.Indexers.SingleAsync(i => i.Id == fixture.Row.Id);
+                    row.Enabled = false;
+                    await db.SaveChangesAsync();
+                }
+                break;
+            case SavedTestNewerState.NewFailure:
+                await fixture.Status.RecordFailureHealthAsync(fixture.Row.Id, "HTTP 500");
+                break;
+            case SavedTestNewerState.NewConnectionError:
+                await fixture.Status.RecordConnectionErrorHealthAsync(fixture.Row.Id, "connection refused");
+                break;
+            case SavedTestNewerState.NewRateLimit:
+                await fixture.Status.RecordRateLimitedAsync(fixture.Row.Id, TimeSpan.FromMinutes(3));
+                break;
+            case SavedTestNewerState.RateLimitExpiredDuringTest:
+                await fixture.Status.RecordRateLimitedAsync(fixture.Row.Id, TimeSpan.FromMilliseconds(10));
+                await Task.Delay(40);
+                break;
+        }
+
+        var wrote = await fixture.Status.RecordSavedTestSuccessAsync(fixture.Row, startedAt);
+
+        Assert.False(wrote);
+        await using var afterDb = fixture.Factory.CreateDbContext();
+        var after = await afterDb.IndexerStatuses.AsNoTracking().SingleAsync();
+        Assert.Null(after.LastSuccess);
+        switch (newer)
+        {
+            case SavedTestNewerState.NewFailure:
+                Assert.Equal(3, after.QueryFailures);
+                Assert.True(after.LastQueryFailure > startedAt);
+                break;
+            case SavedTestNewerState.NewConnectionError:
+                Assert.Equal(2, after.QueryFailures);
+                Assert.NotNull(after.LastConnectionError);
+                Assert.True(after.LastConnectionError > startedAt);
+                break;
+            case SavedTestNewerState.NewRateLimit:
+                Assert.Equal(2, after.QueryFailures);
+                Assert.NotNull(after.RateLimitedUntil);
+                Assert.True(after.RateLimitedUntil > startedAt);
+                break;
+            case SavedTestNewerState.RateLimitExpiredDuringTest:
+                Assert.Equal(2, after.QueryFailures);
+                Assert.NotNull(after.RateLimitedUntil);
+                Assert.True(after.RateLimitedUntil < DateTime.UtcNow);
+                Assert.True(after.RateLimitedUntil > startedAt);
+                break;
+            case SavedTestNewerState.ChangedRow:
+            case SavedTestNewerState.RenamedRow:
+            case SavedTestNewerState.DisabledRow:
+                Assert.Equal(2, after.QueryFailures);
+                break;
+        }
+    }
+
     [Theory]
     [InlineData(IndexerType.Torznab)]
     [InlineData(IndexerType.Newznab)]

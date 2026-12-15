@@ -168,8 +168,39 @@ public class PendingReleaseReaperService : BackgroundService
                 continue;
             }
 
+            // Per-league automatic acquisition windows (issue #281). A hold
+            // that outlived the league's window is cancelled with the reason
+            // instead of being promoted. The file state of the group's part
+            // picks the side, and a legacy hold with unknown pack provenance
+            // (IsPack null) counts as a pack: a restrictive policy cannot
+            // verify what it covers.
+            var policyFiles = await db.EventFiles.AsNoTracking()
+                .Where(f => f.EventId == evt.Id && f.Exists)
+                .ToListAsync(cancellationToken);
+            var groupPartForPolicy = group.Key.Part;
+            var policyPartFile = string.IsNullOrEmpty(groupPartForPolicy)
+                ? policyFiles.FirstOrDefault(f => f.PartName == null)
+                : policyFiles.FirstOrDefault(f => string.Equals(f.PartName, groupPartForPolicy, StringComparison.OrdinalIgnoreCase));
+            var policyHasFile = policyPartFile != null || (string.IsNullOrEmpty(groupPartForPolicy) && evt.HasFile);
+            var policyEligible = new List<PendingRelease>();
+            foreach (var candidate in candidates)
+            {
+                var policyRefusal = Helpers.AutomaticAcquisitionPolicy.RefusalReason(
+                    evt.League, evt.EventDate, policyHasFile, now, candidate.IsPack != false);
+                if (policyRefusal != null)
+                {
+                    candidate.Status = PendingReleaseStatus.Cancelled;
+                    candidate.Reason = policyRefusal;
+                }
+                else
+                {
+                    policyEligible.Add(candidate);
+                }
+            }
+            if (policyEligible.Count == 0) continue;
+
             var profile = RssSyncService.ResolveQualityProfile(evt, qualityProfiles);
-            var ranked = candidates
+            var ranked = policyEligible
                 .OrderByDescending(p => Helpers.QualityProfileRanker.GetRank(profile, p.Quality))
                 .ThenByDescending(p => string.Equals(config.DownloadPropersAndRepacks, "doNotPrefer", StringComparison.OrdinalIgnoreCase)
                     ? 0

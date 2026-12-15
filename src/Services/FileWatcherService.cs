@@ -693,7 +693,7 @@ public class FileWatcherService : BackgroundService
             // filesystem event and can import it. DiskScanService applies the
             // same rule.
             var isIgnored = await IsIgnoredDownloadFileAsync(db, filePath) ||
-                await db.Blocklist.AnyAsync(b => b.FilePath == filePath);
+                await IsBlocklistedFileAsync(db, filePath);
             if (isIgnored)
             {
                 _logger.LogDebug("[File Watcher] Skipping ignored file: {Path}", filePath);
@@ -728,7 +728,7 @@ public class FileWatcherService : BackgroundService
             var coordinator = scope.ServiceProvider.GetRequiredService<DownloadOwnershipCoordinator>();
             using var processing = await coordinator.EnterAcquisitionAsync();
             if (await IsIgnoredDownloadFileAsync(db, filePath) ||
-                await db.Blocklist.AnyAsync(b => b.FilePath == filePath)) return;
+                await IsBlocklistedFileAsync(db, filePath)) return;
 
             // The disk scan lists a file without judging it. A row it made
             // first is kept and filled in below, or the reason a copy was
@@ -964,6 +964,14 @@ public class FileWatcherService : BackgroundService
             return db.PendingImports.AnyAsync(p => p.Status == PendingImportStatus.Ignored && paths.Contains(p.FilePath.ToLower()));
         }
         return db.PendingImports.AnyAsync(p => p.Status == PendingImportStatus.Ignored && paths.Contains(p.FilePath));
+    }
+
+    internal static Task<bool> IsBlocklistedFileAsync(SportarrDbContext db, string filePath)
+    {
+        // DiskScanService and LibraryImportService match blocklisted paths case-insensitively,
+        // so the watcher does too. SQLite lower() folds only ASCII, so the exact path is checked too.
+        var lowerPath = filePath.ToLowerInvariant();
+        return db.Blocklist.AnyAsync(b => b.FilePath == filePath || b.FilePath!.ToLower() == lowerPath);
     }
 
     internal static bool IsSameDvrCapture(string recordingPath, string candidatePath)

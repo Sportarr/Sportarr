@@ -111,6 +111,7 @@ nav:
       - Library Import: features/library-import.md
       - Anonymous Usage Data: features/anonymous-usage-data.md
       - IPTV DVR (Alpha): features/iptv-dvr.md
+      - Automatic Acquisition Windows: features/automatic-acquisition.md
   - Troubleshooting: troubleshooting.md
   - API:
       - Application API: APPLICATION_API.md

@@ -374,8 +374,10 @@ app.MapPost("/api/epg/programs/{id:int}/schedule-dvr", async (
             PostPadding = dvrConfig.DvrPostPaddingMinutes
         };
 
+        // Scheduling from the guide is the user's own action and carries no
+        // event, so the acquisition windows never refuse it.
         var recording = await dvrService.ScheduleRecordingAsync(request);
-        return Results.Created($"/api/dvr/recordings/{recording.Id}", DvrRecordingResponse.FromEntity(recording));
+        return Results.Created($"/api/dvr/recordings/{recording!.Id}", DvrRecordingResponse.FromEntity(recording!));
     }
     catch (Exception ex)
     {

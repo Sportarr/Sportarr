@@ -167,9 +167,13 @@ app.MapPost("/api/dvr/recordings", async (ScheduleDvrRecordingRequest request, D
     {
         logger.LogInformation("[DVR] Scheduling recording for channel {ChannelId}", request.ChannelId);
         request.IsManual = true;
+        // A manual schedule is the user's own action: the acquisition
+        // windows never refuse it, so the row is always there. A body flag
+        // cannot turn the user's own action into an automatic one.
+        request.IsAutomatic = false;
         var recording = await dvrService.ScheduleRecordingAsync(request);
-        await PinUserChosenChannelAsync(db, recording);
-        return Results.Created($"/api/dvr/recordings/{recording.Id}", DvrRecordingResponse.FromEntity(recording));
+        await PinUserChosenChannelAsync(db, recording!);
+        return Results.Created($"/api/dvr/recordings/{recording!.Id}", DvrRecordingResponse.FromEntity(recording!));
     }
     catch (ArgumentException ex)
     {
@@ -235,7 +239,8 @@ app.MapDelete("/api/dvr/recordings/{id:int}", async (int id, DvrRecordingService
 app.MapPost("/api/dvr/recordings/{id:int}/start", async (int id, DvrRecordingService dvrService, ILogger<Program> logger) =>
 {
     logger.LogInformation("[DVR] Starting recording {Id}", id);
-    var result = await dvrService.StartRecordingAsync(id);
+    // The user's own start: the late-start acquisition check does not apply.
+    var result = await dvrService.StartRecordingAsync(id, manualStart: true);
     if (!result.Success)
     {
         return Results.BadRequest(new { error = result.Error });
@@ -336,7 +341,9 @@ app.MapGet("/api/events/{eventId:int}/dvr", async (int eventId, EventDvrService 
 // Schedule DVR recording for an event
 app.MapPost("/api/events/{eventId:int}/dvr/schedule", async (int eventId, EventDvrService eventDvrService) =>
 {
-    var recording = await eventDvrService.ScheduleRecordingForEventAsync(eventId);
+    // A schedule request from the event page is the user's own action and
+    // bypasses the league's acquisition windows.
+    var recording = await eventDvrService.ScheduleRecordingForEventAsync(eventId, isManual: true);
     if (recording == null)
         return Results.BadRequest(new { error = "Could not schedule recording. Check that the event is monitored, has a future date, and has a channel mapped to its league or one of its teams." });
     return Results.Ok(DvrRecordingResponse.FromEntity(recording));

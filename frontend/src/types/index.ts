@@ -242,6 +242,12 @@ export interface League {
   progressStatus?: 'complete' | 'continuing' | 'partial' | 'missing' | 'unmonitored';
   tags?: number[];
   sessionTypeRetentionDays?: string | null;
+  // Per-league automatic acquisition windows (issue #281). Event age, not
+  // release publish age; 0 = unlimited. Manual actions bypass them.
+  automaticMissingEnabled?: boolean;
+  automaticMissingMaxAgeDays?: number;
+  automaticUpgradeEnabled?: boolean;
+  automaticUpgradeMaxAgeDays?: number;
 }
 
 export interface Team {

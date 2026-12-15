@@ -282,6 +282,27 @@ public class CatchupDownloadService : BackgroundService, IManualPassService
         CancellationToken ct)
     {
         var now = DateTime.UtcNow;
+
+        // Late-start check (issue #281): an automatic catchup row whose
+        // event left the league's acquisition window between scheduling
+        // and download time is cancelled once, with the reason, instead
+        // of pulling the archive. A manual row of unknown origin stays.
+        if (recording.IsAutomatic && recording.Event is { } catchupEvent)
+        {
+            var refusal = Helpers.AutomaticAcquisitionPolicy.RefusalReason(
+                catchupEvent.League, catchupEvent.EventDate, catchupEvent.HasFile, now);
+            if (refusal != null)
+            {
+                recording.Status = DvrRecordingStatus.Cancelled;
+                recording.ErrorMessage = refusal;
+                recording.LastUpdated = now;
+                await db.SaveChangesAsync(ct);
+                _logger.LogInformation("[Catchup] Cancelled automatic catchup recording {Id}: {Reason}",
+                    recording.Id, refusal);
+                return;
+            }
+        }
+
         var channel = recording.Channel;
         var source = channel?.Source;
 

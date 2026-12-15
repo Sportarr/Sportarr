@@ -357,9 +357,10 @@ public class RTorrentClient
                 var dirMatches = !string.IsNullOrWhiteSpace(filterDir) &&
                                   torrent.Directory.StartsWith(filterDir, StringComparison.OrdinalIgnoreCase);
 
-                if (!labelMatches && !dirMatches && (!string.IsNullOrEmpty(torrent.Label) || !string.IsNullOrWhiteSpace(filterDir)))
+                if (!labelMatches && !dirMatches)
                 {
-                    // Either label or directory was set somewhere and didn't match → skip
+                    // Matched neither the label nor the directory, so the torrent is another
+                    // app's. Listing it would create a pending import for unrelated content.
                     continue;
                 }
 

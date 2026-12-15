@@ -26,6 +26,8 @@ public class EventDvrService
 
     private readonly MediaFileParser? _mediaParser;
 
+    private readonly NotificationService? _notificationService;
+
     public EventDvrService(
         ILogger<EventDvrService> logger,
         SportarrDbContext db,
@@ -38,9 +40,11 @@ public class EventDvrService
         EventChannelResolverService channelResolver,
         ConfigService configService,
         LibraryImportService libraryImport,
-        MediaFileParser? mediaParser = null)
+        MediaFileParser? mediaParser = null,
+        NotificationService? notificationService = null)
     {
         _mediaParser = mediaParser;
+        _notificationService = notificationService;
         _logger = logger;
         _db = db;
         _dvrService = dvrService;
@@ -65,8 +69,11 @@ public class EventDvrService
     /// Channels with an Xtream catchup archive get Method=Catchup
     /// (downloaded after airing by CatchupDownloadService); the rest
     /// keep the live recording path.
+    /// <paramref name="isManual"/> marks the user's own schedule request:
+    /// it is never refused by the league's acquisition windows. The
+    /// schedulers leave it false, so their rows carry the automatic origin.
     /// </summary>
-    public async Task<DvrRecording?> ScheduleRecordingForEventAsync(int eventId)
+    public async Task<DvrRecording?> ScheduleRecordingForEventAsync(int eventId, bool isManual = false)
     {
         var evt = await _db.Events
             .Include(e => e.League)
@@ -256,19 +263,34 @@ public class EventDvrService
                 eventId, evt.Title, evt.EventDate.ToString("HH:mm"), timeOptimization.TimeMismatchMinutes);
         }
 
+        var failedWindows = await FailedLiveWindowsAsync(eventId);
+
         // Schedule the recording with EPG-optimized times
         try
         {
+            // A failed row holds a window the user edited or extended. The
+            // guide and the default duration do not know about it.
+            var window = WidenToFailedWindows(
+                timeOptimization.OptimizedStartTime.AddMinutes(prePadding), // Remove double padding
+                timeOptimization.OptimizedEndTime.AddMinutes(-postPadding), // Remove double padding
+                prePadding, postPadding, failedWindows);
             var recording = await _dvrService.ScheduleRecordingAsync(new ScheduleDvrRecordingRequest
             {
                 EventId = eventId,
                 ChannelId = channel.Id,
-                ScheduledStart = timeOptimization.OptimizedStartTime.AddMinutes(prePadding), // Remove double padding
-                ScheduledEnd = timeOptimization.OptimizedEndTime.AddMinutes(-postPadding), // Remove double padding
-                PrePadding = prePadding,
-                PostPadding = postPadding,
-                Method = useCatchup ? DvrRecordingMethod.Catchup : DvrRecordingMethod.Live
+                ScheduledStart = window.Start,
+                ScheduledEnd = window.End,
+                PrePadding = window.Pre,
+                PostPadding = window.Post,
+                Method = useCatchup ? DvrRecordingMethod.Catchup : DvrRecordingMethod.Live,
+                IsAutomatic = !isManual
             });
+
+            // An automatic request outside the league's acquisition
+            // windows created no row. The refusal is logged at Debug by
+            // the DVR service; nothing else about this event is scheduled.
+            if (recording == null)
+                return null;
 
             // Redundant recording: when configured, also record the event
             // from the next-best DISTINCT channels, preferring a different
@@ -307,15 +329,20 @@ public class EventDvrService
                     {
                         var extraTimes = await _epgSchedulingService.GetOptimizedRecordingTimesAsync(
                             evt, extra, prePadding, postPadding);
+                        var extraWindow = WidenToFailedWindows(
+                            extraTimes.OptimizedStartTime.AddMinutes(prePadding),
+                            extraTimes.OptimizedEndTime.AddMinutes(-postPadding),
+                            prePadding, postPadding, failedWindows);
                         var extraRecording = await _dvrService.ScheduleRecordingAsync(new ScheduleDvrRecordingRequest
                         {
                             EventId = eventId,
                             ChannelId = extra.Id,
-                            ScheduledStart = extraTimes.OptimizedStartTime.AddMinutes(prePadding),
-                            ScheduledEnd = extraTimes.OptimizedEndTime.AddMinutes(-postPadding),
-                            PrePadding = prePadding,
-                            PostPadding = postPadding,
-                            Method = DvrRecordingMethod.Live
+                            ScheduledStart = extraWindow.Start,
+                            ScheduledEnd = extraWindow.End,
+                            PrePadding = extraWindow.Pre,
+                            PostPadding = extraWindow.Post,
+                            Method = DvrRecordingMethod.Live,
+                            IsAutomatic = !isManual
                         });
                         if (extraRecording != null)
                         {
@@ -362,6 +389,49 @@ public class EventDvrService
             _logger.LogError(ex, "[EventDVR] Failed to schedule recording for event {EventId}", eventId);
             return null;
         }
+    }
+
+    private async Task<List<(DateTime Start, DateTime End, int Pre, int Post)>> FailedLiveWindowsAsync(int eventId)
+    {
+        var rows = await _db.DvrRecordings
+            .AsNoTracking()
+            .Where(r => r.EventId == eventId
+                && r.Status == DvrRecordingStatus.Failed
+                && r.Method == DvrRecordingMethod.Live)
+            .Select(r => new { r.ScheduledStart, r.ScheduledEnd, r.PrePadding, r.PostPadding })
+            .ToListAsync();
+        return rows.Select(r => (r.ScheduledStart, r.ScheduledEnd, r.PrePadding, r.PostPadding)).ToList();
+    }
+
+    /// <summary>
+    /// Widens a computed recording window over the failed windows of the
+    /// same event. A failed row holds a window the user edited or extended;
+    /// the guide and the default duration do not know about it. Only rows
+    /// that overlap the computed window count, judged against the computed
+    /// window and not the widened one. The result never narrows.
+    /// </summary>
+    internal static (DateTime Start, DateTime End, int Pre, int Post) WidenToFailedWindows(
+        DateTime start,
+        DateTime end,
+        int prePadding,
+        int postPadding,
+        IEnumerable<(DateTime Start, DateTime End, int Pre, int Post)> failed)
+    {
+        var widenedStart = start;
+        var widenedEnd = end;
+        var widenedPre = prePadding;
+        var widenedPost = postPadding;
+        foreach (var f in failed)
+        {
+            if (f.Start < end && f.End > start)
+            {
+                if (f.Start < widenedStart) widenedStart = f.Start;
+                if (f.End > widenedEnd) widenedEnd = f.End;
+                if (f.Pre > widenedPre) widenedPre = f.Pre;
+                if (f.Post > widenedPost) widenedPost = f.Post;
+            }
+        }
+        return (widenedStart, widenedEnd, widenedPre, widenedPost);
     }
 
     private async Task<HashSet<int>> KnownBadChannelIdsAsync(IEnumerable<int> channelIds)
@@ -846,6 +916,41 @@ public class EventDvrService
 
         _logger.LogInformation("[EventDVR] Imported DVR recording {RecordingId} as file for event {EventId}: {Title} ({Quality}, Score: {Score})",
             recordingId, recording.EventId, recording.Event.Title, recording.Quality, qualityScore);
+
+        // The library import sends the OnDownload notification, and the media
+        // servers refresh behind it. A recording without an import mode never
+        // reaches that import, so send the same notification here.
+        if (_notificationService != null)
+        {
+            try
+            {
+                await _notificationService.SendNotificationAsync(
+                    NotificationTrigger.OnDownload,
+                    $"Imported: {recording.Event.Title}",
+                    $"File: {Path.GetFileName(recording.OutputPath)}\nQuality: {recording.Quality ?? "DVR"}",
+                    new NotificationEventData
+                    {
+                        EventId = recording.EventId,
+                        EventExternalId = recording.Event.ExternalId,
+                        EventTitle = recording.Event.Title,
+                        League = recording.Event.League?.Name,
+                        Sport = recording.Event.Sport,
+                        File = new NotificationFileData
+                        {
+                            Path = recording.OutputPath!,
+                            Quality = recording.Quality ?? "DVR",
+                            Size = recording.FileSize
+                        }
+                    },
+                    recording.Event.League?.Tags);
+            }
+            catch (Exception ex)
+            {
+                // A notification failure must not fail the import.
+                _logger.LogWarning(ex, "[EventDVR] Failed to send notification for imported recording {RecordingId}: {Error}",
+                    recordingId, ex.Message);
+            }
+        }
 
         return true;
     }

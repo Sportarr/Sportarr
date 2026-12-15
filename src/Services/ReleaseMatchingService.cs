@@ -32,6 +32,11 @@ public class ReleaseMatchingService
         @"(?:^|[\s._-])(?:[xh][\s._-]?26[45]|hevc|av1|vp9|(?:720|1080|2160)[pi])[\s._-]*[-\[]$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+    // An event season written as a split-season span, e.g. "2025-2026" or "2024/25".
+    private static readonly Regex EventSplitSeasonPattern = new(
+        @"^\s*(?<startYear>\d{4})\s*[-/]\s*(?<endYear>\d{2}|\d{4})\s*$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
     // Minimum confidence score to consider a release a valid match
     // Must have positive evidence (event number, team names, organization, etc.)
     // Starting at 0 means releases with no matching evidence won't pass
@@ -1238,6 +1243,28 @@ public class ReleaseMatchingService
                 yearMatches = eventYear >= releaseYear && eventYear <= releaseYearEnd.Value;
             }
 
+            // An explicit split season on the event ("2025-2026") that differs
+            // from the release's season span is a different season, even when
+            // the release start year equals the event year.
+            var splitSeasonConflict = false;
+            if (releaseYearEnd.HasValue)
+            {
+                var eventSeasonMatch = EventSplitSeasonPattern.Match(evt.Season ?? string.Empty);
+                if (eventSeasonMatch.Success)
+                {
+                    var eventSeasonStart = int.Parse(eventSeasonMatch.Groups["startYear"].Value);
+                    var eventSeasonEndText = eventSeasonMatch.Groups["endYear"].Value;
+                    var eventSeasonEnd = eventSeasonEndText.Length == 2
+                        ? eventSeasonStart / 100 * 100 + int.Parse(eventSeasonEndText)
+                        : int.Parse(eventSeasonEndText);
+                    if (releaseYear != eventSeasonStart || releaseYearEnd.Value != eventSeasonEnd)
+                    {
+                        splitSeasonConflict = yearMatches;
+                        yearMatches = false;
+                    }
+                }
+            }
+
             if (yearMatches)
             {
                 result.Confidence += 20;
@@ -1256,10 +1283,19 @@ public class ReleaseMatchingService
                 // A 2015 Abu Dhabi GP release is NOT the same as a 2024 Abu Dhabi GP
                 result.Confidence -= 100;
                 result.IsHardRejection = true;
-                var yearDisplay = releaseYearEnd.HasValue ? $"{releaseYear}-{releaseYearEnd}" : releaseYear.ToString();
-                result.Rejections.Add($"Year mismatch: release is {yearDisplay}, event is {eventYear}");
-                _logger.LogTrace("[Release Matching] Hard rejection: year mismatch ({ReleaseYear} vs {EventYear}): '{Release}'",
-                    yearDisplay, eventYear, release.Title);
+                if (splitSeasonConflict)
+                {
+                    result.Rejections.Add($"Season mismatch: release is {releaseYear}-{releaseYearEnd}, event season is {evt.Season}");
+                    _logger.LogTrace("[Release Matching] Hard rejection: season mismatch (release {ReleaseSeason} vs event season {EventSeason}): '{Release}'",
+                        $"{releaseYear}-{releaseYearEnd}", evt.Season, release.Title);
+                }
+                else
+                {
+                    var yearDisplay = releaseYearEnd.HasValue ? $"{releaseYear}-{releaseYearEnd}" : releaseYear.ToString();
+                    result.Rejections.Add($"Year mismatch: release is {yearDisplay}, event is {eventYear}");
+                    _logger.LogTrace("[Release Matching] Hard rejection: year mismatch ({ReleaseYear} vs {EventYear}): '{Release}'",
+                        yearDisplay, eventYear, release.Title);
+                }
             }
         }
         else if ((isTennis || isCycling || isGolf) &&

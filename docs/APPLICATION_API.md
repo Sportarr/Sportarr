@@ -180,11 +180,32 @@ All read endpoints return, and write endpoints accept, this shape:
 | PUT | `/api/indexer/{id}` | Update; returns the updated object |
 | DELETE | `/api/indexer/{id}` | Remove |
 | POST | `/api/indexer/test` | Validate a payload by querying the target feed; 200 on success |
+| POST | `/api/indexer/{id}/test` | Verify a saved indexer with one real query; refreshes its query health on success |
 
 `POST /api/indexer/test` accepts the same object shape (an `id` is not
 required) and performs a live query against the indexer's `baseUrl`, so a
 sync proxy can verify Sportarr can actually reach it. Like every response,
 it carries the `X-Application-Version` header.
+
+### Saved indexer query test
+
+`POST /api/indexer/{id}/test` verifies a saved `Torznab` or `Newznab` indexer
+by running one empty-query search through the same admission, pacing and
+quota accounting as a real search. It takes no request body.
+
+| HTTP status | Response | Meaning |
+|---|---|---|
+| 200 | `{"success":true,"message":"Query successful; saved indexer query health updated"}` | The search succeeded and the row's query health was refreshed |
+| 400 | `{"success":false,"message":"..."}` | The row is disabled or not Torznab/Newznab; admission denied the query (provider rate limit, query cooldown or query limit); the provider rate-limited or errored the query, or returned an incomplete or invalid query response; or the row or health state changed while the test ran |
+| 404 | `{"success":false,"message":"Indexer not found"}` | Unknown indexer id |
+
+A success clears the row's stale query failures and records the query as
+healthy. The probe's admission increments the hourly query counter like any
+real search. Grab backoffs and grab counters keep their own trackers and
+are not touched. Admission denies the query while an active cooldown or
+provider rate limit is in force, so those windows survive a test. The
+payload diagnostic `POST /api/indexer/test` never writes saved health; this
+endpoint is the only Test that refreshes a saved row's query health.
 
 ### Recognizing your own indexers
 

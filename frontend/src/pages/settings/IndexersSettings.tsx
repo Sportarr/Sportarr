@@ -617,6 +617,31 @@ export default function IndexersSettings() {
     }
   };
 
+  // Saved Torznab/Newznab rows verify the row itself: the backend runs one
+  // real query through admission and refreshes the row's query health. Rss
+  // and BTN cards, the add/edit form, and switched-off rows keep the payload
+  // diagnostic. The saved test rejects disabled rows, and testing a disabled
+  // row is how a user checks reachability before switching it back on.
+  const handleTestSavedIndexer = async (indexer: Indexer) => {
+    if ((indexer.implementation === 'Torznab' || indexer.implementation === 'Newznab') && indexer.id > 0 && indexer.enabled) {
+      try {
+        const response = await apiClient.post(`/indexer/${indexer.id}/test`);
+        toast.success('Test Successful', {
+          description: response.data?.message || `Successfully connected to ${indexer.name || 'indexer'}`,
+        });
+      } catch (error: unknown) {
+        console.error('Test failed:', error);
+        const err = error as { response?: { data?: { message?: string } }; message?: string };
+        const errorMessage = err?.response?.data?.message ?? err?.message ?? 'Connection test failed!';
+        toast.error('Test Failed', {
+          description: errorMessage,
+        });
+      }
+      return;
+    }
+    await handleTestIndexer(indexer);
+  };
+
   const handleCancelEdit = () => {
     setShowAddModal(false);
     setEditingIndexer(null);
@@ -1399,7 +1424,7 @@ export default function IndexersSettings() {
                 {/* Actions */}
                 <div className="flex items-center space-x-2 ml-auto">
                   <button
-                    onClick={() => handleTestIndexer(indexer)}
+                    onClick={() => handleTestSavedIndexer(indexer)}
                     className="p-2 text-gray-400 hover:text-white hover:bg-gray-800 rounded transition-colors"
                     title="Test"
                   >

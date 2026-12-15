@@ -36,6 +36,9 @@ namespace Sportarr.Api.Services;
 ///   the pick. When the current channel has a listing, the recording moves
 ///   only up the team list. Without any listing, the recording stays where
 ///   it is, unless its channel cannot record. Its backups still change.
+/// - A move adopts the window a fresh booking would get when both
+///   searches name the same programme; otherwise, or when the user set
+///   the times, the times stay.
 /// - Backups list the team channels by rank first, then the resolver
 ///   candidates.
 /// - The existing row is updated. No second recording is created.
@@ -125,6 +128,7 @@ public class DvrChannelReresolveService : BackgroundService
         using var scope = _serviceProvider.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<SportarrDbContext>();
         var resolver = scope.ServiceProvider.GetRequiredService<EventChannelResolverService>();
+        var epgScheduling = scope.ServiceProvider.GetRequiredService<EpgSchedulingService>();
         var configService = scope.ServiceProvider.GetRequiredService<ConfigService>();
         var config = await configService.GetConfigAsync();
 
@@ -165,7 +169,7 @@ public class DvrChannelReresolveService : BackgroundService
             try
             {
                 var resolution = await resolver.ResolveDetailedAsync(recording.EventId!.Value, ct);
-                if (await TryReresolveAsync(db, resolution, recording, minImprovement, lockWindow, ct))
+                if (await TryReresolveAsync(db, resolution, epgScheduling, recording, minImprovement, lockWindow, ct))
                 {
                     moved++;
                 }
@@ -213,6 +217,7 @@ public class DvrChannelReresolveService : BackgroundService
     private async Task<bool> TryReresolveAsync(
         SportarrDbContext db,
         EventChannelResolution resolution,
+        EpgSchedulingService epgScheduling,
         DvrRecording recording,
         int minImprovement,
         TimeSpan lockWindow,
@@ -292,7 +297,7 @@ public class DvrChannelReresolveService : BackgroundService
                         var targetName = teamChannels.FirstOrDefault(c => c.Id == candidateId)?.Name
                             ?? ranked.FirstOrDefault(c => c.ChannelId == candidateId)?.ChannelName
                             ?? $"channel {candidateId}";
-                        return await MoveAsync(db, recording, candidateId, targetName, fromName,
+                        return await MoveAsync(db, recording, resolution, epgScheduling, candidateId, targetName, fromName,
                             ranked, teamChannels, lockWindow,
                             "the current channel cannot record, and the guide lists the event on no channel", ct);
                     }
@@ -308,7 +313,7 @@ public class DvrChannelReresolveService : BackgroundService
                 var reason = teamIds.Contains(pickId)
                     ? "the guide lists it on a team channel and not on the current channel"
                     : "the guide lists it on a channel outside the team list, and not on the current channel or a team channel";
-                return await MoveAsync(db, recording, pickId, pickName, fromName,
+                return await MoveAsync(db, recording, resolution, epgScheduling, pickId, pickName, fromName,
                     ranked, teamChannels, lockWindow, reason, ct);
             }
 
@@ -327,7 +332,7 @@ public class DvrChannelReresolveService : BackgroundService
                         : !onTeamChannel
                             ? "the guide lists it on a working team channel, and the current team channel is unusable"
                             : "the guide lists it on a higher ranked team channel";
-                    return await MoveAsync(db, recording, teamTarget.Id, teamTarget.Name, fromName,
+                    return await MoveAsync(db, recording, resolution, epgScheduling, teamTarget.Id, teamTarget.Name, fromName,
                         ranked, teamChannels, lockWindow, reason, ct);
                 }
             }
@@ -388,13 +393,15 @@ public class DvrChannelReresolveService : BackgroundService
         var gainReason = toHigherMapping
             ? $"both channels have evidence, the new one at confidence {best.Confidence} via {best.Source}, and your league mapping ranks it higher"
             : $"confidence rose from {currentConfidence} to {best.Confidence} via {best.Source}";
-        return await MoveAsync(db, recording, best.ChannelId, best.ChannelName, current?.ChannelName,
+        return await MoveAsync(db, recording, resolution, epgScheduling, best.ChannelId, best.ChannelName, current?.ChannelName,
             ranked, teamChannels, lockWindow, gainReason, ct);
     }
 
     private async Task<bool> MoveAsync(
         SportarrDbContext db,
         DvrRecording recording,
+        EventChannelResolution resolution,
+        EpgSchedulingService epgScheduling,
         int targetChannelId,
         string targetChannelName,
         string? currentChannelName,
@@ -434,6 +441,47 @@ public class DvrChannelReresolveService : BackgroundService
 
         var previousChannelId = recording.ChannelId;
         var previousChannelName = currentChannelName ?? $"channel {previousChannelId}";
+        var previousStart = recording.ScheduledStart;
+        var previousEnd = recording.ScheduledEnd;
+
+        DateTime? guideStart = null;
+        DateTime? guideEnd = null;
+        if (!recording.TimesPinned
+            && resolution.EpgMatchesByChannel != null
+            && resolution.EpgMatchesByChannel.TryGetValue(targetChannelId, out var resolverProgram))
+        {
+            var evt = await db.Events.AsNoTracking()
+                .FirstOrDefaultAsync(e => e.Id == recording.EventId, ct);
+            var channel = await db.IptvChannels.AsNoTracking()
+                .FirstOrDefaultAsync(c => c.Id == targetChannelId, ct);
+            if (evt != null && channel != null)
+            {
+                // The window moves only when the scheduling search names
+                // the same programme the resolver named. Two searches
+                // agreeing is what makes the programme trustworthy enough
+                // to replace the booked window.
+                var times = await epgScheduling.GetOptimizedRecordingTimesAsync(
+                    evt, channel, recording.PrePadding, recording.PostPadding, ct);
+                if (times.UsedEpgData
+                    && times.MatchedEpgProgram != null
+                    && times.MatchedEpgProgram.StartTime == resolverProgram.StartTime
+                    && times.MatchedEpgProgram.EndTime == resolverProgram.EndTime)
+                {
+                    // The agreed programme's own window. The scheduling
+                    // search clamps a late listing back to the event time,
+                    // so its optimised times would keep the booked start.
+                    var newStart = resolverProgram.StartTime;
+                    var newEnd = resolverProgram.EndTime;
+                    if (newStart > DateTime.UtcNow + lockWindow
+                        && newEnd > newStart
+                        && (newStart != previousStart || newEnd != previousEnd))
+                    {
+                        guideStart = newStart;
+                        guideEnd = newEnd;
+                    }
+                }
+            }
+        }
 
         recording.ChannelId = targetChannelId;
         recording.LastUpdated = DateTime.UtcNow;
@@ -445,6 +493,14 @@ public class DvrChannelReresolveService : BackgroundService
         _logger.LogInformation(
             "[DVR Re-resolve] Recording {Id} moved from {OldChannel} to {NewChannel} for event {EventId}: {Reason}",
             recording.Id, previousChannelName, targetChannelName, recording.EventId, reason);
+
+        if (guideStart.HasValue && guideEnd.HasValue
+            && LeagueEventSyncService.TryMoveScheduledRecording(db, recording, guideStart.Value, guideEnd.Value))
+        {
+            _logger.LogInformation(
+                "[DVR Re-resolve] Recording {Id} adopts the guide window for event {EventId}: {OldStart} to {OldEnd} becomes {NewStart} to {NewEnd}",
+                recording.Id, recording.EventId, previousStart, previousEnd, guideStart.Value, guideEnd.Value);
+        }
 
         return true;
     }

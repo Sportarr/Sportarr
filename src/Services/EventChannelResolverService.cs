@@ -66,14 +66,20 @@ public class EventChannelResolverService
     private const int HighConfidence = 85;
     // EPG-program match is the strongest signal we can have for an
     // event — when the program title matches the event title in the
-    // ±30 min window around scheduled_start, the channel is almost
+    // search windows around scheduled_start, the channel is almost
     // certainly airing the event. Stamp the candidate at this
     // confidence and let it outrank fuzzy broadcast guesses.
     private const int EpgMatchConfidence = 92;
-    // ±30 minutes around scheduled_start is wide enough to absorb
+    // 30 minutes before scheduled_start is wide enough to absorb
     // typical pre-game lead-in and DST quirks but narrow enough that
     // we don't match the wrong program.
     private static readonly TimeSpan EpgWindow = TimeSpan.FromMinutes(30);
+    // A listing may start after the event time, a delayed first round
+    // for example. The scheduling search accepts listings up to an hour
+    // off the event time, so the resolver accepts the same ones. A late
+    // listing the resolver cannot see would never reach the re-resolve
+    // agreement check, and the recording would keep its booked times.
+    private static readonly TimeSpan LateEpgWindow = TimeSpan.FromMinutes(60);
 
     // A per-event channel name is direct evidence, so it scores above a
     // typical guide match. A copy in another language scores lower, so the
@@ -186,9 +192,9 @@ public class EventChannelResolverService
         var manualMappedChannels = new HashSet<int>(leagueMappings.Where(m => m.IsManual).Select(m => m.ChannelId));
 
         // Phase 2 EPG-time-window signal. Fetch any EPG programs running
-        // within EpgWindow of the event's scheduled_start on channels
-        // that have a tvg-id. This is one indexed range scan, not N
-        // queries — cheap to do up front.
+        // within the search windows around the event's scheduled_start on
+        // channels that have a tvg-id. This is one indexed range scan,
+        // not N queries — cheap to do up front.
         var epgMatchesByChannel = await BuildEpgMatchesAsync(evt, channels, ct);
 
         var broadcastTokens = TokenizeBroadcast(evt.Broadcast);
@@ -350,7 +356,7 @@ public class EventChannelResolverService
             .ThenByDescending(c => rawScores.GetValueOrDefault(c.ChannelId))
             .ThenByDescending(c => c.QualityScore)
             .ToList();
-        return new EventChannelResolution(ordered, foreign);
+        return new EventChannelResolution(ordered, foreign, epgMatchesByChannel);
     }
 
     /// <summary>
@@ -543,10 +549,10 @@ public class EventChannelResolverService
     }
 
     /// <summary>
-    /// Find EPG programs running on each channel within EpgWindow of
-    /// the event's scheduled_start whose title / description matches
-    /// the event. Returns at most one match per channel — the closest
-    /// in time to the event.
+    /// Find EPG programs running on each channel within the search
+    /// windows around the event's scheduled_start whose title /
+    /// description matches the event. Returns at most one match per
+    /// channel — the closest in time to the event.
     ///
     /// "Matches the event" = title contains a normalized team name OR
     /// the event title verbatim OR (for non-team events) all major
@@ -565,7 +571,7 @@ public class EventChannelResolverService
 
         var tvgIds = channelsWithTvg.Select(c => c.TvgId!).ToList();
         var windowStart = evt.EventDate - EpgWindow;
-        var windowEnd = evt.EventDate + EpgWindow;
+        var windowEnd = evt.EventDate + LateEpgWindow;
 
         // A programme that starts in the window counts, and so does a block
         // that started earlier and is still on air at the event start, such
@@ -1105,12 +1111,14 @@ public class EventChannelResolverService
 }
 
 /// <summary>
-/// The ranked candidates for an event, and the per-event channels that name
-/// another match.
+/// The ranked candidates for an event, the per-event channels that name
+/// another match, and the guide programme the resolver matched on each
+/// channel.
 /// </summary>
 public record EventChannelResolution(
     List<EventChannelCandidate> Candidates,
-    IReadOnlySet<int> ForeignEventChannelIds);
+    IReadOnlySet<int> ForeignEventChannelIds,
+    IReadOnlyDictionary<int, EpgProgram>? EpgMatchesByChannel = null);
 
 /// <summary>
 /// One candidate channel for an event. Confidence is 0-100. Source names the

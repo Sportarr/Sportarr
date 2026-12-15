@@ -159,3 +159,11 @@ export function detectStreamType(url: string): StreamType {
 export function getFfmpegStartPath(channelId: number, normalize: boolean): string {
   return `/v1/stream/${channelId}/start?normalize=${normalize}`;
 }
+
+export function buildAbsoluteStreamUrl(path: string, urlBase: string, origin: string): string {
+  if (path.startsWith('http://') || path.startsWith('https://')) {
+    return path;
+  }
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  return `${origin}${urlBase}${normalizedPath}`;
+}

@@ -119,10 +119,16 @@ public class IndexerStatusService
                     db.IndexerStatuses.Add(status);
                 }
 
-                if ((status.QueryDisabledUntil.HasValue && status.QueryDisabledUntil.Value > now)
-                    || (status.DisabledUntil.HasValue && status.DisabledUntil.Value > now)
-                    || (status.RateLimitedUntil.HasValue && status.RateLimitedUntil.Value > now))
-                    throw new IndexerQueryAdmissionException(indexerId, QueryAdmissionFailure.Denied, "Indexer query cooldown is active");
+                // Provider Retry-After and ambiguous failure cooldowns remain
+                // binding for every saved query, including manual Test.
+                if (status.RateLimitedUntil > now)
+                    throw new IndexerQueryAdmissionException(indexerId, QueryAdmissionFailure.Denied,
+                        $"Indexer provider rate limit is active until {status.RateLimitedUntil:O}");
+
+                var cooldown = new[] { status.QueryDisabledUntil, status.DisabledUntil }.Max();
+                if (cooldown > now)
+                    throw new IndexerQueryAdmissionException(indexerId, QueryAdmissionFailure.Denied,
+                        $"Indexer query cooldown is active until {cooldown:O}");
 
                 var reset = !status.HourResetTime.HasValue || now >= status.HourResetTime.Value;
                 if (reset)
@@ -135,7 +141,8 @@ public class IndexerStatusService
                 if (indexer.QueryLimit.HasValue && status.QueriesThisHour >= indexer.QueryLimit.Value)
                 {
                     if (reset) await db.SaveChangesAsync(cancellationToken);
-                    throw new IndexerQueryAdmissionException(indexerId, QueryAdmissionFailure.Denied, "Indexer query limit reached");
+                    throw new IndexerQueryAdmissionException(indexerId, QueryAdmissionFailure.Denied,
+                        $"Indexer query limit reached; window resets at {status.HourResetTime:O}");
                 }
 
                 status.QueriesThisHour++;
@@ -160,6 +167,18 @@ public class IndexerStatusService
 
     public Task RecordSuccessHealthAsync(int indexerId) =>
         WithStatusLockAsync(indexerId, () => RecordSuccessCoreAsync(indexerId, countQuery: false));
+
+    /// <summary>
+    /// Apply query-health recovery after a verified saved-indexer test query.
+    ///
+    /// The probe already counted its request through admission, so the success
+    /// write must not count it again. Returns false when the row or the health
+    /// state changed after the probe started: a slow probe must not overwrite a
+    /// newer configuration or a newer failure, even when that failure's window
+    /// expired while the probe was still running.
+    /// </summary>
+    public Task<bool> RecordSavedTestSuccessAsync(Indexer probed, DateTime startedAt) =>
+        WithStatusLockAsync(probed.Id, () => RecordSavedTestSuccessCoreAsync(probed, startedAt));
 
     public Task RecordQueryFailureHealthAsync(int indexerId, string reason) =>
         WithStatusLockAsync(indexerId, () => RecordQueryFailureCoreAsync(indexerId, reason, countQuery: false));
@@ -413,6 +432,41 @@ public class IndexerStatusService
 
         _logger.LogDebug("[Indexer Status] Recorded success for indexer {IndexerId}", indexerId);
     }
+
+    private async Task<bool> RecordSavedTestSuccessCoreAsync(Indexer probed, DateTime startedAt)
+    {
+        await using var db = await _dbFactory.CreateDbContextAsync();
+
+        var row = await db.Indexers.FirstOrDefaultAsync(i => i.Id == probed.Id);
+        if (row is null || !row.Enabled
+            || row.Created != probed.Created || row.LastModified != probed.LastModified
+            || !SameRequestShape(probed, row))
+            return false;
+
+        var status = await db.IndexerStatuses.FirstOrDefaultAsync(s => s.IndexerId == probed.Id);
+        if (HasStateNewerThan(status, startedAt))
+            return false;
+
+        await RecordSuccessCoreAsync(probed.Id, countQuery: false);
+        return true;
+    }
+
+    private static bool HasStateNewerThan(IndexerStatus? status, DateTime startedAt) =>
+        (status?.LastQueryFailure.HasValue == true && status.LastQueryFailure.Value > startedAt)
+        || (status?.LastConnectionError.HasValue == true && status.LastConnectionError.Value > startedAt)
+        || (status?.RateLimitedUntil.HasValue == true && status.RateLimitedUntil.Value > startedAt)
+        || (status?.QueryDisabledUntil.HasValue == true && status.QueryDisabledUntil.Value > startedAt)
+        || (status?.DisabledUntil.HasValue == true && status.DisabledUntil.Value > startedAt);
+
+    private static bool SameRequestShape(Indexer probed, Indexer current) =>
+        probed.Type == current.Type
+        && string.Equals(probed.Url, current.Url, StringComparison.Ordinal)
+        && string.Equals(probed.ApiPath, current.ApiPath, StringComparison.Ordinal)
+        && string.Equals(probed.ApiKey, current.ApiKey, StringComparison.Ordinal)
+        && string.Join(',', probed.Categories) == string.Join(',', current.Categories)
+        && string.Equals(probed.AdditionalParameters, current.AdditionalParameters, StringComparison.Ordinal)
+        && probed.RequestDelayMs == current.RequestDelayMs
+        && probed.DisableSslCertificateValidation == current.DisableSslCertificateValidation;
 
     /// <summary>
     /// Record a successful grab from an indexer

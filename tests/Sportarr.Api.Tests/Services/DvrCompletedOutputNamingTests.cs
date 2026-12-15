@@ -1,7 +1,10 @@
+using System.Net;
+using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using FluentAssertions;
 using Moq;
@@ -163,6 +166,74 @@ public class DvrCompletedOutputNamingTests
         file.AudioCodec.Should().Be("AAC");
         file.Languages.Should().Equal("English");
         file.MediaProbedAt.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task RecordingImportedInPlaceTriggersTheDownloadNotification()
+    {
+        await using var fixture = await NamingFixture.CreateAsync();
+        // A recording with no import mode stays where the recorder wrote it.
+        // The library import never runs, so the in-place branch must send
+        // the OnDownload notification itself.
+        fixture.Recording.Method = DvrRecordingMethod.Live;
+        fixture.Recording.OutputPath = fixture.CreateRecordingFile("Fixture - HDTV-1080p.DVR.mkv");
+        fixture.Db.Notifications.Add(new Notification
+        {
+            Name = "Download hook",
+            Implementation = "Webhook",
+            Enabled = true,
+            ConfigJson = "{\"webhook\":\"http://example.com/hook\",\"onDownload\":true}"
+        });
+        await fixture.Db.SaveChangesAsync();
+
+        var handler = new CountingHandler();
+        using var httpClient = new HttpClient(handler);
+        await using var notificationServices = new ServiceCollection()
+            .AddScoped(_ => fixture.CreateDb())
+            .AddSingleton(fixture.CreateConfigService())
+            .BuildServiceProvider();
+        var notifications = new NotificationService(
+            notificationServices,
+            NullLogger<NotificationService>.Instance,
+            httpClient,
+            new FixedHttpClientFactory(httpClient));
+
+        var imported = await fixture.CreateEventDvrService(notificationService: notifications)
+            .ImportCompletedRecordingAsync(fixture.Recording.Id);
+
+        imported.Should().BeTrue();
+        handler.RequestCount.Should().Be(1, "the in-place import sends the OnDownload notification once");
+
+        // The notification must carry the file path and the quality the issue names.
+        using var payload = JsonDocument.Parse(handler.LastRequestBody);
+        var root = payload.RootElement;
+        root.GetProperty("eventType").GetString().Should().Be("Download");
+        var episodeFile = root.GetProperty("episodeFile");
+        episodeFile.GetProperty("path").GetString().Should().Be(fixture.Recording.OutputPath);
+        episodeFile.GetProperty("relativePath").GetString().Should().Be("Fixture - HDTV-1080p.DVR.mkv");
+        episodeFile.GetProperty("quality").GetString().Should().Be("HDTV-1080p");
+    }
+
+    private sealed class FixedHttpClientFactory(HttpClient client) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => client;
+    }
+
+    private sealed class CountingHandler : HttpMessageHandler
+    {
+        public int RequestCount { get; private set; }
+        public string LastRequestBody { get; private set; } = "";
+
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            RequestCount++;
+            LastRequestBody = request.Content == null
+                ? ""
+                : await request.Content.ReadAsStringAsync(cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }
     }
 
     /// <summary>
@@ -693,7 +764,8 @@ public class DvrCompletedOutputNamingTests
                 new DbContextOptionsBuilder<SportarrDbContext>().UseSqlite(_connection).Options);
         }
 
-        public EventDvrService CreateEventDvrService(ReleaseEvaluator? releaseEvaluator = null, MediaFileParser? mediaParser = null)
+        public EventDvrService CreateEventDvrService(ReleaseEvaluator? releaseEvaluator = null, MediaFileParser? mediaParser = null,
+            NotificationService? notificationService = null)
         {
             return new EventDvrService(
                 NullLogger<EventDvrService>.Instance,
@@ -707,7 +779,8 @@ public class DvrCompletedOutputNamingTests
                 null!,
                 GetConfig(),
                 null!,
-                mediaParser);
+                mediaParser,
+                notificationService);
         }
 
         public ConfigService CreateConfigService() => GetConfig();

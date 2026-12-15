@@ -168,13 +168,23 @@ public class SearchQueueService
         // times in ten seconds and was left with folder, folder.1 and folder.2.
         // The search already in flight is returned instead. An equal request
         // joins it and does not run a second time.
+        // A manual request never joins a running AUTOMATIC search: the joined
+        // item's flag is what the runner reads, and a running item has already
+        // been handed off, so the manual request queues its own item instead of
+        // running under the automatic decision. A manual request joins a queued
+        // item of either origin and upgrades it: the item has not run yet, so
+        // the flag still steers it. An automatic request joins whatever is in
+        // flight, as before.
         var inFlight = _activeSearches.Values
             .Concat(_pendingQueue)
             .FirstOrDefault(q => q.EventId == eventId
                 && string.Equals(q.Part, part, StringComparison.OrdinalIgnoreCase)
-                && (q.Status == SearchQueueStatus.Queued || q.Status == SearchQueueStatus.Searching));
+                && (q.Status == SearchQueueStatus.Queued || q.Status == SearchQueueStatus.Searching)
+                && (!isManualSearch || q.IsManualSearch || q.Status == SearchQueueStatus.Queued));
         if (inFlight != null)
         {
+            if (isManualSearch && inFlight.Status == SearchQueueStatus.Queued)
+                inFlight.IsManualSearch = true;
             _logger.LogInformation(
                 "[SEARCH QUEUE] Search already in flight for '{Title}'{Part}, joining it instead of queueing another",
                 eventTitle, part != null ? $" ({part})" : "");

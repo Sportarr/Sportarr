@@ -362,9 +362,11 @@ public class DvrRecordingService
     }
 
     /// <summary>
-    /// Schedule a new recording
+    /// Schedule a new recording. Returns null when an automatic request
+    /// was refused by the league's acquisition windows; a manual request
+    /// is never refused here.
     /// </summary>
-    public async Task<DvrRecording> ScheduleRecordingAsync(ScheduleDvrRecordingRequest request)
+    public async Task<DvrRecording?> ScheduleRecordingAsync(ScheduleDvrRecordingRequest request)
     {
         // All scheduling math compares against DateTime.UtcNow, so pin
         // the incoming times to UTC. JSON datetimes without an offset
@@ -422,6 +424,28 @@ public class DvrRecordingService
             if (evt == null)
             {
                 throw new ArgumentException($"Event {request.EventId} not found");
+            }
+
+            // Per-league automatic acquisition windows (issue #281). An
+            // automatic request for an event outside the league's window
+            // creates no row, so no scheduler pass has to clean it up, and
+            // the refusal is a Debug line rather than an error on every
+            // pass. A manual request is the user's own action and is never
+            // refused; a legacy row of unknown origin stays manual-
+            // compatible because IsAutomatic defaults to false.
+            if (request.IsAutomatic)
+            {
+                var policyLeague = evt.LeagueId.HasValue
+                    ? await _db.Leagues.AsNoTracking().FirstOrDefaultAsync(l => l.Id == evt.LeagueId.Value)
+                    : null;
+                var policyRefusal = AutomaticAcquisitionPolicy.RefusalReason(
+                    policyLeague, evt.EventDate, evt.HasFile, DateTime.UtcNow);
+                if (policyRefusal != null)
+                {
+                    _logger.LogDebug("[DVR] Refused automatic recording for event {EventId}: {Reason}",
+                        request.EventId, policyRefusal);
+                    return null;
+                }
             }
 
             // A manual schedule replaces the event's own Scheduled rows.
@@ -488,6 +512,12 @@ public class DvrRecordingService
             Status = DvrRecordingStatus.Scheduled,
             Quality = qualityName, // Set quality based on channel's detected quality
             Method = request.Method,
+            // The schedule form is where the user picks the times. Pin a
+            // manual booking so league sync and the guide never move it.
+            TimesPinned = request.IsManual,
+            // Origin of the schedule, carried into fallback rotations so a
+            // late start or catchup can still apply the acquisition windows.
+            IsAutomatic = request.IsAutomatic,
             Created = DateTime.UtcNow
         };
 
@@ -548,12 +578,20 @@ public class DvrRecordingService
 
         if (request.ChannelId != recording.ChannelId) recording.ChannelPinned = true;
         recording.ChannelId = request.ChannelId;
-        recording.ScheduledStart = request.ScheduledStart;
+        // The same instant written in another zone is not an edit. Compare
+        // normalised times, the way DvrAssignmentService does.
+        var start = NormalizeToUtc(request.ScheduledStart);
+        var end = NormalizeToUtc(request.ScheduledEnd);
+        if (start != recording.ScheduledStart || end != recording.ScheduledEnd)
+        {
+            recording.TimesPinned = true;
+        }
+        recording.ScheduledStart = start;
         // A new end that the user sets is the new plan. The extension budget
         // then starts again from it. The same end keeps the budget.
-        if (request.ScheduledEnd != recording.ScheduledEnd)
+        if (end != recording.ScheduledEnd)
         {
-            recording.ScheduledEnd = request.ScheduledEnd;
+            recording.ScheduledEnd = end;
             recording.OriginalScheduledEnd = null;
         }
         recording.PrePadding = request.PrePadding;
@@ -644,9 +682,11 @@ public class DvrRecordingService
     // ============================================================================
 
     /// <summary>
-    /// Start a recording immediately
+    /// Start a recording immediately. <paramref name="manualStart"/> marks
+    /// the user's own start: it bypasses the late-start acquisition check.
+    /// The scheduler and fallback rotations leave it false.
     /// </summary>
-    public async Task<RecordingResult> StartRecordingAsync(int recordingId)
+    public async Task<RecordingResult> StartRecordingAsync(int recordingId, bool manualStart = false)
     {
         if (!_startsInFlight.TryAdd(recordingId, 0))
         {
@@ -656,7 +696,7 @@ public class DvrRecordingService
 
         try
         {
-            return await StartRecordingCoreAsync(recordingId);
+            return await StartRecordingCoreAsync(recordingId, manualStart);
         }
         finally
         {
@@ -664,7 +704,7 @@ public class DvrRecordingService
         }
     }
 
-    private async Task<RecordingResult> StartRecordingCoreAsync(int recordingId)
+    private async Task<RecordingResult> StartRecordingCoreAsync(int recordingId, bool manualStart)
     {
         var recording = await _db.DvrRecordings
             .Include(r => r.Channel)
@@ -681,6 +721,27 @@ public class DvrRecordingService
         if (recording.Status == DvrRecordingStatus.Recording)
         {
             return new RecordingResult { Success = false, Error = "Recording already in progress" };
+        }
+
+        // Late-start check (issue #281): an automatic row whose event left
+        // the league's acquisition window between scheduling and start time
+        // is cancelled once, with the reason. The row leaves the Scheduled
+        // state, so no later pass meets it again. A manual start, and any
+        // row of unknown origin (IsAutomatic false), always starts.
+        if (!manualStart && recording.IsAutomatic && recording.Event is { } startedEvent)
+        {
+            var startRefusal = AutomaticAcquisitionPolicy.RefusalReason(
+                startedEvent.League, startedEvent.EventDate, startedEvent.HasFile, DateTime.UtcNow);
+            if (startRefusal != null)
+            {
+                recording.Status = DvrRecordingStatus.Cancelled;
+                recording.ErrorMessage = startRefusal;
+                recording.LastUpdated = DateTime.UtcNow;
+                await _db.SaveChangesAsync();
+                _logger.LogInformation("[DVR] Cancelled automatic recording {Id} at its start time: {Reason}",
+                    recordingId, startRefusal);
+                return new RecordingResult { Success = false, Error = startRefusal };
+            }
         }
 
         // A capture that already exists must not be written over. The output
@@ -957,6 +1018,10 @@ public class DvrRecordingService
             FallbackChannelIds = remainingBackups.Count > 0 ? JsonSerializer.Serialize(remainingBackups) : null,
             AutoRetryCount = failed.AutoRetryCount + 1,
             ChannelPinned = failed.ChannelPinned,
+            TimesPinned = failed.TimesPinned,
+            // The rotation keeps the origin: an automatic row stays subject
+            // to the late-start acquisition check on the new channel.
+            IsAutomatic = failed.IsAutomatic,
             Created = DateTime.UtcNow,
         };
         _db.DvrRecordings.Add(rotated);
@@ -2145,6 +2210,11 @@ public class DvrRecordingService
             var total = extension.Used;
             var droppedFinish = _finishRequests.TryRemove(id, out _);
 
+            // A hand extend is the user's new plan. Background time writers
+            // keep it, so the row is pinned.
+            recording.TimesPinned = true;
+            await _db.SaveChangesAsync(cancellationToken);
+
             _logger.LogInformation(
                 "[DVR] Extend request from {Caller}: recording {Id} ({Status}) end moved from {OldEnd:o} to {NewEnd:o} " +
                 "(+{Applied}m of {Requested}m asked, {Total}m/{Cap}m used){Dropped}",
@@ -2206,7 +2276,8 @@ public class DvrRecordingService
             }
 
             // The recording has not started. Its padding still applies when it runs.
-            var newEnd = finishAt < NormalizeToUtc(recording.ScheduledEnd) ? finishAt : NormalizeToUtc(recording.ScheduledEnd);
+            var currentEnd = NormalizeToUtc(recording.ScheduledEnd);
+            var newEnd = finishAt < currentEnd ? finishAt : currentEnd;
             if (newEnd <= NormalizeToUtc(recording.ScheduledStart) ||
                 (recording.Method == DvrRecordingMethod.Live && newEnd.AddMinutes(recording.PostPadding) <= now))
             {
@@ -2214,7 +2285,11 @@ public class DvrRecordingService
                     "The recording has not started, and this end leaves nothing to record. Cancel it instead.");
             }
 
+            // A finish that moves the end is the user's new plan. A finish
+            // that changes nothing must not freeze the window.
+            var endChanged = newEnd != currentEnd;
             recording.ScheduledEnd = newEnd;
+            if (endChanged) recording.TimesPinned = true;
             recording.LastUpdated = now;
             await _db.SaveChangesAsync(cancellationToken);
             _logger.LogInformation(
@@ -2312,7 +2387,8 @@ public class DvrRecordingService
             PostPadding = 30  // Extra padding for sports events
         });
 
-        recordings.Add(recording);
+        if (recording != null)
+            recordings.Add(recording);
 
         return recordings;
     }

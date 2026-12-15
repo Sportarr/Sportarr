@@ -865,6 +865,22 @@ public class DvrRecording
     /// re-resolve then leaves the recording alone. Failover rotation ignores it.
     /// </summary>
     public bool ChannelPinned { get; set; }
+
+    /// <summary>
+    /// True when an automatic scheduler (the event DVR path or the EPG
+    /// auto-scheduler) created this row. The per-league automatic acquisition
+    /// windows may refuse an automatic row, at scheduling time and again at a
+    /// late start or catchup, by cancelling it once with the reason. Manual
+    /// schedules and legacy rows carry false, because their origin cannot be
+    /// recovered, and are never refused after the fact.
+    /// </summary>
+    public bool IsAutomatic { get; set; }
+
+    /// <summary>
+    /// True once the user set the recording times by hand. Background time
+    /// writers never overwrite them.
+    /// </summary>
+    public bool TimesPinned { get; set; }
 }
 
 /// <summary>
@@ -1364,4 +1380,12 @@ public class ScheduleDvrRecordingRequest
     /// Manual schedules replace the event's own Scheduled rows and skip them in the conflict check.
     /// </summary>
     public bool IsManual { get; set; }
+
+    /// <summary>
+    /// True when an automatic scheduler asks for this recording. An automatic
+    /// request for an event outside the league's acquisition window creates no
+    /// row; the flag lands on DvrRecording.IsAutomatic and is carried into
+    /// fallback rotations. Manual requests leave it false.
+    /// </summary>
+    public bool IsAutomatic { get; set; }
 }
