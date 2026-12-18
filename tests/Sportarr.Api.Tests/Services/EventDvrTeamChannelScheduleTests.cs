@@ -334,6 +334,21 @@ public class EventDvrTeamChannelScheduleTests : IAsyncLifetime
         primary.PostPadding.Should().Be(15);
     }
 
+    // A failure from before the event moved to another day does not
+    // overlap the new window, so the re-book keeps the computed one.
+    [Fact]
+    public async Task ReBookIgnoresAFailedRecordingThatDoesNotOverlapTheEvent()
+    {
+        await SeedFailedRecordingAsync(1, _eventStart.AddDays(-7), _eventStart.AddDays(-7).AddHours(5), pre: 60, post: 60);
+
+        var (primary, _, _) = await ScheduleAsync();
+
+        primary.ScheduledStart.Should().Be(_eventStart);
+        primary.ScheduledEnd.Should().Be(_eventStart.AddHours(EpgSchedulingService.DefaultDurationHours),
+            "the failed row is a week before the event, so it widens nothing");
+        primary.PostPadding.Should().Be(15);
+    }
+
     [Fact]
     public void WidenToFailedWindowsNeverNarrowsAndIgnoresNonOverlappingFailures()
     {

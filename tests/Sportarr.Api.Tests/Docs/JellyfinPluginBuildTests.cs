@@ -1,3 +1,4 @@
+using System.Text.Json;
 using FluentAssertions;
 
 namespace Sportarr.Api.Tests.Docs;
@@ -112,6 +113,32 @@ public class JellyfinPluginBuildTests
         var nextSection = readme.IndexOf("\n### ", troubleshooting + 1, StringComparison.Ordinal);
         var section = readme[troubleshooting..(nextSection > -1 ? nextSection : readme.Length)];
         section.Should().Contain("sportarr-jellyfin12-plugin", "the troubleshooting section names the Jellyfin 12 zip");
+    }
+
+    [Fact]
+    public void Release_workflow_writes_the_plugins_real_guid_into_the_manifest()
+    {
+        var workflow = File.ReadAllText(Path.Combine(FindRepoRoot(), ".github", "workflows", "release.yml"));
+
+        workflow.Should().Contain("'guid': 'aeb8dfd3-eb78-4785-9b14-34bfd2dfc4dd'",
+            "the manifest step writes the GUID the plugin itself uses");
+        workflow.Should().NotContain("a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+            "the placeholder GUID must not reappear on any release");
+    }
+
+    [Fact]
+    public void Jellyfin_manifest_guid_matches_the_plugin_meta_json_and_plugin_id()
+    {
+        var root = FindRepoRoot();
+        var manifest = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "agents", "jellyfin", "manifest.json")));
+        var meta = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "agents", "jellyfin", "Sportarr", "meta.json")));
+        var plugin = File.ReadAllText(Path.Combine(root, "agents", "jellyfin", "Sportarr", "SportarrPlugin.cs"));
+
+        var manifestGuid = manifest.RootElement[0].GetProperty("guid").GetString();
+        var metaGuid = meta.RootElement.GetProperty("guid").GetString();
+
+        manifestGuid.Should().Be(metaGuid, "Jellyfin matches the repository manifest GUID against the installed plugin");
+        plugin.Should().Contain($"new Guid(\"{metaGuid}\")", "the plugin identifies itself with the same GUID");
     }
 
     private static string FindRepoRoot()

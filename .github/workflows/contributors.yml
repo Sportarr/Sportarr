@@ -4,7 +4,8 @@ name: Update Contributors
 # the list stays current without hand edits. Listed: everyone whose pull
 # request landed - either merged through GitHub (merged_at set) or applied to
 # dev/main by hand and tagged with the "merged-manually" label, which is how
-# most historical PRs went in. Sourced from the PR history rather than commit
+# most historical PRs went in - plus everyone credited on a published security
+# advisory. Sourced from the PR history rather than commit
 # authorship because releases squash dev into main under the release identity,
 # so contributor commits don't survive on the default branch. Bots and the
 # release account are excluded. Runs weekly and on demand only - not on push -
@@ -46,6 +47,12 @@ jobs:
             [ "$count" -lt 100 ] && break
             page=$((page + 1))
           done
+
+          # People who accept a credit on a published security advisory are listed too.
+          # A failed fetch leaves the PR list as it is.
+          curl -sf -H "Authorization: token $GH_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/security-advisories?state=published&per_page=100" \
+            > /tmp/advisories.json || echo '[]' > /tmp/advisories.json
 
           python3 - <<'EOF'
           import json
@@ -92,6 +99,25 @@ jobs:
                   login, {"login": login, "avatar_url": user["avatar_url"], "count": 0}
               )
               entry["count"] += 1
+
+          with open("/tmp/advisories.json") as f:
+              advisories = json.load(f)
+          for advisory in advisories:
+              for credit in advisory.get("credits_detailed") or []:
+                  user = credit.get("user") or {}
+                  login = user.get("login")
+                  if (
+                      not login
+                      or credit.get("state") != "accepted"
+                      or user.get("type") == "Bot"
+                      or login.lower().endswith("[bot]")
+                      or login.lower() in EXCLUDED
+                  ):
+                      continue
+                  entry = by_login.setdefault(
+                      login, {"login": login, "avatar_url": user["avatar_url"], "count": 0}
+                  )
+                  entry["count"] += 1
 
           # Most merged PRs first; ties alphabetically for a stable grid.
           people = sorted(

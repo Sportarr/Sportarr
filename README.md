@@ -102,10 +102,10 @@ Everything lives on the wiki at **[wiki.sportarr.net](https://wiki.sportarr.net)
 
 ## Contributors
 
-Sportarr is made better by everyone who has contributed code. Thank you.
+Sportarr is made better by everyone who has contributed code or reported a security issue. Thank you.
 
 <!-- Regenerated automatically by .github/workflows/contributors.yml. Lists
-     code contributors (merged PRs) only; bots and the release account are
+     code contributors (merged PRs) and security advisory credits; bots and the release account are
      excluded. Do not hand-edit the block between the markers. -->
 <!-- readme: contributors,claude/-,Sportarr/- -start -->
 <table>

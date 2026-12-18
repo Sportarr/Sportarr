@@ -284,7 +284,7 @@ public class DynamicAuthenticationMiddleware
                path.StartsWith("/api/login") ||
                path.StartsWith("/api/logout") ||
                path.StartsWith("/api/auth/check") ||
-               path.StartsWith("/api/iptv/stream/") ||  // Stream proxy - media players make their own requests
+               IsPublicIptvStreamPath(path) ||
                IsPublicHlsAssetPath(path, method) ||
                path.StartsWith("/api/metadata/agents/") || // Read-only media-server agent metadata (Plex/Emby/Jellyfin send no api key)
                path.StartsWith("/api/metadata/match") ||   // Read-only single-event match for media agents
@@ -299,6 +299,22 @@ public class DynamicAuthenticationMiddleware
                // reached anonymously just by ending the final segment in ".png"/".css"/etc
                // (e.g. DELETE /api/system/backup/x.css), bypassing the auth gate entirely.
                (!path.StartsWith("/api/") && IsStaticAssetPath(path));
+    }
+
+    // Media players fetch the stream proxy and send no API key. Only the two
+    // proxy routes are public. A prefix match also opened the debug route,
+    // which returns the provider URL with its login in it.
+    private static bool IsPublicIptvStreamPath(string path)
+    {
+        if (!path.StartsWith("/api/iptv/stream/"))
+        {
+            return false;
+        }
+
+        var parts = path["/api/iptv/stream/".Length..]
+            .Split('/', StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length == 1
+            && (parts[0] == "url" || parts[0].All(char.IsAsciiDigit));
     }
 
     private static bool IsPublicHlsAssetPath(string path, string method)

@@ -1160,7 +1160,7 @@ app.MapGet("/api/iptv/stream/{channelId:int}/debug", async (
     {
         ["channelId"] = channelId,
         ["channelName"] = channel.Name,
-        ["streamUrl"] = channel.StreamUrl,
+        ["streamUrl"] = SecretRedactor.Url(channel.StreamUrl),
         ["userAgent"] = userAgent
     };
     HttpResponseMessage? headResponse = null;
@@ -1186,7 +1186,7 @@ app.MapGet("/api/iptv/stream/{channelId:int}/debug", async (
         }
         catch (Exception ex)
         {
-            headError = ex.Message;
+            headError = SecretRedactor.Message(ex.Message);
             stopwatch.Stop();
         }
 
@@ -1258,7 +1258,7 @@ app.MapGet("/api/iptv/stream/{channelId:int}/debug", async (
         }
         catch (Exception ex)
         {
-            getError = ex.Message;
+            getError = SecretRedactor.Message(ex.Message);
             stopwatch.Stop();
         }
 
@@ -1359,7 +1359,7 @@ app.MapGet("/api/iptv/stream/{channelId:int}/debug", async (
     catch (Exception ex)
     {
         logger.LogError(ex, "[StreamDebug] Error debugging stream for channel {ChannelId}", channelId);
-        debugInfo["error"] = ex.Message;
+        debugInfo["error"] = SecretRedactor.Message(ex.Message);
         return Results.Ok(debugInfo);
     }
     finally
