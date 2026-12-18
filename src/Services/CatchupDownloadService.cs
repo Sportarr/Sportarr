@@ -677,19 +677,24 @@ public class CatchupDownloadService : BackgroundService, IManualPassService
         var extension = Path.GetExtension(outputPath).TrimStart('.').ToLowerInvariant();
         var (muxer, extraArgs) = extension switch
         {
-            "mp4" => ("mp4", "-movflags +faststart"),
-            "mkv" => ("matroska", ""),
-            _ => ("mpegts", "")
+            "mp4" => ("mp4", new[] { "-movflags", "+faststart" }),
+            "mkv" => ("matroska", Array.Empty<string>()),
+            _ => ("mpegts", Array.Empty<string>())
         };
 
-        var args = $"-y -hide_banner -loglevel error -nostats " +
-                   $"-fflags +genpts " +
-                   $"-user_agent \"{userAgent}\" " +
-                   $"-i \"{url}\" " +
-                   $"-c copy " +
-                   $"-avoid_negative_ts make_zero " +
-                   (string.IsNullOrEmpty(extraArgs) ? "" : extraArgs + " ") +
-                   $"-f {muxer} \"{partPath}\"";
+        // Pass each value as its own argument. A quote in a title, URL or
+        // user agent then cannot add extra ffmpeg options.
+        var args = new List<string>
+        {
+            "-y", "-hide_banner", "-loglevel", "error", "-nostats",
+            "-fflags", "+genpts",
+            "-user_agent", userAgent,
+            "-i", url,
+            "-c", "copy",
+            "-avoid_negative_ts", "make_zero"
+        };
+        args.AddRange(extraArgs);
+        args.AddRange(new[] { "-f", muxer, partPath });
 
         // An archive download normally runs much faster than realtime,
         // but a throttled provider can drip-feed at ~1x. Give it the
@@ -701,11 +706,11 @@ public class CatchupDownloadService : BackgroundService, IManualPassService
             var psi = new ProcessStartInfo
             {
                 FileName = ffmpegPath,
-                Arguments = args,
                 UseShellExecute = false,
                 RedirectStandardError = true,
                 CreateNoWindow = true
             };
+            foreach (var a in args) psi.ArgumentList.Add(a);
 
             using var process = Process.Start(psi);
             if (process == null)

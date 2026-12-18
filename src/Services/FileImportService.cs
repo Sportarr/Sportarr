@@ -2410,7 +2410,8 @@ public class FileImportService : IFileImportService
             StartInfo = new System.Diagnostics.ProcessStartInfo
             {
                 FileName = "ln",
-                Arguments = $"\"{source}\" \"{destination}\"",
+                // "--" ends option parsing. A name that starts with a dash stays a path.
+                ArgumentList = { "--", source, destination },
                 UseShellExecute = false,
                 RedirectStandardError = true
             }
@@ -2496,7 +2497,7 @@ public class FileImportService : IFileImportService
                 StartInfo = new System.Diagnostics.ProcessStartInfo
                 {
                     FileName = "chmod",
-                    Arguments = $"{settings.FileChmod} \"{path}\"",
+                    ArgumentList = { "--", settings.FileChmod.Trim(), path },
                     UseShellExecute = false
                 }
             };
@@ -2515,7 +2516,7 @@ public class FileImportService : IFileImportService
                 StartInfo = new System.Diagnostics.ProcessStartInfo
                 {
                     FileName = "chown",
-                    Arguments = $"{chown} \"{path}\"",
+                    ArgumentList = { "--", chown.Trim(), path },
                     UseShellExecute = false
                 }
             };

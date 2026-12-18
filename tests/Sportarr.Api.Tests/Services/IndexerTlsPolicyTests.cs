@@ -38,6 +38,18 @@ public sealed class IndexerTlsPolicyTests
         Assert.Throws<InvalidOperationException>(() => IndexerTlsPolicy.ClientName(MakeIndexer(url, true)));
     }
 
+    [Theory]
+    [InlineData("https://localhost/download/1", true, true)]
+    [InlineData("https://192.168.1.20/download/1", true, true)]
+    [InlineData("https://8.8.8.8/download/1", true, false)]
+    [InlineData("http://localhost/download/1", true, false)]
+    [InlineData("https://localhost/download/1", false, false)]
+    [InlineData("https://name.invalid/download/1", true, false)]
+    public async Task ALinkSkipsValidationOnlyForAPrivateHttpsHost(string url, bool requested, bool expected)
+    {
+        Assert.Equal(expected, await IndexerTlsPolicy.AllowsSkippingValidationAsync(requested, new Uri(url), CancellationToken.None));
+    }
+
     [Fact]
     public void DefaultStillValidatesAnyCertificate()
     {

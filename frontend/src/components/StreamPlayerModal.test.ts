@@ -6,6 +6,10 @@ import {
   getHlsPlaybackConfig,
   getAutomaticPlaybackRecovery,
   isPlaybackGenerationCurrent,
+  isExpiredProxyTokenError,
+  allowProxyTokenReload,
+  MAX_PROXY_TOKEN_RELOADS,
+  PROXY_TOKEN_RELOAD_WINDOW_MS,
 } from './streamPlaybackConfig';
 
 describe('buildAbsoluteStreamUrl', () => {
@@ -92,5 +96,32 @@ describe('detectStreamType', () => {
     expect(getAutomaticPlaybackRecovery('proxy', 1)).toBeNull();
     expect(getAutomaticPlaybackRecovery('ffmpeg', 0)).toBeNull();
     expect(getAutomaticPlaybackRecovery('direct', 0)).toBeNull();
+  });
+});
+
+describe('isExpiredProxyTokenError', () => {
+  const tokenUrl = 'http://host:1867/api/iptv/stream/url?t=abc&channelId=4';
+
+  it('matches a fatal 404 for a proxy token URL', () => {
+    expect(isExpiredProxyTokenError({ fatal: true, response: { code: 404 }, url: tokenUrl })).toBe(true);
+    expect(isExpiredProxyTokenError({ fatal: true, response: { code: 404 }, frag: { url: tokenUrl } })).toBe(true);
+    expect(isExpiredProxyTokenError({ fatal: true, response: { code: 404 }, context: { url: tokenUrl } })).toBe(true);
+  });
+
+  it('ignores other errors', () => {
+    expect(isExpiredProxyTokenError({ fatal: false, response: { code: 404 }, url: tokenUrl })).toBe(false);
+    expect(isExpiredProxyTokenError({ fatal: true, response: { code: 502 }, url: tokenUrl })).toBe(false);
+    expect(isExpiredProxyTokenError({ fatal: true, response: { code: 404 }, url: 'http://host/api/iptv/stream/4' })).toBe(false);
+  });
+});
+
+describe('allowProxyTokenReload', () => {
+  it('allows a few reloads per minute', () => {
+    const history: number[] = [];
+    for (let i = 0; i < MAX_PROXY_TOKEN_RELOADS; i += 1) {
+      expect(allowProxyTokenReload(history, 1_000 + i)).toBe(true);
+    }
+    expect(allowProxyTokenReload(history, 2_000)).toBe(false);
+    expect(allowProxyTokenReload(history, 1_000 + PROXY_TOKEN_RELOAD_WINDOW_MS)).toBe(true);
   });
 });

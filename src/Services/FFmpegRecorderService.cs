@@ -76,6 +76,17 @@ public class FFmpegRecorderService
                 };
             }
 
+            var quoteProblem = FindQuoteProblem(streamUrl, outputPath);
+            if (quoteProblem != null)
+            {
+                _logger.LogWarning("[DVR] Cannot start recording {RecordingId}: {Error}", recordingId, quoteProblem);
+                return new RecordingResult
+                {
+                    Success = false,
+                    Error = quoteProblem
+                };
+            }
+
             // Refuse a second concurrent recorder for the same recording.
             // Without this, a manual start racing the scheduler tick spawns
             // two ffmpeg processes writing the SAME output file: the second
@@ -817,6 +828,36 @@ public class FFmpegRecorderService
             ? new[] { "-movflags", "+faststart" }
             : Array.Empty<string>();
 
+    /// <summary>
+    /// Gives a clear error when a value cannot go into a quoted ffmpeg
+    /// argument, so the recording fails with a message the user can act on.
+    /// </summary>
+    internal static string? FindQuoteProblem(string streamUrl, string outputPath)
+    {
+        if (outputPath.Contains('"'))
+            return "The recording path contains a double quote (\"), which ffmpeg cannot accept. Remove it from the DVR folder or file name.";
+        if (streamUrl.Contains('"'))
+            return "The channel stream URL contains a double quote (\"), which ffmpeg cannot accept. Fix the URL in the channel source.";
+        return null;
+    }
+
+    /// <summary>
+    /// Wrap a path or URL in quotes for an ffmpeg argument string.
+    /// A quote in the value could end the quoted text and add extra
+    /// options, so the method refuses it. A trailing backslash could
+    /// escape the closing quote, so the method doubles it.
+    /// </summary>
+    internal static string QuoteArgument(string value)
+    {
+        if (value.Contains('"'))
+        {
+            throw new ArgumentException("Value contains a double quote and cannot be passed to ffmpeg", nameof(value));
+        }
+
+        var trailing = value.Length - value.TrimEnd('\\').Length;
+        return $"\"{value}{new string('\\', trailing)}\"";
+    }
+
     public string? GetFFmpegPath()
     {
         // The user-configured path wins over all auto-detection - the
@@ -1067,7 +1108,7 @@ public class FFmpegRecorderService
         AppendLiveInputArgs(args, extraInputArgs);
 
         // Input
-        args.Add($"-i \"{streamUrl}\"");
+        args.Add($"-i {QuoteArgument(streamUrl)}");
 
         // Video encoding based on config
         if (videoCodec == "copy")
@@ -1179,7 +1220,7 @@ public class FFmpegRecorderService
         }
 
         // Output file
-        args.Add($"\"{outputPath}\"");
+        args.Add(QuoteArgument(outputPath));
 
         return string.Join(" ", args);
     }
@@ -1320,7 +1361,7 @@ public class FFmpegRecorderService
         AppendLiveInputArgs(args, null);
 
         // Input
-        args.Add($"-i \"{streamUrl}\"");
+        args.Add($"-i {QuoteArgument(streamUrl)}");
 
         // Output encoding based on profile
         if (profile == null || profile.Preset == DvrQualityPreset.Copy)
@@ -1355,7 +1396,7 @@ public class FFmpegRecorderService
         }
 
         // Output file
-        args.Add($"\"{outputPath}\"");
+        args.Add(QuoteArgument(outputPath));
 
         return string.Join(" ", args);
     }
@@ -1929,17 +1970,16 @@ public class FFmpegRecorderService
         try
         {
             // Use FFprobe with JSON output for easy parsing
-            var arguments = $"-v quiet -print_format json -show_format -show_streams \"{filePath}\"";
-
             var processInfo = new ProcessStartInfo
             {
                 FileName = ffprobePath,
-                Arguments = arguments,
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 CreateNoWindow = true
             };
+            foreach (var a in new[] { "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", filePath })
+                processInfo.ArgumentList.Add(a);
 
             using var process = Process.Start(processInfo);
             if (process == null)

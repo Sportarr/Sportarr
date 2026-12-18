@@ -167,3 +167,36 @@ export function buildAbsoluteStreamUrl(path: string, urlBase: string, origin: st
   const normalizedPath = path.startsWith('/') ? path : `/${path}`;
   return `${origin}${urlBase}${normalizedPath}`;
 }
+
+export interface HlsLoadErrorInfo {
+  fatal?: boolean;
+  response?: { code?: number };
+  url?: string;
+  context?: { url?: string } | null;
+  frag?: { url?: string } | null;
+}
+
+const PROXY_TOKEN_PATH = '/api/iptv/stream/url?t=';
+
+// The server forgets a playlist token after some idle time and answers 404.
+// A retry of the same token URL cannot work, so the player must load the
+// channel playlist again to get new tokens.
+export function isExpiredProxyTokenError(data: HlsLoadErrorInfo): boolean {
+  if (!data.fatal || data.response?.code !== 404) return false;
+  const url = data.url || data.context?.url || data.frag?.url || '';
+  return url.includes(PROXY_TOKEN_PATH);
+}
+
+export const MAX_PROXY_TOKEN_RELOADS = 3;
+export const PROXY_TOKEN_RELOAD_WINDOW_MS = 60_000;
+
+// Records a reload and returns false when the window is already full.
+// The limit stops a loop when the channel playlist itself keeps failing.
+export function allowProxyTokenReload(history: number[], now: number): boolean {
+  while (history.length > 0 && now - history[0] >= PROXY_TOKEN_RELOAD_WINDOW_MS) {
+    history.shift();
+  }
+  if (history.length >= MAX_PROXY_TOKEN_RELOADS) return false;
+  history.push(now);
+  return true;
+}

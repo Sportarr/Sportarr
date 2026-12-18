@@ -46,9 +46,9 @@ public sealed class CertificateValidationPolicyTests
 
     [Theory]
     [InlineData("DownloadClient", "DisabledForLocalAddresses")]
-    [InlineData("MetadataImageClient", "DisabledForLocalAddresses")]
+    [InlineData("EpgClient", "DisabledForLocalAddresses")]
     [InlineData("DownloadClient", "Enabled")]
-    [InlineData("MetadataImageClient", "Enabled")]
+    [InlineData("EpgClient", "Enabled")]
     public async Task ExistingHttpClientsUseLocalCertificateMode(string clientName, string mode)
     {
         var dataPath = Path.Combine(Path.GetTempPath(), "sportarr-cert-policy-" + Guid.NewGuid().ToString("N"));
@@ -92,6 +92,41 @@ public sealed class CertificateValidationPolicyTests
 
             Assert.Equal(HttpStatusCode.OK, result.StatusCode);
             await server.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            listener.Stop();
+            Directory.Delete(dataPath, recursive: true);
+        }
+    }
+
+    // Metadata image URLs come from remote data. The client must refuse a
+    // local address, so the certificate mode never applies to it.
+    [Fact]
+    public async Task MetadataImageClientRefusesALocalAddress()
+    {
+        var dataPath = Path.Combine(Path.GetTempPath(), "sportarr-cert-policy-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dataPath);
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try
+        {
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var services = new ServiceCollection();
+            services.AddLogging();
+            services.AddSingleton<IConfiguration>(new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?> { ["Sportarr:DataPath"] = dataPath })
+                .Build());
+            services.AddSingleton<ConfigService>();
+            services.AddSportarrHttpClients();
+            using var provider = services.BuildServiceProvider();
+            using var client = provider.GetRequiredService<IHttpClientFactory>().CreateClient("MetadataImageClient");
+
+            var error = await Assert.ThrowsAsync<HttpRequestException>(
+                () => client.GetAsync($"http://127.0.0.1:{port}/poster.jpg"));
+
+            Assert.IsType<Sportarr.Api.Helpers.SsrfRefusedException>(error.InnerException);
+            Assert.False(listener.Pending());
         }
         finally
         {

@@ -30,6 +30,11 @@ public static class ServiceCollectionExtensions
     /// </summary>
     public const string PublicProbeCorsPolicy = "PublicProbe";
 
+    internal static string LoginRateLimitPartitionKey(Microsoft.AspNetCore.Http.HttpContext context)
+    {
+        return ConnectionPeer.GetRateLimitAddress(context)?.ToString() ?? "unknown";
+    }
+
     public static IServiceCollection AddSportarrHttpClients(this IServiceCollection services)
     {
         services.AddSingleton<IHttpMessageHandlerBuilderFilter, CertificateValidationFilter>();
@@ -97,7 +102,12 @@ public static class ServiceCollectionExtensions
 
         // League/event poster and fanart downloads for the local Kodi NFO writer.
         services.AddHttpClient("MetadataImageClient")
-            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler())
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+            {
+                // The image URLs come from remote metadata. Each connection,
+                // redirect hops too, must go to a public address.
+                ConnectCallback = ConnectMetadataImageAsync
+            })
             .ConfigureHttpClient(client =>
             {
                 client.Timeout = TimeSpan.FromSeconds(30);
@@ -143,7 +153,7 @@ public static class ServiceCollectionExtensions
                 PooledConnectionLifetime = TimeSpan.FromMinutes(2),
                 AllowAutoRedirect = false,
             })
-            .ConfigureHttpClient(client => client.Timeout = TimeSpan.FromSeconds(60));
+            .ConfigureHttpClient(ConfigureTorrentResolverClient);
 
         services.AddHttpClient("TorrentResolverSkipSsl")
             .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
@@ -155,7 +165,7 @@ public static class ServiceCollectionExtensions
                     RemoteCertificateValidationCallback = (sender, cert, chain, errors) => true
                 }
             })
-            .ConfigureHttpClient(client => client.Timeout = TimeSpan.FromSeconds(60));
+            .ConfigureHttpClient(ConfigureTorrentResolverClient);
 
         // Downloads a release package for the built-in update. A package is
         // large, so the timeout is long.
@@ -407,12 +417,14 @@ public static class ServiceCollectionExtensions
 
         // Throttle login attempts per client IP to blunt online password guessing.
         // The login endpoint opts in via .RequireRateLimiting("login").
+        // The key is the forwarded client only when the TCP peer is private.
+        // A public caller sets X-Forwarded-For itself and could get a new budget.
         services.AddRateLimiter(options =>
         {
             options.RejectionStatusCode = 429;
             options.AddPolicy("login", httpContext =>
                 System.Threading.RateLimiting.RateLimitPartition.GetFixedWindowLimiter(
-                    partitionKey: httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                    partitionKey: LoginRateLimitPartitionKey(httpContext),
                     factory: _ => new System.Threading.RateLimiting.FixedWindowRateLimiterOptions
                     {
                         PermitLimit = 10,
@@ -527,6 +539,8 @@ public static class ServiceCollectionExtensions
         // Viewer-stream counting for per-source MaxStreams enforcement on
         // the proxy/HDHomeRun path.
         services.AddSingleton<StreamSessionTracker>();
+        // Opaque tokens for the upstream URLs in proxied HLS playlists.
+        services.AddSingleton<HlsProxyTokenStore>();
         services.AddScoped<DvrRecordingService>();
         services.AddScoped<DvrAssignmentService>();
         services.AddSingleton<DvrEarlyFinishGuard>();
@@ -730,35 +744,23 @@ public static class ServiceCollectionExtensions
     {
         services.AddCors(options =>
         {
-            options.AddDefaultPolicy(policy =>
+            // Production has no default policy. The UI is served from the
+            // same origin, and the dev server reaches the API through its
+            // proxy, so no other origin needs credentialed access.
+            if (environment.IsDevelopment())
             {
-                if (environment.IsDevelopment())
-                {
+                options.AddDefaultPolicy(policy =>
                     policy.AllowAnyOrigin()
                           .AllowAnyMethod()
-                          .AllowAnyHeader();
-                }
-                else
-                {
-                    policy.WithOrigins(
-                            "http://localhost:5000",
-                            "http://localhost:5001",
-                            "https://localhost:5000",
-                            "https://localhost:5001",
-                            "http://127.0.0.1:5000",
-                            "http://127.0.0.1:5001")
-                          .AllowAnyMethod()
-                          .AllowAnyHeader()
-                          .AllowCredentials();
-                }
-            });
+                          .AllowAnyHeader());
+            }
 
             // Permissive policy for the few public, unauthenticated endpoints
             // that media-server plugin config pages probe cross-origin from the
             // browser — e.g. the Jellyfin/Emby/Plex "Test Connection" button
             // fetching /api/health from the media server's own web UI, which is
-            // a different origin/port than the Sportarr instance. The default
-            // policy only allows the local dev UI origins, so that fetch was
+            // a different origin/port than the Sportarr instance. Production
+            // has no default policy for other origins, so that fetch was
             // blocked by CORS even though the configured URL was reachable (the
             // plugin itself works, since it calls server-to-server with no CORS).
             // No credentials, and applied only to specific endpoints via
@@ -770,6 +772,49 @@ public static class ServiceCollectionExtensions
         });
 
         return services;
+    }
+
+    // The person who runs the server sets HTTP_PROXY or HTTPS_PROXY, so the
+    // proxy can be on a private network. Through a proxy, the connection goes
+    // to the proxy only. The guard cannot see the image host, and the proxy
+    // decides where it connects.
+    private static ValueTask<Stream> ConnectMetadataImageAsync(SocketsHttpConnectionContext context, CancellationToken ct) =>
+        IsProxyEndpoint(HttpClient.DefaultProxy, context.InitialRequestMessage.RequestUri, context.DnsEndPoint)
+            ? ConnectDirectAsync(context.DnsEndPoint, ct)
+            : Sportarr.Api.Helpers.SsrfGuard.ConnectValidatedAsync(context.DnsEndPoint, ct);
+
+    internal static bool IsProxyEndpoint(System.Net.IWebProxy? proxy, Uri? target, System.Net.DnsEndPoint endpoint)
+    {
+        if (proxy == null || target == null || proxy.IsBypassed(target))
+            return false;
+
+        var proxyUri = proxy.GetProxy(target);
+        return proxyUri != null &&
+               proxyUri != target &&
+               string.Equals(proxyUri.Host.Trim('[', ']'), endpoint.Host.Trim('[', ']'), StringComparison.OrdinalIgnoreCase) &&
+               proxyUri.Port == endpoint.Port;
+    }
+
+    private static async ValueTask<Stream> ConnectDirectAsync(System.Net.DnsEndPoint endpoint, CancellationToken ct)
+    {
+        var socket = new System.Net.Sockets.Socket(System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp) { NoDelay = true };
+        try
+        {
+            await socket.ConnectAsync(endpoint, ct);
+            return new System.Net.Sockets.NetworkStream(socket, ownsSocket: true);
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
+    }
+
+    private static void ConfigureTorrentResolverClient(HttpClient client)
+    {
+        client.Timeout = TimeSpan.FromSeconds(60);
+        // A torrent file is small. This caps any read that buffers the body.
+        client.MaxResponseContentBufferSize = 20L * 1024 * 1024;
     }
 
     public static IServiceCollection AddSportarrSwagger(this IServiceCollection services)

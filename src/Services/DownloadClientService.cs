@@ -859,25 +859,26 @@ public class DownloadClientService : IDownloadClientService
             return AddDownloadResult.Failed("Could not derive a file name for the release", AddDownloadErrorType.Unknown);
 
         if (url.StartsWith("magnet:", StringComparison.OrdinalIgnoreCase))
-        {
-            if (isUsenet)
-                return AddDownloadResult.Failed("Magnet links are not supported by a usenet blackhole", AddDownloadErrorType.TorrentRejected);
-            if (!config.SaveMagnetFiles)
-                return AddDownloadResult.Failed("Release only offers a magnet link and Save Magnet Files is disabled for this client", AddDownloadErrorType.TorrentRejected);
-
-            var magnetBytes = System.Text.Encoding.UTF8.GetBytes(url);
-            var magnetName = ResolveBlackholeName(config.BlackholeFolder, name, ".magnet", magnetBytes);
-            await WriteBlackholeFileAsync(
-                Path.Combine(config.BlackholeFolder, magnetName + ".magnet"), magnetBytes);
-            _logger.LogInformation("[Blackhole] Saved magnet file for '{Name}' to {Folder}", magnetName, config.BlackholeFolder);
-            return AddDownloadResult.Succeeded(magnetName);
-        }
+            return await SaveBlackholeMagnetAsync(config, name, url, isUsenet);
 
         byte[] bytes;
         try
         {
-            var http = CreateHttpClient(config.DisableSslCertificateValidation);
-            using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+                (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+                return AddDownloadResult.Failed($"Failed to download {label} file: the link is not an HTTP or HTTPS URL", AddDownloadErrorType.ConnectionFailed);
+
+            // The link is an indexer link. The torrent resolver follows its
+            // redirects by hand and applies the indexer TLS policy on each hop.
+            var fetch = await TorrentFileResolver.FetchFollowingRedirectsAsync(
+                uri, config.DisableSslCertificateValidation, _httpClientFactory, _logger,
+                isUsenet ? "application/x-nzb" : "application/x-bittorrent", CancellationToken.None);
+            if (fetch.MagnetLink != null)
+                return await SaveBlackholeMagnetAsync(config, name, fetch.MagnetLink, isUsenet);
+            if (fetch.Error != null)
+                return AddDownloadResult.Failed($"Failed to download {label} file: {fetch.Error}", AddDownloadErrorType.ConnectionFailed);
+
+            using var response = fetch.Response!;
             if (!response.IsSuccessStatusCode)
                 return AddDownloadResult.Failed($"Failed to download {label} file: HTTP {(int)response.StatusCode}", AddDownloadErrorType.ConnectionFailed);
             bytes = await BoundedHttpContent.ReadAsByteArrayAsync(
@@ -912,6 +913,21 @@ public class DownloadClientService : IDownloadClientService
         await WriteBlackholeFileAsync(path, bytes);
         _logger.LogInformation("[Blackhole] Saved {Label} file for '{Name}' to {Path}", label, finalName, path);
         return AddDownloadResult.Succeeded(finalName);
+    }
+
+    private async Task<AddDownloadResult> SaveBlackholeMagnetAsync(DownloadClient config, string name, string magnetLink, bool isUsenet)
+    {
+        if (isUsenet)
+            return AddDownloadResult.Failed("Magnet links are not supported by a usenet blackhole", AddDownloadErrorType.TorrentRejected);
+        if (!config.SaveMagnetFiles)
+            return AddDownloadResult.Failed("Release only offers a magnet link and Save Magnet Files is disabled for this client", AddDownloadErrorType.TorrentRejected);
+
+        var magnetBytes = System.Text.Encoding.UTF8.GetBytes(magnetLink);
+        var magnetName = ResolveBlackholeName(config.BlackholeFolder, name, ".magnet", magnetBytes);
+        await WriteBlackholeFileAsync(
+            Path.Combine(config.BlackholeFolder, magnetName + ".magnet"), magnetBytes);
+        _logger.LogInformation("[Blackhole] Saved magnet file for '{Name}' to {Folder}", magnetName, config.BlackholeFolder);
+        return AddDownloadResult.Succeeded(magnetName);
     }
 
     private DownloadClientStatus? GetBlackholeStatus(DownloadClient config, string downloadId)

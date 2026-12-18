@@ -3021,9 +3021,16 @@ public class DvrRecordingService
         return settings;
     }
 
-    private static string SanitizeFileName(string name)
+    // Linux allows quotes and backslashes in file names. ffmpeg gets the
+    // output path inside its argument text, so strip them here too.
+    private static readonly char[] RecordingInvalidFileChars = Path.GetInvalidFileNameChars()
+        .Concat(new[] { '"', '\\' })
+        .Distinct()
+        .ToArray();
+
+    internal static string SanitizeFileName(string name)
     {
-        var invalid = Path.GetInvalidFileNameChars();
+        var invalid = RecordingInvalidFileChars;
         return string.Join("_", name.Split(invalid, StringSplitOptions.RemoveEmptyEntries)).Trim();
     }
 

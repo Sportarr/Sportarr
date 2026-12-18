@@ -6,6 +6,7 @@ using System.Web;
 using System.Xml.Linq;
 using Microsoft.EntityFrameworkCore;
 using Sportarr.Api.Data;
+using Sportarr.Api.Helpers;
 using Sportarr.Api.Models;
 using Sportarr.Api.Services.Interfaces;
 
@@ -946,7 +947,7 @@ public class NotificationService : INotificationService
         var method = GetConfigString(config, "method", "POST").ToUpperInvariant();
         var httpMethod = method == "PUT" ? HttpMethod.Put : HttpMethod.Post;
 
-        _logger.LogInformation("[Webhook] Sending {Method} to {Url} (trigger: {Trigger})", method, webhook, trigger);
+        _logger.LogInformation("[Webhook] Sending {Method} to {Url} (trigger: {Trigger})", method, SecretRedactor.UrlOrigin(webhook), trigger);
 
         var payloadJson = JsonSerializer.Serialize(payload, WebhookJsonOptions);
         _logger.LogDebug("[Webhook] Payload: {Payload}", payloadJson);
@@ -1003,18 +1004,18 @@ public class NotificationService : INotificationService
                 return true;
             }
 
-            _logger.LogWarning("[Webhook] Failed: {StatusCode} {Reason} - URL: {Url}", (int)response.StatusCode, response.ReasonPhrase, webhook);
+            _logger.LogWarning("[Webhook] Failed: {StatusCode} {Reason} - URL: {Url}", (int)response.StatusCode, response.ReasonPhrase, SecretRedactor.UrlOrigin(webhook));
             _logger.LogWarning("[Webhook] Response body: {Body}", responseBody);
             return false;
         }
         catch (HttpRequestException ex)
         {
-            _logger.LogError(ex, "[Webhook] HTTP request failed for {Url}: {Message}", webhook, ex.Message);
+            _logger.LogError(ex, "[Webhook] HTTP request failed for {Url}: {Message}", SecretRedactor.UrlOrigin(webhook), ex.Message);
             return false;
         }
         catch (TaskCanceledException ex)
         {
-            _logger.LogError(ex, "[Webhook] Request timed out for {Url}", webhook);
+            _logger.LogError(ex, "[Webhook] Request timed out for {Url}", SecretRedactor.UrlOrigin(webhook));
             return false;
         }
     }

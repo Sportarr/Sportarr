@@ -7,6 +7,19 @@ import {
 } from '../api/supportConnection';
 import { BUTTON_PRIMARY, BUTTON_SECONDARY } from '../utils/designTokens';
 
+// The sign-in tab opens only on a Sportarr site. A changed server reply
+// must not send the tab to another address.
+function trustedApproveUrl(value: string): URL | null {
+  try {
+    const url = new URL(value);
+    const host = url.hostname.toLowerCase();
+    if (url.protocol !== 'https:') return null;
+    return host === 'sportarr.net' || host.endsWith('.sportarr.net') ? url : null;
+  } catch {
+    return null;
+  }
+}
+
 interface Props {
   onIdentityChange?: (identity: SupportIdentity | null) => void;
 }
@@ -69,7 +82,9 @@ export default function SupportConnection({ onIdentityChange }: Props) {
     try {
       const pairing = await startSupportPairing(provider);
       if (attempt.current !== currentAttempt) return;
-      const hubOrigin = new URL(pairing.approve_url).origin;
+      const approveUrl = trustedApproveUrl(pairing.approve_url);
+      if (!approveUrl) throw new Error('Could not start connection.');
+      const hubOrigin = approveUrl.origin;
       const handler = (event: MessageEvent) => {
         if (event.source !== popup || event.origin !== hubOrigin) return;
         if (event.data?.type !== 'sportarr-support-pairing-ready' || event.data.pairing_id !== pairing.pairing_id) return;
@@ -78,7 +93,7 @@ export default function SupportConnection({ onIdentityChange }: Props) {
       };
       messageHandler.current = handler;
       window.addEventListener('message', handler);
-      popup.location.href = pairing.approve_url;
+      popup.location.href = approveUrl.href;
       const parsedExpiry = Date.parse(pairing.expires_at);
       const maximumExpiry = Date.now() + 10 * 60 * 1000;
       const expiresAt = Number.isFinite(parsedExpiry) ? Math.min(parsedExpiry, maximumExpiry) : maximumExpiry;

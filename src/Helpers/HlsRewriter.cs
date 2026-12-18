@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using Sportarr.Api.Services;
 using System.Text.RegularExpressions;
 
 namespace Sportarr.Api.Helpers;
@@ -13,8 +14,11 @@ public static class HlsRewriter
     /// the session, and without the channel on those requests the viewer stops
     /// being counted against the source's stream cap while it is still
     /// watching.
+    ///
+    /// Each upstream URL goes into the token store, and the playlist gets
+    /// only the token. Segment URLs often hold the provider login.
     /// </summary>
-    public static string RewritePlaylist(string playlistContent, Uri baseUrl, ILogger? logger = null, int? channelId = null)
+    public static string RewritePlaylist(string playlistContent, Uri baseUrl, HlsProxyTokenStore tokens, ILogger? logger = null, int? channelId = null)
     {
         var lines = playlistContent.Split('\n');
         var rewrittenLines = new List<string>();
@@ -29,7 +33,7 @@ public static class HlsRewriter
                 // For #EXT-X-KEY and #EXT-X-MAP with URI, we need to rewrite those too
                 if (trimmedLine.Contains("URI=\""))
                 {
-                    var rewrittenTag = RewriteTagUri(trimmedLine, baseUrl, channelId);
+                    var rewrittenTag = RewriteTagUri(trimmedLine, baseUrl, tokens, channelId);
                     rewrittenLines.Add(rewrittenTag);
                 }
                 else
@@ -49,9 +53,9 @@ public static class HlsRewriter
                 continue;
             }
 
-            var proxiedUrl = BuildProxyUrl(absoluteUrl, channelId);
+            var proxiedUrl = BuildProxyUrl(absoluteUrl, tokens, channelId);
 
-            logger?.LogDebug("[HLS Rewrite] {Original} -> {Proxied}", trimmedLine.Substring(0, Math.Min(50, trimmedLine.Length)), proxiedUrl.Substring(0, Math.Min(80, proxiedUrl.Length)));
+            logger?.LogDebug("[HLS Rewrite] {Original} -> {Proxied}", SecretRedactor.Url(trimmedLine.Substring(0, Math.Min(50, trimmedLine.Length))), proxiedUrl);
 
             rewrittenLines.Add(proxiedUrl);
         }
@@ -80,14 +84,15 @@ public static class HlsRewriter
         return resolved.AbsoluteUri;
     }
 
-    private static string BuildProxyUrl(string absoluteUrl, int? channelId)
+    private static string BuildProxyUrl(string absoluteUrl, HlsProxyTokenStore tokens, int? channelId)
     {
-        var encodedUrl = Uri.EscapeDataString(absoluteUrl);
-        var proxiedUrl = $"/api/iptv/stream/url?url={encodedUrl}";
+        // A URL the store refuses gets an empty token. The proxy answers 400
+        // for it, and the player does not retry it as an expired token.
+        var proxiedUrl = $"/api/iptv/stream/url?t={tokens.GetOrCreateToken(absoluteUrl)}";
         return channelId.HasValue ? $"{proxiedUrl}&channelId={channelId.Value}" : proxiedUrl;
     }
 
-    public static string RewriteTagUri(string tagLine, Uri baseUrl, int? channelId = null)
+    public static string RewriteTagUri(string tagLine, Uri baseUrl, HlsProxyTokenStore tokens, int? channelId = null)
     {
         var uriMatch = Regex.Match(tagLine, @"URI=""([^""]+)""");
         if (!uriMatch.Success) return tagLine;
@@ -96,7 +101,7 @@ public static class HlsRewriter
         var absoluteUrl = Resolve(baseUrl, originalUri);
         if (absoluteUrl == null) return tagLine;
 
-        var proxiedUrl = BuildProxyUrl(absoluteUrl, channelId);
+        var proxiedUrl = BuildProxyUrl(absoluteUrl, tokens, channelId);
 
         return tagLine.Replace($"URI=\"{originalUri}\"", $"URI=\"{proxiedUrl}\"");
     }

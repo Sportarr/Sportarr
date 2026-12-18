@@ -24,7 +24,10 @@ import {
   getAutomaticPlaybackRecovery,
   getFfmpegStartPath,
   getHlsPlaybackConfig,
+  isExpiredProxyTokenError,
+  allowProxyTokenReload,
   isPlaybackGenerationCurrent,
+  type HlsLoadErrorInfo,
   type HlsPlaybackProfile,
   type PlaybackMode,
   type StreamType,
@@ -169,6 +172,8 @@ export default function StreamPlayerModal({
   const autoRetryCountRef = useRef(0);
   const automaticFallbackCountRef = useRef(0);
   const MAX_AUTO_RETRIES = 2;
+  // Times of recent reloads after an expired playlist token.
+  const proxyTokenReloadsRef = useRef<number[]>([]);
 
   // Reset state when modal opens or channel changes
   useEffect(() => {
@@ -184,6 +189,7 @@ export default function StreamPlayerModal({
       setIsLoading(true);
       autoRetryCountRef.current = 0;
       automaticFallbackCountRef.current = 0;
+      proxyTokenReloadsRef.current = [];
       ffmpegInitializingRef.current = false;
       setPlaybackMode('proxy');
       // Restore the user's last-used audio state from localStorage so
@@ -551,6 +557,23 @@ export default function StreamPlayerModal({
     return true;
   };
 
+  // A 404 for a playlist token means the server forgot it. Load the channel
+  // playlist again in a new player, which gives new tokens.
+  const reloadAfterExpiredToken = (data: HlsLoadErrorInfo): boolean => {
+    if (!isExpiredProxyTokenError(data) ||
+        !allowProxyTokenReload(proxyTokenReloadsRef.current, Date.now())) {
+      return false;
+    }
+    log('info', 'HLS token expired, reloading the channel playlist');
+    void (async () => {
+      const cleanupGeneration = playbackGenerationRef.current + 1;
+      await cleanup();
+      if (playbackGenerationRef.current !== cleanupGeneration) return;
+      setRetryCount((current) => current + 1);
+    })();
+    return true;
+  };
+
   // Get next mode label for retry button
   const getNextModeLabel = () => {
     if (playbackMode === 'proxy') return 'FFmpeg';
@@ -748,6 +771,9 @@ export default function StreamPlayerModal({
               log('error', 'HLS error', { type: data.type, details: data.details, fatal: data.fatal, response: data.response });
 
               if (data.fatal) {
+                if (reloadAfterExpiredToken(data)) {
+                  return;
+                }
                 // Silent auto-retry for transient network errors. Most
                 // fatal-flagged network errors on IPTV streams are a
                 // single blipped segment — startLoad() recovers in <1s
@@ -953,6 +979,9 @@ export default function StreamPlayerModal({
               if (!isCurrent()) return;
               if (data.fatal) {
                 log('error', 'Default HLS error', data);
+                if (reloadAfterExpiredToken(data)) {
+                  return;
+                }
                 if (playbackMode === 'proxy' && channelId) {
                   void tryAutomaticFallback(data.details);
                   return;

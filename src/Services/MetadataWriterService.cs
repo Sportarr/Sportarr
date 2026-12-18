@@ -26,6 +26,12 @@ public class MetadataWriterService : IMetadataWriterService
     private readonly ILogger<MetadataWriterService> _logger;
 
     private const string SourceMarkerSuffix = ".sportarr-source";
+
+    /// <summary>
+    /// Ceiling on a downloaded poster or fanart image.
+    /// </summary>
+    internal const long MaxImageBytes = 20L * 1024 * 1024;
+
     private static readonly HashSet<string> SubtitleExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt", ".ttml", ".smi", ".sami", ".sup"
@@ -322,14 +328,15 @@ public class MetadataWriterService : IMetadataWriterService
         }
 
         var client = _httpClientFactory.CreateClient("MetadataImageClient");
-        using var response = await client.GetAsync(sourceUrl);
+        using var response = await client.GetAsync(sourceUrl, HttpCompletionOption.ResponseHeadersRead);
         if (!response.IsSuccessStatusCode)
         {
             _logger.LogWarning("[Metadata] Failed to download image {Url}: {Status}", sourceUrl, response.StatusCode);
             return;
         }
 
-        var bytes = await response.Content.ReadAsByteArrayAsync();
+        var bytes = await BoundedHttpContent.ReadAsByteArrayAsync(
+            response.Content, "The metadata image", MaxImageBytes);
         await File.WriteAllBytesAsync(targetPath, bytes);
         await File.WriteAllTextAsync(markerPath, sourceUrl);
     }
