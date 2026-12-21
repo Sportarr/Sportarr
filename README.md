@@ -133,17 +133,17 @@ Sportarr is made better by everyone who has contributed code or reported a secur
                 </a>
             </td>
             <td align="center">
-                <a href="https://github.com/hobbithau5">
-                    <img src="https://avatars.githubusercontent.com/u/73753815?v=4" width="72;" alt="hobbithau5"/>
-                    <br />
-                    <sub><b>hobbithau5</b></sub>
-                </a>
-            </td>
-            <td align="center">
                 <a href="https://github.com/StrydeR79">
                     <img src="https://avatars.githubusercontent.com/u/3256878?v=4" width="72;" alt="StrydeR79"/>
                     <br />
                     <sub><b>StrydeR79</b></sub>
+                </a>
+            </td>
+            <td align="center">
+                <a href="https://github.com/hobbithau5">
+                    <img src="https://avatars.githubusercontent.com/u/73753815?v=4" width="72;" alt="hobbithau5"/>
+                    <br />
+                    <sub><b>hobbithau5</b></sub>
                 </a>
             </td>
             <td align="center">
