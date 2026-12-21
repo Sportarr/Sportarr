@@ -15,7 +15,7 @@ public class SpecialEventClassifierTests
 {
     [Theory]
     [InlineData("500", false, SpecialEventTeamMode.Off, false)]
-    [InlineData("500", true, SpecialEventTeamMode.Off, false)]
+    [InlineData("500", true, SpecialEventTeamMode.Off, true)]
     [InlineData("500", false, SpecialEventTeamMode.SelectedTeams, false)]
     [InlineData("500", true, SpecialEventTeamMode.SelectedTeams, true)]
     [InlineData("500", false, SpecialEventTeamMode.AllTeams, true)]
@@ -237,7 +237,7 @@ public class SpecialEventClassifierTests
     [InlineData("500", SpecialEventTeamMode.SelectedTeams, false)]
     [InlineData("150", SpecialEventTeamMode.AllTeams, false)]
     [InlineData("7", SpecialEventTeamMode.Off, false)]
-    public void A_team_sport_still_drops_a_category_that_is_switched_off(string round,
+    public void A_team_sport_reports_a_category_that_is_switched_off(string round,
         SpecialEventTeamMode mode, bool expected)
     {
         var league = new League

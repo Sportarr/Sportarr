@@ -22,6 +22,7 @@ public class FileRenameService
     private readonly NotificationService _notificationService;
     private readonly IMetadataWriterService _metadataWriterService;
     private readonly ConfigService _configService;
+    private readonly EpisodeNumberResolver _episodeNumberResolver;
 
     // Formats loaded once per scoped instance so per-file token building
     // doesn't re-query on every file of a bulk rename.
@@ -36,7 +37,8 @@ public class FileRenameService
         CustomFormatService customFormatService,
         NotificationService notificationService,
         IMetadataWriterService metadataWriterService,
-        ConfigService configService)
+        ConfigService configService,
+        EpisodeNumberResolver episodeNumberResolver)
     {
         _db = db;
         _fileNamingService = fileNamingService;
@@ -47,6 +49,7 @@ public class FileRenameService
         _notificationService = notificationService;
         _metadataWriterService = metadataWriterService;
         _configService = configService;
+        _episodeNumberResolver = episodeNumberResolver;
     }
 
     /// <summary>
@@ -506,6 +509,9 @@ public class FileRenameService
     private async Task<string?> BuildVisiblePathAsync(Event evt, EventFile file, string currentPath,
         MediaManagementSettings settings, List<RootFolder> rootFolders)
     {
+        // The width follows the season's highest episode so names sort in order.
+        evt.EpisodeDigits = await _episodeNumberResolver.GetSeasonEpisodeDigitsAsync(evt);
+
         var currentDir = Path.GetDirectoryName(currentPath);
         var currentExtension = Path.GetExtension(currentPath);
 
@@ -628,6 +634,7 @@ public class FileRenameService
             Series = evt.League?.Name ?? evt.Sport ?? "Unknown",
             Season = evt.SeasonNumber?.ToString() ?? evt.Season ?? brandingDate.Year.ToString(),
             Episode = evt.EpisodeNumber?.ToString() ?? "01",
+            EpisodeDigits = evt.EpisodeDigits,
             Part = partSuffix,
             PartName = partNameSuffix,
             Quality = file.Quality ?? "Unknown",
@@ -646,9 +653,10 @@ public class FileRenameService
 
     /// <summary>
     /// True when a file's name no longer says which episode it is: its
-    /// season or episode marker differs from the expected name. A naming
-    /// format change on its own does not count, and an expected name with
-    /// no marker cannot be compared.
+    /// season or episode marker differs from the expected name. The episode
+    /// group compares as text, so a padding-width change counts too. A
+    /// naming format change on its own does not count, and an expected name
+    /// with no marker cannot be compared.
     /// </summary>
     internal static bool NumberingChanged(string currentPath, string expectedPath)
     {
@@ -659,7 +667,7 @@ public class FileRenameService
         if (!current.Success)
             return true;
         return int.Parse(current.Groups["s"].Value) != int.Parse(expected.Groups["s"].Value)
-            || int.Parse(current.Groups["e"].Value) != int.Parse(expected.Groups["e"].Value);
+            || !string.Equals(current.Groups["e"].Value, expected.Groups["e"].Value, StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -897,6 +905,8 @@ public class FileRenameService
         if (evt == null)
             return new List<FileRenamePreview>();
 
+        evt.EpisodeDigits = await _episodeNumberResolver.GetSeasonEpisodeDigitsAsync(evt);
+
         var settings = await LoadMediaManagementSettingsAsync();
         var rootFolders = await RootFolderLoader.LoadAsync(_db, _diskSpaceService);
         var previews = new List<FileRenamePreview>();
@@ -994,6 +1004,8 @@ public class FileRenameService
 
         foreach (var evt in events)
         {
+            evt.EpisodeDigits = await _episodeNumberResolver.GetSeasonEpisodeDigitsAsync(evt);
+
             foreach (var file in evt.Files.Where(f => f.Exists && !string.IsNullOrEmpty(f.FilePath)))
             {
                 if (fileIds != null && !fileIds.Contains(file.Id))
@@ -1152,6 +1164,7 @@ public class FileRenameService
         var extension = Path.GetExtension(currentPath);
 
         // Compute the destination path under the new event's folder structure.
+        newEvent.EpisodeDigits = await _episodeNumberResolver.GetSeasonEpisodeDigitsAsync(newEvent);
         var tokens = BuildFileNamingTokens(newEvent, file);
         tokens.CustomFormats = await BuildCustomFormatsTokenAsync(file);
         var newFileName = _fileNamingService.BuildFileName(settings.StandardFileFormat, tokens, extension, settings.ReplaceIllegalCharacters);

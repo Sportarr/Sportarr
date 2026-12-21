@@ -2,6 +2,7 @@ using System.Reflection;
 using Sportarr.Api.Data;
 using Sportarr.Api.Models;
 using Sportarr.Api.Services;
+using Sportarr.Api.Services.Interfaces;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -169,5 +170,100 @@ public class DvrAutoSchedulerServiceTests
 
         DvrAutoSchedulerService.HasMappedChannel(evt, new HashSet<int> { 5 }, new HashSet<int>()).Should().BeTrue();
         DvrAutoSchedulerService.HasMappedChannel(evt, new HashSet<int> { 6 }, new HashSet<int>()).Should().BeFalse();
+    }
+
+    // Issue #507. The unrecorded-event warning fires once per event and
+    // reason, speaks again when the reason changes, and an event whose
+    // warning no provider took is offered again.
+    private static UnrecordedEvent Item(
+        int id, string reason = "No channel found", string title = "Everton vs Liverpool") =>
+        new(id, title, "Premier League", new DateTime(2026, 12, 19, 15, 0, 0, DateTimeKind.Utc), reason);
+
+    private sealed class FakeNotifications : INotificationService
+    {
+        public List<(NotificationTrigger Trigger, string Title, string Message)> Sent { get; } = new();
+        public bool Result { get; set; } = true;
+
+        public Task<bool> SendNotificationAsync(
+            NotificationTrigger trigger, string title, string message,
+            NotificationEventData? data = null, List<int>? leagueTags = null)
+        {
+            Sent.Add((trigger, title, message));
+            return Task.FromResult(Result);
+        }
+
+        public Task<(bool Success, string Message)> TestNotificationAsync(Notification notification) =>
+            Task.FromResult((true, "ok"));
+    }
+
+    [Fact]
+    public async Task FirstPass_SendsOnePerEvent()
+    {
+        var svc = CreateService();
+        var notifications = new FakeNotifications();
+
+        await svc.SendUnrecordedNotificationsAsync(
+            new[] { Item(1) }, notifications, CancellationToken.None);
+
+        var sent = notifications.Sent.Should().ContainSingle().Subject;
+        sent.Trigger.Should().Be(NotificationTrigger.OnEventUnrecorded);
+        sent.Title.Should().Be("Event unrecorded: Everton vs Liverpool");
+        sent.Message.Should().Contain("Premier League");
+        sent.Message.Should().Contain("2026-12-19 15:00 UTC");
+        sent.Message.Should().Contain("No channel found");
+    }
+
+    [Fact]
+    public async Task SameReasonNextPass_SendsNothing()
+    {
+        var svc = CreateService();
+        var notifications = new FakeNotifications();
+
+        await svc.SendUnrecordedNotificationsAsync(new[] { Item(1) }, notifications, CancellationToken.None);
+        await svc.SendUnrecordedNotificationsAsync(new[] { Item(1) }, notifications, CancellationToken.None);
+
+        notifications.Sent.Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task ReasonChange_SendsAgain()
+    {
+        var svc = CreateService();
+        var notifications = new FakeNotifications();
+
+        await svc.SendUnrecordedNotificationsAsync(new[] { Item(1) }, notifications, CancellationToken.None);
+        await svc.SendUnrecordedNotificationsAsync(
+            new[] { Item(1, "Stream limit reached: 1 recording(s) hold the slots at that time") },
+            notifications, CancellationToken.None);
+
+        notifications.Sent.Should().HaveCount(2);
+    }
+
+    [Fact]
+    public async Task Undelivered_IsOfferedAgain()
+    {
+        var svc = CreateService();
+        var notifications = new FakeNotifications { Result = false };
+
+        await svc.SendUnrecordedNotificationsAsync(new[] { Item(1) }, notifications, CancellationToken.None);
+        await svc.SendUnrecordedNotificationsAsync(new[] { Item(1) }, notifications, CancellationToken.None);
+
+        notifications.Sent.Should().HaveCount(2);
+    }
+
+    // An event that left the scan - booked, unmonitored, or past - is
+    // forgotten, so a return with the same reason speaks again, and a
+    // reused event id does not inherit the old "told" reason.
+    [Fact]
+    public async Task EventLeavingTheScan_SpeaksAgainWhenItReturns()
+    {
+        var svc = CreateService();
+        var notifications = new FakeNotifications();
+
+        await svc.SendUnrecordedNotificationsAsync(new[] { Item(1) }, notifications, CancellationToken.None);
+        await svc.SendUnrecordedNotificationsAsync(Array.Empty<UnrecordedEvent>(), notifications, CancellationToken.None);
+        await svc.SendUnrecordedNotificationsAsync(new[] { Item(1) }, notifications, CancellationToken.None);
+
+        notifications.Sent.Should().HaveCount(2);
     }
 }

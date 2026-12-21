@@ -255,7 +255,8 @@ public class EventChannelEvidenceTests
         var admitted = await DvrAutoSchedulerService.EventsWithEventChannelsAsync(
             rig.Db, resolver, events, null, CancellationToken.None);
 
-        admitted.Should().BeEquivalentTo(new[] { rig.EventId });
+        admitted.Keys.Should().BeEquivalentTo(new[] { rig.EventId });
+        admitted[rig.EventId].Should().Contain(Named);
         foreach (var evt in events)
         {
             DvrAutoSchedulerService.HasMappedChannel(evt, new HashSet<int>(), new HashSet<int>()).Should().BeFalse();

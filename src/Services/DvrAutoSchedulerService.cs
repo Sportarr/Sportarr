@@ -1,5 +1,7 @@
+using System.Globalization;
 using Sportarr.Api.Data;
 using Sportarr.Api.Models;
+using Sportarr.Api.Services.Interfaces;
 using Microsoft.EntityFrameworkCore;
 
 namespace Sportarr.Api.Services;
@@ -17,6 +19,11 @@ public class DvrAutoSchedulerService : BackgroundService, IManualPassService
     private readonly IServiceProvider _serviceProvider;
     private readonly ILogger<DvrAutoSchedulerService> _logger;
     private readonly ScheduledPassGate _passGate = new();
+
+    // Event id to the reason the user was told, so the same reason on a
+    // later pass stays quiet and a changed reason speaks again. The
+    // passes never overlap (ScheduledPassGate), so no lock is needed.
+    private readonly Dictionary<int, string> _unrecordedNotified = new();
 
     // Check every 15 minutes for new events to schedule
     private readonly TimeSpan _checkInterval = TimeSpan.FromMinutes(15);
@@ -88,6 +95,86 @@ public class DvrAutoSchedulerService : BackgroundService, IManualPassService
         }
 
         await FollowGuideTimesAsync(cancellationToken);
+
+        // After the bookings of this pass, so an event it just booked
+        // does not raise the warning.
+        await WarnUnrecordedEventsAsync(cancellationToken);
+    }
+
+    private async Task WarnUnrecordedEventsAsync(CancellationToken cancellationToken)
+    {
+        using var scope = _serviceProvider.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<SportarrDbContext>();
+        var configService = scope.ServiceProvider.GetRequiredService<ConfigService>();
+        var notifications = scope.ServiceProvider.GetRequiredService<INotificationService>();
+        var config = await configService.GetConfigAsync();
+
+        var scan = await DvrUnrecordedEventScan.ScanAsync(
+            db, scope.ServiceProvider.GetRequiredService<EventChannelResolverService>(),
+            config.DvrUnrecordedWarningHours, config.TimeZone, DateTime.UtcNow, cancellationToken,
+            config.DvrMaxConcurrentRecordings);
+
+        await SendUnrecordedNotificationsAsync(scan, notifications, cancellationToken);
+    }
+
+    /// <summary>
+    /// One notification per event and reason; an event that leaves the
+    /// warning and returns speaks again. The reason is stored only when
+    /// a provider took the notification, so a warning nobody took is
+    /// offered again on the next pass.
+    /// </summary>
+    internal async Task SendUnrecordedNotificationsAsync(
+        IReadOnlyList<UnrecordedEvent> scan, INotificationService notifications, CancellationToken ct)
+    {
+        foreach (var item in scan)
+        {
+            if (ct.IsCancellationRequested)
+            {
+                break;
+            }
+
+            if (_unrecordedNotified.TryGetValue(item.EventId, out var told) && told == item.Reason)
+            {
+                continue;
+            }
+
+            var start = item.EventDate.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+            try
+            {
+                var sent = await notifications.SendNotificationAsync(
+                    NotificationTrigger.OnEventUnrecorded,
+                    $"Event unrecorded: {item.Title}",
+                    $"{item.LeagueName}: starts {start} UTC. {item.Reason}",
+                    new NotificationEventData
+                    {
+                        EventId = item.EventId,
+                        EventTitle = item.Title,
+                        League = item.LeagueName,
+                    });
+
+                if (sent)
+                {
+                    _unrecordedNotified[item.EventId] = item.Reason;
+                    _logger.LogInformation(
+                        "[DVR Auto-Scheduler] Warned: {Title} starts {Start} UTC with no recording scheduled ({Reason})",
+                        item.Title, start, item.Reason);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "[DVR Auto-Scheduler] Could not send the unrecorded warning for {Title}",
+                    item.Title);
+            }
+        }
+
+        // An event that left the scan - booked, unmonitored, or past -
+        // is forgotten, so a return speaks again, and the dictionary
+        // stays the size of the current scan.
+        var current = scan.Select(item => item.EventId).ToHashSet();
+        foreach (var stale in _unrecordedNotified.Keys.Where(id => !current.Contains(id)).ToList())
+        {
+            _unrecordedNotified.Remove(stale);
+        }
     }
 
     /// <summary>
@@ -158,6 +245,20 @@ public class DvrAutoSchedulerService : BackgroundService, IManualPassService
     }
 
     /// <summary>
+    /// Drops events flagged as preempted from a scheduler candidate list.
+    /// Such an event lost its stream slot to a higher-priority booking and
+    /// waits for the backlog search; re-offering it would be refused again
+    /// on every pass (issue #504).
+    /// </summary>
+    private List<Event> SkipPreemptedEvents(List<Event> candidates)
+    {
+        var skipped = candidates.Count(e => e.PreemptedSearchPending);
+        if (skipped == 0) return candidates;
+        _logger.LogDebug("[DVR Auto-Scheduler] Skipping {Count} preempted event(s) pending a backlog search", skipped);
+        return candidates.Where(e => !e.PreemptedSearchPending).ToList();
+    }
+
+    /// <summary>
     /// Schedule DVR recordings for all monitored future events that don't have recordings yet.
     /// </summary>
     public async Task<DvrSchedulingResult> ScheduleUpcomingEventsAsync(CancellationToken cancellationToken = default)
@@ -221,6 +322,8 @@ public class DvrAutoSchedulerService : BackgroundService, IManualPassService
                  r.Status == DvrRecordingStatus.Recording)))
             .ToListAsync(cancellationToken);
 
+        eventsToSchedule = SkipPreemptedEvents(eventsToSchedule);
+
         if (eventsToSchedule.Count == 0)
         {
             _logger.LogDebug("[DVR Auto-Scheduler] No new events to schedule");
@@ -265,7 +368,7 @@ public class DvrAutoSchedulerService : BackgroundService, IManualPassService
             ? await EventsWithEventChannelsAsync(
                 db, scope.ServiceProvider.GetRequiredService<EventChannelResolverService>(), unmapped,
                 config.TimeZone, cancellationToken)
-            : new HashSet<int>();
+            : new Dictionary<int, HashSet<int>>();
 
         // Schedule recordings for events with channel mappings
         foreach (var evt in eventsToSchedule)
@@ -276,7 +379,7 @@ public class DvrAutoSchedulerService : BackgroundService, IManualPassService
             result.EventsChecked++;
 
             if (!HasMappedChannel(evt, leaguesWithChannels, teamsWithChannels)
-                && !eventsWithEventChannels.Contains(evt.Id))
+                && !eventsWithEventChannels.ContainsKey(evt.Id))
             {
                 result.SkippedNoChannel++;
                 continue;
@@ -360,15 +463,16 @@ public class DvrAutoSchedulerService : BackgroundService, IManualPassService
     }
 
     /// <summary>
-    /// The events that the resolver finds on a per-event channel. The names
-    /// are parsed once per pass and matched in memory. The resolver runs only
-    /// for an event that a name matches.
+    /// The events that the resolver finds on a per-event channel, mapped to
+    /// the ids of those channels. The names are parsed once per pass and
+    /// matched in memory. The resolver runs only for an event that a name
+    /// matches.
     /// </summary>
-    internal static async Task<HashSet<int>> EventsWithEventChannelsAsync(
+    internal static async Task<Dictionary<int, HashSet<int>>> EventsWithEventChannelsAsync(
         SportarrDbContext db, EventChannelResolverService resolver, IReadOnlyCollection<Event> events,
         string? configuredZone, CancellationToken ct)
     {
-        var result = new HashSet<int>();
+        var result = new Dictionary<int, HashSet<int>>();
         var ids = events
             .Where(e => e.LeagueId.HasValue
                 && !string.IsNullOrWhiteSpace(e.HomeTeamName)
@@ -406,9 +510,13 @@ public class DvrAutoSchedulerService : BackgroundService, IManualPassService
             }
 
             var candidates = await resolver.ResolveAsync(evt.Id, ct);
-            if (candidates.Any(c => c.Source == EventChannelResolverService.EventChannelSource))
+            var namedChannels = candidates
+                .Where(c => c.Source == EventChannelResolverService.EventChannelSource)
+                .Select(c => c.ChannelId)
+                .ToHashSet();
+            if (namedChannels.Count > 0)
             {
-                result.Add(evt.Id);
+                result[evt.Id] = namedChannels;
             }
         }
         return result;
@@ -491,6 +599,8 @@ public class DvrAutoSchedulerService : BackgroundService, IManualPassService
                 (r.Status == DvrRecordingStatus.Scheduled ||
                  r.Status == DvrRecordingStatus.Recording)))
             .ToListAsync(cancellationToken);
+
+        eventsWithoutRecordings = SkipPreemptedEvents(eventsWithoutRecordings);
 
         if (eventsWithoutRecordings.Count == 0)
         {

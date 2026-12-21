@@ -39,6 +39,38 @@ public class DynamicAuthenticationMiddleware
             logger.LogDebug("[PROWLARR MIDDLEWARE] Headers: {Headers}", string.Join(", ", safeHeaders));
         }
 
+        // A browser sends cached Basic credentials and cookies on requests that
+        // other sites start. Refuse cross-site writes to the API unless the
+        // request carries a valid API key, which another site cannot know.
+        if (IsCrossSiteApiWrite(context))
+        {
+            var crossSiteKeyResult = await context.AuthenticateAsync("API");
+            if (!crossSiteKeyResult.Succeeded)
+            {
+                logger.LogWarning("[AUTH] Refused cross-site {Method} to {Path}",
+                    context.Request.Method, SanitizeForLog(path));
+                context.Response.StatusCode = 403;
+                await context.Response.WriteAsJsonAsync(new { error = "Forbidden", message = "Cross-site requests to the API need an API key." });
+                return;
+            }
+        }
+
+        // Over plain HTTP a browser sends no Sec-Fetch-Site header. Compare the
+        // Origin, or else the Referer, with this server. Public paths such as
+        // the login use no stored credential, so they skip this check.
+        if (IsApiWrite(context) && !IsPublicPath(path, context.Request.Method) && !IsSameOriginOrUnknown(context))
+        {
+            var originKeyResult = await context.AuthenticateAsync("API");
+            if (!originKeyResult.Succeeded)
+            {
+                logger.LogWarning("[AUTH] Refused {Method} to {Path} from another origin",
+                    context.Request.Method, SanitizeForLog(path));
+                context.Response.StatusCode = 403;
+                await context.Response.WriteAsJsonAsync(new { error = "Forbidden", message = "Requests to the API from another origin need an API key." });
+                return;
+            }
+        }
+
         // Allow public paths
         if (IsPublicPath(path, context.Request.Method))
         {
@@ -98,20 +130,21 @@ public class DynamicAuthenticationMiddleware
         if (authMethod == "external")
         {
             // Check for common proxy auth headers
-            var externalUser = GetExternalAuthUser(context);
+            var externalUser = GetExternalAuthUser(context, securitySettings);
 
             // Determine if we should enforce external auth headers
             bool shouldEnforceExternalAuth = authRequired == "enabled" ||
-                                             (authRequired == "disabledforlocaladdresses" && !IsLocalAddress(context));
+                                             !ExternalLocalExemptionApplies(context, securitySettings, authRequired);
 
             if (shouldEnforceExternalAuth && string.IsNullOrEmpty(externalUser))
             {
-                // External auth required but no auth headers found - reject request
-                // This prevents direct access bypassing the auth proxy
-                logger.LogWarning("[AUTH] External authentication required but no auth headers found from {IP}",
-                    context.Connection.RemoteIpAddress);
+                // External auth is required and no trusted user header is present.
+                // GetExternalAuthUser reads the header only from a trusted proxy,
+                // so another caller cannot send the header itself.
+                logger.LogWarning("[AUTH] External authentication required but no trusted auth headers found from {IP}",
+                    ConnectionPeer.GetPeerAddress(context));
                 context.Response.StatusCode = 401;
-                await context.Response.WriteAsJsonAsync(new { error = "Unauthorized", message = "External authentication required. Access through your authentication proxy." });
+                await context.Response.WriteAsJsonAsync(new { error = "Unauthorized", message = "External authentication required. Access through your authentication proxy. If you are locked out, stop Sportarr, then edit TrustedProxies or AuthenticationMethod in config.xml." });
                 return;
             }
 
@@ -219,15 +252,27 @@ public class DynamicAuthenticationMiddleware
             }
         }
 
-        // 2. Try Basic authentication if Authorization header present
-        if (context.Request.Headers.ContainsKey("Authorization"))
+        // 2. Try Basic authentication only when Basic is the configured method.
+        // In other modes it would be a second password check with no limit.
+        if (authMethod == "basic")
         {
-            var basicResult = await context.AuthenticateAsync("Basic");
-            if (basicResult.Succeeded)
+            var (basicOutcome, basicPrincipal) = await TryBasicAsync(context);
+            if (basicOutcome == BasicOutcome.Succeeded)
             {
-                context.User = basicResult.Principal;
+                context.User = basicPrincipal!;
                 await _next(context);
                 return;
+            }
+
+            if (basicOutcome == BasicOutcome.Throttled)
+            {
+                // Answer 401 with a challenge, not 429. The browser then asks
+                // for the password again when the window ends.
+                var throttledPeer = ConnectionPeer.GetRateLimitAddress(context);
+                if (BasicThrottle.TakeWarning(throttledPeer))
+                {
+                    logger.LogWarning("[AUTH] Too many failed Basic attempts from {IP}", throttledPeer);
+                }
             }
         }
 
@@ -266,6 +311,167 @@ public class DynamicAuthenticationMiddleware
             {
                 await _next(context);
             }
+        }
+    }
+
+    internal static bool IsCrossSiteApiWrite(HttpContext context)
+    {
+        return IsApiWrite(context) &&
+               string.Equals(context.Request.Headers["Sec-Fetch-Site"].ToString(), "cross-site", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsApiWrite(HttpContext context)
+    {
+        var method = context.Request.Method;
+        var isWrite = HttpMethods.IsPost(method) || HttpMethods.IsPut(method) ||
+                      HttpMethods.IsPatch(method) || HttpMethods.IsDelete(method);
+        return isWrite && context.Request.Path.StartsWithSegments("/api");
+    }
+
+    /// <summary>
+    /// True when the Origin header, or else the Referer header, names this
+    /// server. A request with neither header comes from a client that is not
+    /// a browser, so it is also true. "Origin: null" is never a match.
+    /// </summary>
+    internal static bool IsSameOriginOrUnknown(HttpContext context)
+    {
+        var headers = context.Request.Headers;
+        string source;
+        if (headers.TryGetValue("Origin", out var origin) && !string.IsNullOrEmpty(origin.ToString()))
+        {
+            source = origin.ToString();
+        }
+        else if (headers.TryGetValue("Referer", out var referer) && !string.IsNullOrEmpty(referer.ToString()))
+        {
+            source = referer.ToString();
+        }
+        else
+        {
+            return true;
+        }
+
+        if (!Uri.TryCreate(source, UriKind.Absolute, out var sourceUri) ||
+            (sourceUri.Scheme != Uri.UriSchemeHttp && sourceUri.Scheme != Uri.UriSchemeHttps))
+        {
+            return false;
+        }
+
+        return OwnOrigins(context).Any(own => OriginMatches(sourceUri, own.Scheme, own.Host));
+    }
+
+    /// <summary>
+    /// Lists the scheme and host that a browser can use to reach this server.
+    /// A null scheme means any scheme.
+    /// </summary>
+    private static IEnumerable<(string? Scheme, HostString Host)> OwnOrigins(HttpContext context)
+    {
+        var request = context.Request;
+        yield return (request.Scheme, request.Host);
+
+        // UseForwardedHeaders keeps the Host header it replaced here.
+        var originalHost = request.Headers["X-Original-Host"].ToString();
+        if (!string.IsNullOrEmpty(originalHost))
+        {
+            var originalProto = request.Headers["X-Original-Proto"].ToString();
+            yield return (string.IsNullOrEmpty(originalProto) ? request.Scheme : originalProto, new HostString(originalHost));
+        }
+
+        // Only a private peer can be your reverse proxy. A proxy that ends TLS
+        // and sends no X-Forwarded-Proto makes the scheme unknown here.
+        if (!ConnectionPeer.IsPrivatePeer(context))
+        {
+            yield break;
+        }
+
+        yield return (null, request.Host);
+        if (!string.IsNullOrEmpty(originalHost))
+        {
+            yield return (null, new HostString(originalHost));
+        }
+
+        foreach (var forwarded in request.Headers["X-Forwarded-Host"].ToString().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            yield return (null, new HostString(forwarded));
+        }
+    }
+
+    private static bool OriginMatches(Uri source, string? scheme, HostString host)
+    {
+        if (!host.HasValue ||
+            !string.Equals(source.Host.Trim('[', ']'), host.Host.Trim('[', ']'), StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (scheme == null)
+        {
+            // The scheme is unknown, so an explicit port is the only check.
+            return host.Port == null || host.Port == source.Port;
+        }
+
+        if (!string.Equals(source.Scheme, scheme, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var port = host.Port ?? (string.Equals(scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ? 443 : 80);
+        return port == source.Port;
+    }
+
+    internal enum BasicOutcome
+    {
+        NotAttempted,
+        Succeeded,
+        Failed,
+        Throttled
+    }
+
+    internal static readonly BasicAuthThrottle BasicThrottle = new();
+
+    /// <summary>
+    /// Tries Basic credentials. Failures count per client address, with the
+    /// same address rule as the login endpoint.
+    /// </summary>
+    internal static async Task<(BasicOutcome Outcome, System.Security.Claims.ClaimsPrincipal? Principal)> TryBasicAsync(HttpContext context)
+    {
+        if (!context.Request.Headers.Authorization.ToString().StartsWith("Basic ", StringComparison.Ordinal))
+        {
+            return (BasicOutcome.NotAttempted, null);
+        }
+
+        return await TryBasicAsync(context, BasicThrottle, () => context.AuthenticateAsync("Basic"));
+    }
+
+    internal static async Task<(BasicOutcome Outcome, System.Security.Claims.ClaimsPrincipal? Principal)> TryBasicAsync(
+        HttpContext context, BasicAuthThrottle throttle, Func<Task<AuthenticateResult>> authenticate)
+    {
+        // A throttled source gets no password check at all, so it cannot
+        // keep guessing. The caller answers with a new Basic challenge.
+        var peer = ConnectionPeer.GetRateLimitAddress(context);
+        var credential = BasicAuthThrottle.HashCredential(context.Request.Headers.Authorization.ToString());
+        if (!throttle.TryReserve(peer, credential))
+        {
+            return (BasicOutcome.Throttled, null);
+        }
+
+        // An error in the check is not a wrong password, so it uses no budget.
+        var counted = true;
+        try
+        {
+            var result = await authenticate();
+            counted = !result.Succeeded;
+            return result.Succeeded
+                ? (BasicOutcome.Succeeded, result.Principal)
+                : (BasicOutcome.Failed, null);
+        }
+        catch
+        {
+            counted = false;
+            throw;
+        }
+        finally
+        {
+            throttle.Complete(peer, credential, succeeded: !counted);
         }
     }
 
@@ -393,7 +599,7 @@ public class DynamicAuthenticationMiddleware
     /// Returns true when the request carries reverse-proxy forwarding headers, meaning
     /// the raw connection IP is a proxy and cannot be trusted for local-address decisions.
     /// </summary>
-    private static bool HasForwardingHeaders(HttpContext context)
+    public static bool HasForwardingHeaders(HttpContext context)
     {
         var headers = context.Request.Headers;
         return headers.ContainsKey("X-Forwarded-For") ||
@@ -426,24 +632,62 @@ public class DynamicAuthenticationMiddleware
     }
 
     /// <summary>
+    /// True when External authentication lets a local caller in without a
+    /// sign-in header. Once Trusted proxies is set, it does not. Only an
+    /// install on the legacy private-network trust keeps the exemption.
+    /// </summary>
+    public static bool ExternalLocalExemptionApplies(HttpContext context, SecuritySettings? securitySettings, string authRequired)
+    {
+        if (!string.Equals(authRequired, "disabledforlocaladdresses", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (Sportarr.Api.Helpers.SsrfGuard.ParseTrustedProxies(securitySettings?.TrustedProxies).Count > 0)
+        {
+            return false;
+        }
+
+        return IsLocalAddress(context);
+    }
+
+    /// <summary>
     /// Get username from external auth proxy headers
     /// Supports common headers used by oauth-proxy, Authelia, Authentik, Traefik Forward Auth, etc.
     /// </summary>
-    public static string? GetExternalAuthUser(HttpContext context)
+    public static string? GetExternalAuthUser(HttpContext context, SecuritySettings? securitySettings)
     {
-        // Common headers used by various auth proxies
-        // Priority order: most specific to most generic
-        var headers = new[]
+        // Any caller can send these headers. Only a trusted proxy can be the
+        // one that set them.
+        if (securitySettings == null ||
+            !ConnectionPeer.IsTrustedProxy(context, securitySettings.TrustedProxies, securitySettings.LegacyProxyTrust))
         {
-            "X-Forwarded-User",      // oauth2-proxy, Traefik Forward Auth
-            "X-Auth-Request-User",   // oauth2-proxy (alternative)
-            "Remote-User",           // Standard HTTP header for proxy auth
-            "X-Authentik-Username",  // Authentik
-            "X-Remote-User",         // Various proxies
-            "X-WebAuth-User",        // Authelia
-        };
+            return null;
+        }
 
-        foreach (var header in headers)
+        return ReadProxyUserHeader(context);
+    }
+
+    // Common headers used by various auth proxies
+    // Priority order: most specific to most generic
+    // The settings page lists these names. Keep the two the same.
+    internal static readonly string[] ProxyUserHeaders =
+    {
+        "X-Forwarded-User",      // oauth2-proxy, Traefik Forward Auth
+        "X-Auth-Request-User",   // oauth2-proxy (alternative)
+        "Remote-User",           // Standard HTTP header for proxy auth
+        "X-Authentik-Username",  // Authentik
+        "X-Remote-User",         // Various proxies
+        "X-WebAuth-User",        // Authelia
+    };
+
+    /// <summary>
+    /// Returns the first proxy user header, with no check of who sent it.
+    /// Use <see cref="GetExternalAuthUser"/> for a sign-in decision.
+    /// </summary>
+    public static string? ReadProxyUserHeader(HttpContext context)
+    {
+        foreach (var header in ProxyUserHeaders)
         {
             if (context.Request.Headers.TryGetValue(header, out var value) && !string.IsNullOrEmpty(value))
             {

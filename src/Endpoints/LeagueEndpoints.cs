@@ -252,6 +252,7 @@ app.MapGet("/api/leagues/{id:int}", async (int id, SportarrDbContext db, FileNam
         league.AutomaticMissingMaxAgeDays,
         league.AutomaticUpgradeEnabled,
         league.AutomaticUpgradeMaxAgeDays,
+        league.Priority,
         league.RootFolderId,
         Path = leaguePath,
         league.SearchQueryTemplate,
@@ -898,6 +899,25 @@ app.MapPut("/api/leagues/{id:int}", async (int id, JsonElement body, SportarrDbC
         {
             logger.LogInformation("[LEAGUES] EnableDvr changing from {Old} to {New}", league.EnableDvr, newEnableDvr);
             league.EnableDvr = newEnableDvr;
+        }
+    }
+
+    // Recording priority rank for DVR stream-slot conflicts (issue #504).
+    // An event's rank is the highest of its home team, away team and this
+    // league. Whole numbers 0-100; a field left out never resets a stored
+    // value, the same as the other settings here.
+    if (body.TryGetProperty("priority", out var priorityProp))
+    {
+        if (priorityProp.ValueKind != JsonValueKind.Number ||
+            !priorityProp.TryGetInt32(out var newPriority) ||
+            newPriority < 0 || newPriority > 100)
+        {
+            return Results.BadRequest(new { error = "priority must be a whole number between 0 and 100" });
+        }
+        if (league.Priority != newPriority)
+        {
+            logger.LogInformation("[LEAGUES] Priority changing from {Old} to {New}", league.Priority, newPriority);
+            league.Priority = newPriority;
         }
     }
 

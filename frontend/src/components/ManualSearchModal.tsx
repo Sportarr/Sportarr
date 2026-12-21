@@ -24,6 +24,7 @@ import { useEventSearchHistory } from '../api/searchHistory';
 import { apiPost, apiGet, apiDelete } from '../utils/api';
 import { FULL_EVENT_PART } from '../utils/leagueSportRules';
 import { videoCodecKey } from '../utils/videoCodec';
+import { safeExternalUrl } from '../utils/request';
 
 interface ExistingPartFile {
   partName?: string;
@@ -1264,12 +1265,12 @@ export default function ManualSearchModal({
                                       {result.isBlocklisted && (
                                         <NoSymbolIcon className="w-3 h-3 text-orange-400 flex-shrink-0 mt-0.5" />
                                       )}
-                                      {result.infoUrl ? (
+                                      {safeExternalUrl(result.infoUrl) ? (
                                         /* Link to the release's details page on the indexer.
                                            stopPropagation so opening the page
                                            never triggers row actions. */
                                         <a
-                                          href={result.infoUrl}
+                                          href={safeExternalUrl(result.infoUrl) ?? undefined}
                                           target="_blank"
                                           rel="noopener noreferrer"
                                           onClick={(e) => e.stopPropagation()}

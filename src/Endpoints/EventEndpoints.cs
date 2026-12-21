@@ -971,10 +971,10 @@ app.MapPut("/api/leagues/{leagueId:int}/seasons/{season}/toggle", async (
     logger.LogInformation("[SEASON TOGGLE] {Action} season {Season} for league {LeagueName} ({EventCount} events)",
         monitored ? "Monitoring" : "Unmonitoring", season, league.Name, events.Count);
 
-    // The games the league's team selection would reject. Only these need a
+    // The games the league's team selection would reject. These need a
     // claim, and the claim reads the team filter alone, so a game held only
     // because it has a file still gets one. Teamless sports never filter by
-    // team, so nothing there is at risk.
+    // team.
     var monitoredTeamIds = LeagueSportRules.IsTeamlessSport(league.Sport, league.Name, league.SportFormat)
         ? new HashSet<string>()
         : (await db.LeagueTeams
@@ -984,13 +984,16 @@ app.MapPut("/api/leagues/{leagueId:int}/seasons/{season}/toggle", async (
     // Computed once for the season, not once per event, the same way every
     // other caller of this predicate does it.
     var cupStageSizes = SpecialEventClassifier.ComputeCupStageSizes(events.Select(e => e.Round));
-    var outsideTeamSelection = monitoredTeamIds.Count == 0
-        ? new HashSet<Event>()
-        : events
-            .Where(e => !SpecialEventClassifier.IsIncludedByTeamSelection(league, e.Round, e.Title,
+    // Games in a category set to Off take the claim only when the toggle
+    // monitors them. The league does not monitor them, so without the claim
+    // a later save would undo the toggle. Unmonitoring needs no claim.
+    var outsideTeamSelection = events
+        .Where(e => (monitored && SpecialEventClassifier.IsDisabledSpecial(league, e, cupStageSizes)) ||
+            (monitoredTeamIds.Count > 0 &&
+             !SpecialEventClassifier.IsIncludedByTeamSelection(league, e.Round, e.Title,
                 LeagueEndpoints.MatchesMonitoredTeams(e, monitoredTeamIds), cupStageSizes,
-                e.HasLaterSeasonFinal))
-            .ToHashSet();
+                e.HasLaterSeasonFinal)))
+        .ToHashSet();
 
     foreach (var evt in events)
     {
@@ -1020,7 +1023,13 @@ app.MapPut("/api/leagues/{leagueId:int}/seasons/{season}/toggle", async (
         // either way, so a sync leaves every game in it alone. Only the games
         // the league would not store on its own take the claim, because the
         // rest are what the league's own settings already say.
-        if (outsideTeamSelection.Contains(evt))
+        if (!monitored && SpecialEventClassifier.IsDisabledSpecial(league, evt, cupStageSizes))
+        {
+            // The league never monitors an Off game. A claim, earlier or new,
+            // would let a later save monitor it again.
+            evt.ManuallyMonitored = false;
+        }
+        else if (outsideTeamSelection.Contains(evt))
         {
             evt.ManuallyMonitored = true;
         }

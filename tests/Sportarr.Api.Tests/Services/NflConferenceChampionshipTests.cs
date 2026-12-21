@@ -86,8 +86,12 @@ public class NflConferenceChampionshipTests
         var game = Game("180");
         game.HomeTeamExternalId = "tm-cowboys";
 
-        LeagueEventSyncService.IsInsideTeamSelection(game, Nfl(false, false), FollowedTeams, NoCupStages)
-            .Should().BeFalse();
+        // Off keeps the followed team's game, but does not monitor it.
+        var off = Nfl(false, false);
+        LeagueEventSyncService.IsInsideTeamSelection(game, off, FollowedTeams, NoCupStages)
+            .Should().BeTrue();
+        LeagueEventSyncService.ShouldMonitorEvent(off, game.EventDate, game.Season, "2026", "2026",
+            game.Round, game.Title, NoCupStages, game.HasLaterSeasonFinal).Should().BeFalse();
 
         var league = Nfl(false, false);
         league.PlayoffTeamMode = SpecialEventTeamMode.SelectedTeams;

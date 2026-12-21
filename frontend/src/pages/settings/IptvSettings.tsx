@@ -299,7 +299,7 @@ export default function IptvSettings() {
   // Playlist and guide limits stored in the global settings.
   const [iptvRefreshHours, setIptvRefreshHours] = useState(168);
   const [epgRefreshHours, setEpgRefreshHours] = useState(48);
-  const [epgMaxDownloadSizeMb, setEpgMaxDownloadSizeMb] = useState('256');
+  const [epgMaxDownloadSizeMb, setEpgMaxDownloadSizeMb] = useState('512');
   const [iptvSettingsLoadState, setIptvSettingsLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [savingIptvSettings, setSavingIptvSettings] = useState(false);
 
@@ -324,7 +324,7 @@ export default function IptvSettings() {
     const requestedLimit = Number(epgMaxDownloadSizeMb);
     const normalizedLimit = Number.isFinite(requestedLimit)
       ? Math.min(512, Math.max(1, Math.trunc(requestedLimit)))
-      : 256;
+      : 512;
     setEpgMaxDownloadSizeMb(String(normalizedLimit));
     try {
       // PUT expects the full settings object, so merge onto the current one,
@@ -1280,7 +1280,7 @@ export default function IptvSettings() {
                 onChange={(e) => setEpgMaxDownloadSizeMb(e.target.value)}
                 className="w-32 rounded-lg border border-gray-700 bg-gray-800 px-4 py-2 text-white focus:border-red-600 focus:outline-none focus:ring-1 focus:ring-red-500 disabled:cursor-not-allowed disabled:opacity-50"
               />
-              <p className="text-xs text-gray-500 mt-1">Default 256. Maximum 512.</p>
+              <p className="text-xs text-gray-500 mt-1">Default 512. Maximum 512.</p>
             </div>
             <div className="flex items-end">
               <button

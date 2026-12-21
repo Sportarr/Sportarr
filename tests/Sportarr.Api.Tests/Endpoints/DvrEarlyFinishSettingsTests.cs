@@ -61,6 +61,7 @@ public class DvrEarlyFinishSettingsTests
     [InlineData("\"earlyFinishBufferMinutes\":true")]
     [InlineData("\"earlyFinishBufferMinutes\":5.5")]
     [InlineData("\"earlyFinishBufferMinutes\":2147483648")]
+    [InlineData("\"unrecordedWarningHours\":\"5\"")]
     public async Task InvalidTypesDoNotChangeEarlierSettings(string invalidField)
     {
         await using var server = await SettingsServer.StartAsync();
@@ -177,6 +178,37 @@ public class DvrEarlyFinishSettingsTests
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Equal(before, await File.ReadAllTextAsync(Path.Combine(server.DataPath, "config.xml")));
+    }
+
+    // Issue #507. The unrecorded-event warning window.
+    [Fact]
+    public async Task UnrecordedWarningHoursDefaultsToSix()
+    {
+        await using var server = await SettingsServer.StartAsync();
+
+        var settings = await server.Client.GetFromJsonAsync<JsonElement>("api/dvr/settings");
+
+        Assert.Equal(6, settings.GetProperty("unrecordedWarningHours").GetInt32());
+    }
+
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(6, 6)]
+    [InlineData(73, 72)]
+    public async Task SavedUnrecordedWarningHoursAreClampedAndPersisted(int requested, int expected)
+    {
+        await using var server = await SettingsServer.StartAsync();
+
+        using var response = await server.Client.PutAsJsonAsync("api/dvr/settings", new
+        {
+            unrecordedWarningHours = requested
+        });
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var settings = await server.Client.GetFromJsonAsync<JsonElement>("api/dvr/settings");
+        Assert.Equal(expected, settings.GetProperty("unrecordedWarningHours").GetInt32());
+        var xml = await File.ReadAllTextAsync(Path.Combine(server.DataPath, "config.xml"));
+        Assert.Contains($"<DvrUnrecordedWarningHours>{expected}</DvrUnrecordedWarningHours>", xml);
     }
 
     private sealed class SettingsServer : IAsyncDisposable

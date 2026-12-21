@@ -135,10 +135,12 @@ public static class SystemStatusEndpoints
             });
         });
 
-        // API: System Health Checks
-        app.MapGet("/api/system/health", async (HealthCheckService healthCheckService, ConfigService configService) =>
+        // API: System Health Checks. recheck=true re-reads the disk for
+        // restored files; only the health page's Refresh sends it, so the
+        // banner's plain poll never wakes an idle media disk.
+        app.MapGet("/api/system/health", async (HealthCheckService healthCheckService, ConfigService configService, bool? recheck) =>
         {
-            var healthResults = await healthCheckService.PerformAllChecksAsync();
+            var healthResults = await healthCheckService.PerformAllChecksAsync(recheck == true);
 
             // Stamp user dismissals (persisted in config so they survive
             // restarts and updates). Errors are never dismissible - a
@@ -207,11 +209,35 @@ public static class SystemStatusEndpoints
             return Results.Ok(new { dismissed = config.DismissedHealthCheckTypes });
         });
 
-        // API: List the events behind the OrphanedEvents health notice, so the
-        // notice is actionable instead of just a count. Same predicate as
-        // HealthCheckService.CheckOrphanedEventsAsync - keep the two in sync.
-        app.MapGet("/api/system/health/orphaned-events", async (SportarrDbContext db) =>
+        // API: List what stands behind the two missing-file health notices,
+        // so each notice is actionable instead of just a count. Same
+        // predicates as HealthCheckService.CheckOrphanedEventsAsync - keep
+        // the two in sync. Without the flag: the events behind the
+        // OrphanedEvents notice. With missing=true: the file records behind
+        // the MissingFilesOnDisk notice.
+        app.MapGet("/api/system/health/orphaned-events", async (SportarrDbContext db, bool? missing) =>
         {
+            if (missing == true)
+            {
+                var missingFiles = await db.EventFiles
+                    .AsNoTracking()
+                    .Where(f => !f.Exists && f.MissingSince != null)
+                    .OrderByDescending(f => f.MissingSince)
+                    .Select(f => new
+                    {
+                        FileId = f.Id,
+                        f.EventId,
+                        Title = f.Event != null ? f.Event.Title : null,
+                        EventDate = f.Event != null ? f.Event.EventDate : (DateTime?)null,
+                        f.FilePath,
+                        f.MissingSince,
+                        LeagueId = f.Event != null ? f.Event.LeagueId : null,
+                        League = f.Event != null && f.Event.League != null ? f.Event.League.Name : null,
+                    })
+                    .ToListAsync();
+                return Results.Ok(missingFiles);
+            }
+
             var orphaned = await db.Events
                 .AsNoTracking()
                 .Where(e => e.HasFile && (e.FilePath == null || e.FilePath == ""))

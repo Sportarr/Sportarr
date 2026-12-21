@@ -1297,6 +1297,9 @@ namespace Sportarr.Api.Migrations
                     b.Property<string>("PartsBeforeFullEvent")
                         .HasColumnType("TEXT");
 
+                    b.Property<bool>("PreemptedSearchPending")
+                        .HasColumnType("INTEGER");
+
                     b.Property<string>("Quality")
                         .HasColumnType("TEXT");
 
@@ -2131,12 +2134,27 @@ namespace Sportarr.Api.Migrations
                         .HasMaxLength(1000)
                         .HasColumnType("TEXT");
 
+                    b.Property<DateTime?>("MeasuredAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<long?>("MeasuredBitRate")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<double?>("MeasuredFrameRate")
+                        .HasColumnType("REAL");
+
+                    b.Property<int?>("MeasuredHeight")
+                        .HasColumnType("INTEGER");
+
                     b.Property<string>("Name")
                         .IsRequired()
                         .HasMaxLength(500)
                         .HasColumnType("TEXT");
 
                     b.Property<int>("QualityScore")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("QualityScoreIsManual")
                         .HasColumnType("INTEGER");
 
                     b.Property<int>("SourceId")
@@ -2370,6 +2388,9 @@ namespace Sportarr.Api.Migrations
                         .HasAnnotation("Relational:JsonPropertyName", "strPoster");
 
                     b.Property<int>("PreseasonTeamMode")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("Priority")
                         .HasColumnType("INTEGER");
 
                     b.Property<int?>("QualityProfileId")
@@ -3972,6 +3993,9 @@ namespace Sportarr.Api.Migrations
                         .HasMaxLength(20)
                         .HasColumnType("TEXT")
                         .HasAnnotation("Relational:JsonPropertyName", "strColour1");
+
+                    b.Property<int>("Priority")
+                        .HasColumnType("INTEGER");
 
                     b.Property<string>("SecondaryColor")
                         .HasMaxLength(20)

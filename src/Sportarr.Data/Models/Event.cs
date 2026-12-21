@@ -207,6 +207,16 @@ public class Event
     public int? EpisodeNumber { get; set; }
 
     /// <summary>
+    /// Digit width for episode numbers in generated names. The resolver
+    /// sets it from the season's highest episode number, so a season past
+    /// 99 events names every episode with three digits and names sort in
+    /// episode order. Transient; never stored or serialized.
+    /// </summary>
+    [JsonIgnore]
+    [System.ComponentModel.DataAnnotations.Schema.NotMapped]
+    public int EpisodeDigits { get; set; } = 2;
+
+    /// <summary>
     /// Round/week number (e.g., "Week 10", "Round 32", "Quarterfinals")
     /// </summary>
     [JsonPropertyName("intRound")]
@@ -315,6 +325,17 @@ public class Event
     /// quietly make a picked game deletable. The retention window releases it.
     /// </summary>
     public bool ManuallyMonitored { get; set; }
+
+    /// <summary>
+    /// True when this event lost a DVR stream slot to a higher-priority
+    /// booking, or an automatic booking for it was refused because every
+    /// holder outranks it (issue #504). The backlog pass searches it once
+    /// it has aired even when the league has not opted into missing-event
+    /// searches; the auto-schedulers skip it meanwhile so a pass does not
+    /// re-offer and refuse it. Cleared once the backlog search has run or
+    /// the event is booked successfully.
+    /// </summary>
+    public bool PreemptedSearchPending { get; set; }
 
     /// <summary>
     /// Which fight card parts to monitor for Fighting sports (comma-separated: "Early Prelims,Prelims,Main Card")
@@ -661,6 +682,12 @@ public class EventResponse
     /// why a row outlived a clean-up.
     /// </summary>
     public bool ManuallyMonitored { get; set; }
+
+    /// <summary>
+    /// True when the event lost a DVR stream slot to a higher-priority
+    /// booking and the backlog pass still owes it a search (issue #504).
+    /// </summary>
+    public bool PreemptedSearchPending { get; set; }
     public string? MonitoredParts { get; set; }
     public bool HasFile { get; set; }
     public string? FilePath { get; set; }
@@ -749,6 +776,7 @@ public class EventResponse
             Broadcast = evt.Broadcast,
             Monitored = evt.Monitored,
             ManuallyMonitored = evt.ManuallyMonitored,
+            PreemptedSearchPending = evt.PreemptedSearchPending,
             MonitoredParts = evt.MonitoredParts,
             // Trust the stored flag only when this query did not load the files.
             HasFile = filesLoaded ? completeFromFiles : evt.HasFile,

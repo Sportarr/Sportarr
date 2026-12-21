@@ -452,11 +452,17 @@ export default function DvrRecordingsSettings() {
 
   const handleImportRecording = async (id: number) => {
     try {
-      const response = await apiClient.post<{ success: boolean; error?: string }>(`/dvr/recordings/${id}/import`);
+      const response = await apiClient.post<{ success: boolean; superseded?: boolean; message?: string; error?: string }>(`/dvr/recordings/${id}/import`);
       if (response.data.success) {
         await loadRecordings();
         await loadStats();
-        toast.success('Recording Imported', { description: 'Recording has been added to your library' });
+        if (response.data.superseded) {
+          // The recording clicked was not imported: a longer piece of the
+          // same window won. Name the winner instead of claiming a success.
+          toast.success('Longer Recording Imported Instead', { description: response.data.message });
+        } else {
+          toast.success('Recording Imported', { description: 'Recording has been added to your library' });
+        }
       } else {
         toast.error('Failed to import recording', { description: response.data.error });
       }

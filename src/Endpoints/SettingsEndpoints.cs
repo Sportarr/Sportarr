@@ -18,6 +18,45 @@ public static class SettingsEndpoints
     // On PUT, a field still equal to this sentinel means "leave the stored secret unchanged".
     private const string MaskedSecret = "••••••••";
 
+    internal enum ExternalSaveReach
+    {
+        Reaches,
+        UnlistedPeer,
+        NoSignInHeader
+    }
+
+    /// <summary>
+    /// Tells whether this request could still reach Sportarr after External
+    /// authentication with the given Trusted proxies takes effect.
+    /// A script with the API key keeps access. A browser does not, because
+    /// it reads the key from the page, and the page needs the sign-in header.
+    /// A browser sends Origin on every write, so Origin marks a browser.
+    /// </summary>
+    internal static async Task<ExternalSaveReach> ReachAfterExternalSaveAsync(HttpContext context, string trustedProxies, ConfigService configService)
+    {
+        var request = context.Request;
+        if (!request.Headers.ContainsKey("Origin"))
+        {
+            // The same places the API key handler reads: query, header, Bearer.
+            string? key = request.Query[Sportarr.Api.Constants.AuthenticationConstants.ApiKeyQueryParam].ToString();
+            if (string.IsNullOrEmpty(key))
+                key = request.Headers[Sportarr.Api.Constants.AuthenticationConstants.ApiKeyHeader].ToString();
+            var authorization = request.Headers.Authorization.ToString();
+            if (string.IsNullOrEmpty(key) && authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+                key = authorization["Bearer ".Length..].Trim();
+
+            if (await configService.ValidateApiKeyAsync(key))
+                return ExternalSaveReach.Reaches;
+        }
+
+        if (!Sportarr.Api.Middleware.ConnectionPeer.IsTrustedProxy(context, trustedProxies, legacyPrivateTrust: false))
+            return ExternalSaveReach.UnlistedPeer;
+
+        return string.IsNullOrEmpty(Sportarr.Api.Middleware.DynamicAuthenticationMiddleware.ReadProxyUserHeader(context))
+            ? ExternalSaveReach.NoSignInHeader
+            : ExternalSaveReach.Reaches;
+    }
+
     public static IEndpointRouteBuilder MapSettingsEndpoints(this IEndpointRouteBuilder app)
     {
 app.MapGet("/api/config", async (ConfigService configService) =>
@@ -134,6 +173,8 @@ app.MapGet("/api/settings", async (ConfigService configService, SportarrDbContex
             Password = "",
             ApiKey = config.ApiKey,
             CertificateValidation = config.CertificateValidation.ToLower(),
+            TrustedProxies = config.TrustedProxies ?? "",
+            LegacyProxyTrust = config.ExternalAuthLegacyProxyTrust,
             // Never echo the stored hash/salt/iterations to the browser.
             // Echoing them back caused a round-trip bug where the frontend
             // would re-submit the old hash on every save, and the PUT
@@ -396,6 +437,56 @@ app.MapPut("/api/settings", async (AppSettings updatedSettings, ConfigService co
         }
     }
 
+    // External authentication reads sign-in headers only from a trusted
+    // proxy. Refuse a list that names no proxy, or the setting would trust
+    // nobody and every browser would be locked out.
+    if (securitySettings != null)
+    {
+        var trustedProxies = securitySettings.TrustedProxies?.Trim() ?? config.TrustedProxies ?? "";
+        var proxyNetworks = Sportarr.Api.Helpers.SsrfGuard.ParseTrustedProxies(trustedProxies, out var invalidProxies, out var tooWideProxies);
+        if (invalidProxies.Count > 0)
+        {
+            logger.LogWarning("[CONFIG] Rejected: Trusted proxies holds an entry that is not an IP address or CIDR range");
+            return Results.BadRequest(new { error = $"Trusted proxies: \"{invalidProxies[0]}\" is not a full IP address or CIDR range." });
+        }
+
+        if (tooWideProxies.Count > 0)
+        {
+            logger.LogWarning("[CONFIG] Rejected: Trusted proxies holds a range that is too wide");
+            return Results.BadRequest(new { error = $"Trusted proxies: \"{tooWideProxies[0]}\" is too wide. Use /{Sportarr.Api.Helpers.SsrfGuard.MinimumProxyPrefixIPv4} or longer for IPv4 and /{Sportarr.Api.Helpers.SsrfGuard.MinimumProxyPrefixIPv6} or longer for IPv6." });
+        }
+
+        var wasExternal = string.Equals(config.AuthenticationMethod, "external", StringComparison.OrdinalIgnoreCase);
+        var savesExternal = string.Equals(securitySettings.AuthenticationMethod ?? config.AuthenticationMethod, "external", StringComparison.OrdinalIgnoreCase);
+        // An install that used External before this setting existed may
+        // keep saving with an empty list. It has a health warning instead.
+        var keepsLegacyTrust = config.ExternalAuthLegacyProxyTrust && wasExternal;
+        if (savesExternal && proxyNetworks.Count == 0 && !keepsLegacyTrust)
+        {
+            logger.LogWarning("[CONFIG] Rejected: Cannot enable external authentication without trusted proxies");
+            return Results.BadRequest(new { error = "Trusted proxies is required for External authentication. Enter the address of your reverse proxy." });
+        }
+
+        // After this save, a browser gets in only through a listed proxy that
+        // sends a sign-in header. Refuse a save that this browser could not
+        // make again.
+        var changesProxyTrust = savesExternal &&
+                                (!wasExternal || !string.Equals(trustedProxies, config.TrustedProxies ?? "", StringComparison.Ordinal));
+        var reach = changesProxyTrust
+            ? await ReachAfterExternalSaveAsync(httpContext, trustedProxies, configService)
+            : ExternalSaveReach.Reaches;
+        if (reach != ExternalSaveReach.Reaches)
+        {
+            logger.LogWarning("[CONFIG] Rejected: Trusted proxies save would lock out the connection that made it ({Reason})", reach);
+            return Results.BadRequest(new
+            {
+                error = reach == ExternalSaveReach.NoSignInHeader
+                    ? "Your proxy did not send a sign-in header on this request. Sign in through your proxy, then save again."
+                    : "This connection does not come through a trusted proxy. Saving would lock you out. Open Sportarr through your proxy, or add this address."
+            });
+        }
+    }
+
     // Handle password hashing if needed
     // Only call SetCredentialsAsync when BOTH username AND password are provided (user is setting new credentials)
     // If only username is provided (no password), it's just a settings save - credentials are managed via config.xml
@@ -465,6 +556,19 @@ app.MapPut("/api/settings", async (AppSettings updatedSettings, ConfigService co
             config.AuthenticationRequired = securitySettings.AuthenticationRequired ?? config.AuthenticationRequired;
             config.Username = securitySettings.Username ?? config.Username;
             config.CertificateValidation = securitySettings.CertificateValidation ?? config.CertificateValidation;
+            if (securitySettings.TrustedProxies != null)
+            {
+                config.TrustedProxies = securitySettings.TrustedProxies.Trim();
+            }
+
+            // The private-network fallback ends once a list is set, or once
+            // External is turned off. LegacyProxyTrust from the client is
+            // never read.
+            if (!string.Equals(config.AuthenticationMethod, "external", StringComparison.OrdinalIgnoreCase) ||
+                Sportarr.Api.Helpers.SsrfGuard.ParseTrustedProxies(config.TrustedProxies).Count > 0)
+            {
+                config.ExternalAuthLegacyProxyTrust = false;
+            }
 
             // Don't overwrite API key from frontend (it's read-only, managed by regenerate endpoint)
 
@@ -817,6 +921,8 @@ app.MapPut("/api/settings", async (AppSettings updatedSettings, ConfigService co
             Password = "", // Never store plaintext
             ApiKey = freshConfig.ApiKey ?? "",
             CertificateValidation = freshConfig.CertificateValidation?.ToLower() ?? "enabled",
+            TrustedProxies = freshConfig.TrustedProxies ?? "",
+            LegacyProxyTrust = freshConfig.ExternalAuthLegacyProxyTrust,
             PasswordHash = freshConfig.PasswordHash ?? "",
             PasswordSalt = freshConfig.PasswordSalt ?? "",
             PasswordIterations = freshConfig.PasswordIterations > 0 ? freshConfig.PasswordIterations : 10000
@@ -869,6 +975,24 @@ app.MapPost("/api/settings/apikey/regenerate", async (ConfigService configServic
     var newApiKey = await configService.RegenerateApiKeyAsync();
     logger.LogWarning("[API KEY] API key regenerated and saved to config.xml - all connected applications must be updated!");
     return Results.Ok(new { apiKey = newApiKey, message = "API key regenerated successfully. Update all connected applications (Prowlarr, download clients, etc.) with the new key." });
+});
+
+// API: The address this request came from, for the Trusted proxies field.
+// This is the TCP peer, not a forwarded address. Behind a reverse proxy it
+// is the proxy.
+app.MapGet("/api/settings/connection-peer", (HttpContext httpContext) =>
+{
+    var peer = Sportarr.Api.Middleware.ConnectionPeer.GetPeerAddress(httpContext);
+    if (peer != null && peer.IsIPv4MappedToIPv6)
+    {
+        peer = peer.MapToIPv4();
+    }
+
+    // Forwarded means a proxy carried the request. Without that, the peer
+    // is the browser itself, and trusting it would lock the browser out.
+    var forwarded = Sportarr.Api.Middleware.DynamicAuthenticationMiddleware.HasForwardingHeaders(httpContext) ||
+                    !string.IsNullOrEmpty(Sportarr.Api.Middleware.DynamicAuthenticationMiddleware.ReadProxyUserHeader(httpContext));
+    return Results.Ok(new { address = peer?.ToString() ?? "", forwarded });
 });
 
         return app;

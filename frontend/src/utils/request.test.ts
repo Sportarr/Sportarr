@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { createRequestUrl, getImageUrl } from './request';
+import { createRequestUrl, getImageUrl, safeExternalUrl } from './request';
 
 describe('Request URL Builder (UrlBase Support)', () => {
   let originalWindow: any;
@@ -66,5 +66,21 @@ describe('Request URL Builder (UrlBase Support)', () => {
       delete (window as any).Sportarr;
       expect(getImageUrl('error.png')).toBe('/error.png');
     });
+  });
+});
+
+describe('safeExternalUrl', () => {
+  it('keeps http and https addresses', () => {
+    expect(safeExternalUrl('https://indexer.example/details/1')).toBe('https://indexer.example/details/1');
+    expect(safeExternalUrl('http://indexer.example/details/1')).toBe('http://indexer.example/details/1');
+  });
+
+  it('refuses other schemes and text that is not a URL', () => {
+    expect(safeExternalUrl('javascript:alert(1)')).toBeNull();
+    expect(safeExternalUrl(' JavaScript:alert(1)')).toBeNull();
+    expect(safeExternalUrl('data:text/html,<script>alert(1)</script>')).toBeNull();
+    expect(safeExternalUrl('/details/1')).toBeNull();
+    expect(safeExternalUrl('')).toBeNull();
+    expect(safeExternalUrl(undefined)).toBeNull();
   });
 });

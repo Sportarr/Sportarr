@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
+using System.Threading;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
@@ -211,6 +212,19 @@ internal sealed class PartIdentityIntegrationHarness : IAsyncDisposable
         public System.Collections.Concurrent.ConcurrentQueue<Uri> SourceRequests { get; } = new();
         public List<string> UnexpectedRequests { get; } = new();
         public System.Collections.Concurrent.ConcurrentQueue<string> ReleaseChoiceBodies { get; } = new();
+
+        private Func<Task>? _onIndexerSearch;
+
+        /// <summary>
+        /// Runs once, on the first indexer search request, before the response
+        /// is built. It lets a test run a pass while the search waits.
+        /// </summary>
+        public Func<Task>? OnIndexerSearch
+        {
+            get => _onIndexerSearch;
+            set => _onIndexerSearch = value;
+        }
+
         public HttpClient CreateClient(string name) => new(this, false);
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -224,16 +238,21 @@ internal sealed class PartIdentityIntegrationHarness : IAsyncDisposable
             return await SendOtherAsync(request);
         }
 
-        private Task<HttpResponseMessage> SendOtherAsync(HttpRequestMessage request)
+        private async Task<HttpResponseMessage> SendOtherAsync(HttpRequestMessage request)
         {
             var uri = request.RequestUri!;
             if (uri.Host == "sportarr.net" &&
                 uri.AbsolutePath.StartsWith("/api/metadata/agents/episode/", StringComparison.Ordinal))
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {
-                    Content = new StringContent("{\"episode_number\":1,\"episode_number_authoritative\":true}", Encoding.UTF8, "application/json") });
+                return new HttpResponseMessage(HttpStatusCode.OK) {
+                    Content = new StringContent("{\"episode_number\":1,\"episode_number_authoritative\":true}", Encoding.UTF8, "application/json") };
             if (uri.Host == "part-source.invalid") SourceRequests.Enqueue(uri);
             if (uri.Host == "part-source.invalid" && SearchResults != null && uri.Query.Contains("t=search"))
             {
+                // The search and the hook share one SportarrDbContext, so the
+                // hook may run at most once.
+                var hook = Interlocked.Exchange(ref _onIndexerSearch, null);
+                if (hook != null)
+                    await hook();
                 var items = SearchResults.Select(r => new System.Xml.Linq.XElement("item",
                     new System.Xml.Linq.XElement("title", r.Title),
                     new System.Xml.Linq.XElement("guid", r.Guid ?? ""),
@@ -244,16 +263,16 @@ internal sealed class PartIdentityIntegrationHarness : IAsyncDisposable
                     new System.Xml.Linq.XElement("pubDate", r.PublishDate.ToString("R"))));
                 var doc = new System.Xml.Linq.XDocument(new System.Xml.Linq.XElement("rss",
                     new System.Xml.Linq.XElement("channel", items)));
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {
-                    Content = new StringContent(doc.ToString(), Encoding.UTF8, "application/rss+xml") });
+                return new HttpResponseMessage(HttpStatusCode.OK) {
+                    Content = new StringContent(doc.ToString(), Encoding.UTF8, "application/rss+xml") };
             }
             if (uri.Host == "part-source.invalid" && uri.AbsolutePath == "/api" && RssResponse != null)
             {
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {
-                    Content = new StringContent(RssResponse, Encoding.UTF8, "application/rss+xml") });
+                return new HttpResponseMessage(HttpStatusCode.OK) {
+                    Content = new StringContent(RssResponse, Encoding.UTF8, "application/rss+xml") };
             }
-            if (uri.Host == "part-source.invalid") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {
-                Content = new StringContent("<?xml version=\"1.0\"?><nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\"><file poster=\"fixture\" subject=\"fixture\" date=\"1599004800\"><groups><group>alt.test</group></groups><segments><segment bytes=\"4096\" number=\"1\">fixture@invalid</segment></segments></file></nzb>", Encoding.UTF8, "application/x-nzb") });
+            if (uri.Host == "part-source.invalid") return new HttpResponseMessage(HttpStatusCode.OK) {
+                Content = new StringContent("<?xml version=\"1.0\"?><nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\"><file poster=\"fixture\" subject=\"fixture\" date=\"1599004800\"><groups><group>alt.test</group></groups><segments><segment bytes=\"4096\" number=\"1\">fixture@invalid</segment></segments></file></nzb>", Encoding.UTF8, "application/x-nzb") };
             if (uri.Host == "part-client.invalid" && uri.Query.Contains("mode=history") &&
                 uri.Query.Contains("nzo_ids=") && FailedDownloadId != null)
             {
@@ -261,8 +280,8 @@ internal sealed class PartIdentityIntegrationHarness : IAsyncDisposable
                     new { nzo_id = FailedDownloadId, status = "Failed", fail_message = FailMessage ?? "",
                         storage = "", category = "sportarr", bytes = 0L }
                 } } });
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {
-                    Content = new StringContent(json, Encoding.UTF8, "application/json") });
+                return new HttpResponseMessage(HttpStatusCode.OK) {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json") };
             }
             if (uri.Host == "part-client.invalid" && uri.Query.Contains("mode=history") && CompletedDownloadPath != null)
             {
@@ -270,15 +289,15 @@ internal sealed class PartIdentityIntegrationHarness : IAsyncDisposable
                     new { nzo_id = CompletedDownloadId, status = "Completed", storage = CompletedDownloadPath,
                         category = "sportarr", bytes = 4096L }
                 } } });
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {
-                    Content = new StringContent(json, Encoding.UTF8, "application/json") });
+                return new HttpResponseMessage(HttpStatusCode.OK) {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json") };
             }
             if (uri.Host == "part-client.invalid")
             {
                 var add = uri.Query.Contains("mode=addfile") || uri.Query.Contains("mode=addurl");
                 if (add) ClientAdds++;
                 var json = add ? "{\"status\":true,\"nzo_ids\":[\"part-job-" + ClientAdds + "\"]}" : "{\"status\":true,\"queue\":{\"slots\":[]},\"history\":{\"slots\":[]}}";
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") });
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
             }
             UnexpectedRequests.Add(uri.GetLeftPart(UriPartial.Path));
             throw new InvalidOperationException("The part identity test attempted an unconfigured HTTP request.");

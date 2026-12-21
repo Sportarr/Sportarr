@@ -1333,6 +1333,9 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
                     b.Property<string>("PartsBeforeFullEvent")
                         .HasColumnType("text");
 
+                    b.Property<bool>("PreemptedSearchPending")
+                        .HasColumnType("boolean");
+
                     b.Property<string>("Quality")
                         .HasColumnType("text");
 
@@ -2189,6 +2192,18 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
                         .HasMaxLength(1000)
                         .HasColumnType("character varying(1000)");
 
+                    b.Property<DateTime?>("MeasuredAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<long?>("MeasuredBitRate")
+                        .HasColumnType("bigint");
+
+                    b.Property<double?>("MeasuredFrameRate")
+                        .HasColumnType("double precision");
+
+                    b.Property<int?>("MeasuredHeight")
+                        .HasColumnType("integer");
+
                     b.Property<string>("Name")
                         .IsRequired()
                         .HasMaxLength(500)
@@ -2196,6 +2211,9 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
 
                     b.Property<int>("QualityScore")
                         .HasColumnType("integer");
+
+                    b.Property<bool>("QualityScoreIsManual")
+                        .HasColumnType("boolean");
 
                     b.Property<int>("SourceId")
                         .HasColumnType("integer");
@@ -2432,6 +2450,9 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
                         .HasAnnotation("Relational:JsonPropertyName", "strPoster");
 
                     b.Property<int>("PreseasonTeamMode")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("Priority")
                         .HasColumnType("integer");
 
                     b.Property<int?>("QualityProfileId")
@@ -4076,6 +4097,9 @@ namespace Sportarr.Api.Migrations.Postgres.Migrations
                         .HasMaxLength(20)
                         .HasColumnType("character varying(20)")
                         .HasAnnotation("Relational:JsonPropertyName", "strColour1");
+
+                    b.Property<int>("Priority")
+                        .HasColumnType("integer");
 
                     b.Property<string>("SecondaryColor")
                         .HasMaxLength(20)

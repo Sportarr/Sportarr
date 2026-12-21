@@ -1,16 +1,24 @@
 using System.Net;
 using System.Text.Json;
+using FluentValidation;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using FluentAssertions;
 using Moq;
 using Sportarr.Api.Data;
+using Sportarr.Api.Endpoints;
 using Sportarr.Api.Models;
 using Sportarr.Api.Services;
+using Sportarr.Api.Validators;
 
 namespace Sportarr.Api.Tests.Services;
 
@@ -723,6 +731,739 @@ public class DvrCompletedOutputNamingTests
         (await fixture.Db.DvrRecordings.CountAsync()).Should().Be(2, "a completed recording does not rotate to a fallback");
     }
 
+    // Seeds the #499 rotation: a 2h 42m failed capture waits in the recovery folder while a 27-minute tail completes.
+    private static async Task<(DvrRecording Longer, DvrRecording Tail)> SeedRotationPiecesAsync(NamingFixture fixture)
+    {
+        var scheduledEnd = new DateTime(2026, 12, 19, 19, 30, 0, DateTimeKind.Utc);
+        fixture.Recording.Event!.EventDate = new DateTime(2026, 12, 19, 17, 30, 0, DateTimeKind.Utc);
+
+        var tail = fixture.Recording;
+        tail.ScheduledStart = new DateTime(2026, 12, 19, 16, 20, 0, DateTimeKind.Utc);
+        tail.ScheduledEnd = scheduledEnd.AddMinutes(10);
+        tail.ActualStart = new DateTime(2026, 12, 19, 19, 7, 56, DateTimeKind.Utc);
+        tail.ActualEnd = new DateTime(2026, 12, 19, 19, 34, 51, DateTimeKind.Utc);
+        tail.DurationSeconds = 1615;
+        tail.Status = DvrRecordingStatus.Completed;
+        tail.OutputPath = fixture.CreateRecordingFile("rotated-tail.ts");
+
+        var recovery = Path.Combine(fixture.Directory, ".sportarr-dvr-recovery");
+        System.IO.Directory.CreateDirectory(recovery);
+        var longer = new DvrRecording
+        {
+            Id = 37,
+            EventId = tail.EventId,
+            ChannelId = tail.ChannelId,
+            Title = tail.Title,
+            Status = DvrRecordingStatus.Failed,
+            ScheduledStart = tail.ScheduledStart,
+            ScheduledEnd = scheduledEnd,
+            ActualStart = new DateTime(2026, 12, 19, 16, 25, 32, DateTimeKind.Utc),
+            ActualEnd = new DateTime(2026, 12, 19, 19, 7, 46, DateTimeKind.Utc),
+            ErrorMessage = "Recorder exited unexpectedly (code 0)",
+            Quality = "HDTV-1080p",
+            OutputPath = Path.Combine(recovery, "37-long-piece.ts"),
+        };
+        await File.WriteAllBytesAsync(longer.OutputPath, new byte[2 * 1024 * 1024]);
+        fixture.Db.DvrRecordings.Add(longer);
+        await fixture.Db.SaveChangesAsync();
+        return (longer, tail);
+    }
+
+    [Fact]
+    public async Task LongerFailedPieceIsImportedInsteadOfTheShortRotatedTail()
+    {
+        await using var fixture = await NamingFixture.CreateAsync();
+        var (longer, tail) = await SeedRotationPiecesAsync(fixture);
+
+        var imported = await fixture.CreateEventDvrService().ImportCompletedRecordingAsync(tail.Id);
+
+        imported.Should().BeFalse("the 27-minute tail loses to the 2h 42m failed piece");
+        fixture.Db.ChangeTracker.Clear();
+        var promoted = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == longer.Id);
+        promoted.Status.Should().Be(DvrRecordingStatus.Imported);
+        promoted.OutputPath.Should().NotContain(".sportarr-dvr-recovery");
+        File.Exists(promoted.OutputPath).Should().BeTrue();
+        (await fixture.Db.EventFiles.SingleAsync()).FilePath.Should().Be(promoted.OutputPath);
+        (await fixture.Db.Events.SingleAsync()).FilePath.Should().Be(promoted.OutputPath);
+
+        var ignored = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == tail.Id);
+        ignored.Status.Should().Be(DvrRecordingStatus.Ignored);
+        ignored.ErrorMessage.Should().Contain("37");
+        ignored.ErrorMessage.Should().Contain("2h 42m");
+        ignored.ErrorMessage.Should().Contain("27m");
+        ignored.OutputPath.Should().Contain(".sportarr-dvr-recovery");
+        File.Exists(ignored.OutputPath).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task TailImportReportsSupersededWhenTheLongerPieceWins()
+    {
+        await using var fixture = await NamingFixture.CreateAsync();
+        var (longer, tail) = await SeedRotationPiecesAsync(fixture);
+
+        var outcome = await fixture.CreateEventDvrService().ImportCompletedRecordingWithOutcomeAsync(tail.Id);
+
+        outcome.Should().Be(RecordingImportOutcome.Superseded,
+            "the 2h 42m failed piece was imported instead of the 27-minute tail");
+        fixture.Db.ChangeTracker.Clear();
+        (await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == longer.Id)).Status
+            .Should().Be(DvrRecordingStatus.Imported);
+        var ignored = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == tail.Id);
+        ignored.Status.Should().Be(DvrRecordingStatus.Ignored);
+        ignored.ErrorMessage.Should().Contain("37", "the stored message names the recording imported instead");
+    }
+
+    [Fact]
+    public async Task ResolvedChoiceRowDoesNotMakeTheTailWait()
+    {
+        await using var fixture = await NamingFixture.CreateAsync();
+        var (longer, tail) = await SeedRotationPiecesAsync(fixture);
+        var plainPath = Path.Combine(fixture.Directory, "37-piece.ts");
+        File.Move(longer.OutputPath!, plainPath);
+        longer.Status = DvrRecordingStatus.Completed;
+        longer.DurationSeconds = 9734;
+        longer.OutputPath = plainPath;
+        longer.ErrorMessage = null;
+        // The user settled the choice for recording 37. The row stays
+        // behind, resolved, while the recording is still Completed.
+        fixture.Db.PendingImports.Add(new PendingImport
+        {
+            DownloadId = "dvr-37",
+            Title = "37-piece.ts",
+            FilePath = plainPath,
+            Size = 2 * 1024 * 1024,
+            Quality = longer.Quality,
+            SuggestedEventId = tail.EventId,
+            Protocol = "DVR",
+            Status = PendingImportStatus.Completed,
+            ResolvedAt = DateTime.UtcNow,
+        });
+        await fixture.Db.SaveChangesAsync();
+
+        var outcome = await fixture.CreateEventDvrService().ImportCompletedRecordingWithOutcomeAsync(tail.Id);
+
+        outcome.Should().Be(RecordingImportOutcome.Superseded,
+            "a resolved choice row must not hold the tail while recording 37 can still import");
+        fixture.Db.ChangeTracker.Clear();
+        var promoted = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == longer.Id);
+        promoted.Status.Should().Be(DvrRecordingStatus.Imported);
+        promoted.OutputPath.Should().Be(plainPath);
+        File.Exists(promoted.OutputPath).Should().BeTrue();
+        (await fixture.Db.EventFiles.SingleAsync()).FilePath.Should().Be(promoted.OutputPath);
+        var ignored = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == tail.Id);
+        ignored.Status.Should().Be(DvrRecordingStatus.Ignored);
+        ignored.ErrorMessage.Should().Contain("37");
+        ignored.OutputPath.Should().Contain(".sportarr-dvr-recovery");
+        File.Exists(ignored.OutputPath).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task TailImportWaitsWhileALongerCaptureOfTheWindowIsStillRecording()
+    {
+        await using var fixture = await NamingFixture.CreateAsync();
+        var (longer, tail) = await SeedRotationPiecesAsync(fixture);
+        // The 2h 42m capture is still running on its channel, not Failed yet.
+        var runningPath = Path.Combine(fixture.Directory, "37-long-piece.ts");
+        File.Move(longer.OutputPath!, runningPath);
+        longer.Status = DvrRecordingStatus.Recording;
+        longer.OutputPath = runningPath;
+        longer.ActualEnd = null;
+        longer.ErrorMessage = null;
+        await fixture.Db.SaveChangesAsync();
+
+        var service = fixture.CreateEventDvrService();
+
+        (await service.ImportCompletedRecordingAsync(tail.Id)).Should().BeFalse(
+            "the tail must not import over a capture of the same window still running");
+
+        fixture.Db.ChangeTracker.Clear();
+        (await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == tail.Id)).Status
+            .Should().Be(DvrRecordingStatus.Completed);
+        (await fixture.Db.EventFiles.CountAsync()).Should().Be(0,
+            "the running capture decides what the event gets");
+
+        // The capture ends. The next import takes the longer piece. The row
+        // is detached after the clear above, so Update re-attaches it.
+        longer.Status = DvrRecordingStatus.Completed;
+        longer.ActualEnd = new DateTime(2026, 12, 19, 19, 7, 46, DateTimeKind.Utc);
+        longer.DurationSeconds = 9734;
+        fixture.Db.DvrRecordings.Update(longer);
+        await fixture.Db.SaveChangesAsync();
+
+        (await service.ImportCompletedRecordingAsync(tail.Id)).Should().BeFalse();
+
+        fixture.Db.ChangeTracker.Clear();
+        var promoted = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == longer.Id);
+        promoted.Status.Should().Be(DvrRecordingStatus.Imported);
+        promoted.OutputPath.Should().Be(runningPath);
+        var ignored = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == tail.Id);
+        ignored.Status.Should().Be(DvrRecordingStatus.Ignored);
+        ignored.ErrorMessage.Should().Contain("37");
+        (await fixture.Db.EventFiles.SingleAsync()).FilePath.Should().Be(runningPath);
+    }
+
+    [Fact]
+    public async Task ResolvedChoiceRowDoesNotHoldTheRecordingFromOpeningAChoice()
+    {
+        await using var fixture = await NamingFixture.CreateAsync();
+        var (longer, tail) = await SeedRotationPiecesAsync(fixture);
+        var plainPath = Path.Combine(fixture.Directory, "37-piece.ts");
+        File.Move(longer.OutputPath!, plainPath);
+        longer.Status = DvrRecordingStatus.Completed;
+        longer.DurationSeconds = 9734;
+        longer.OutputPath = plainPath;
+        longer.ErrorMessage = null;
+        // An indexer file holds the part, and the user settled an earlier
+        // choice for recording 37. The settled row stays behind, resolved.
+        var indexerPath = fixture.CreateRecordingFile("match.WEBDL-1080p.mkv");
+        fixture.Db.EventFiles.Add(new EventFile
+        {
+            EventId = tail.EventId!.Value,
+            FilePath = indexerPath,
+            Quality = "WEBDL-1080p",
+            Added = longer.ActualEnd!.Value.AddMinutes(-1),
+            Exists = true,
+        });
+        fixture.Db.PendingImports.Add(new PendingImport
+        {
+            DownloadId = "dvr-37",
+            Title = "37-piece.ts",
+            FilePath = plainPath,
+            Size = 2 * 1024 * 1024,
+            Quality = longer.Quality,
+            SuggestedEventId = tail.EventId,
+            Protocol = "DVR",
+            Status = PendingImportStatus.Completed,
+            ResolvedAt = DateTime.UtcNow,
+        });
+        await fixture.Db.SaveChangesAsync();
+
+        var imported = await fixture.CreateEventDvrService().ImportCompletedRecordingAsync(longer.Id);
+
+        imported.Should().BeFalse("the indexer file holds the part, so the user chooses");
+        fixture.Db.ChangeTracker.Clear();
+        var choice = await fixture.Db.PendingImports.SingleAsync(p => p.Status == PendingImportStatus.Pending);
+        choice.DownloadId.Should().Be("dvr-37", "a settled choice row must not hold the recording");
+        (await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == longer.Id)).Status
+            .Should().Be(DvrRecordingStatus.Completed);
+    }
+
+    [Fact]
+    public async Task ManualImportOfTheTailAnswersSupersededWithTheWinnersMessage()
+    {
+        await using var fixture = await NamingFixture.CreateAsync();
+        var (longer, tail) = await SeedRotationPiecesAsync(fixture);
+
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Testing" });
+        builder.WebHost.UseTestServer();
+        builder.Logging.ClearProviders();
+        builder.Services.AddSingleton(fixture.CreateConfigService());
+        builder.Services.AddValidatorsFromAssemblyContaining<ScheduleDvrRecordingRequestValidator>();
+        builder.Services.AddSingleton(fixture.CreateEventDvrService());
+        builder.Services.AddSingleton(fixture.Db);
+        // The other DVR endpoints infer these services at map time. The
+        // import must not resolve them.
+        foreach (var type in new[]
+        {
+            typeof(DvrRecordingService), typeof(DvrQualityScoreCalculator),
+            typeof(IptvOrgSyncService), typeof(EventChannelResolverService), typeof(DvrAutoSchedulerService),
+            typeof(DvrChannelReresolveService), typeof(FFmpegRecorderService), typeof(DiskSpaceService)
+        })
+        {
+            builder.Services.AddScoped(type, _ => throw new InvalidOperationException("The import must not resolve unrelated services."));
+        }
+        await using var app = builder.Build();
+        app.MapDvrEndpoints();
+        await app.StartAsync();
+
+        using var response = await app.GetTestClient().PostAsync($"/api/dvr/recordings/{tail.Id}/import", null);
+
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var body = json.RootElement;
+        body.GetProperty("success").GetBoolean().Should().BeTrue();
+        body.GetProperty("superseded").GetBoolean().Should().BeTrue();
+        body.GetProperty("message").GetString().Should().Contain("37",
+            "the reply names the recording imported instead");
+
+        fixture.Db.ChangeTracker.Clear();
+        (await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == longer.Id)).Status
+            .Should().Be(DvrRecordingStatus.Imported);
+        (await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == tail.Id)).Status
+            .Should().Be(DvrRecordingStatus.Ignored);
+    }
+
+    [Fact]
+    public async Task PromotedCaptureLandsInItsEventFolderBesideTheTail()
+    {
+        await using var fixture = await NamingFixture.CreateAsync();
+        var (longer, tail) = await SeedRotationPiecesAsync(fixture);
+
+        // League and season folders on: the tail's completed file sits in
+        // the event folder, the way GenerateOutputPathAsync writes it.
+        var settings = await fixture.Db.MediaManagementSettings.SingleAsync();
+        settings.CreateLeagueFolders = true;
+        settings.CreateSeasonFolders = true;
+        settings.LeagueFolderFormat = "{League}";
+        settings.SeasonFolderFormat = "Season {Season}";
+        await fixture.Db.SaveChangesAsync();
+        var eventFolder = Path.Combine(fixture.Directory, "Fixture League", "Season 2026");
+        System.IO.Directory.CreateDirectory(eventFolder);
+        var tailPath = Path.Combine(eventFolder, "rotated-tail.ts");
+        File.Move(tail.OutputPath!, tailPath);
+        tail.OutputPath = tailPath;
+        await fixture.Db.SaveChangesAsync();
+
+        var imported = await fixture.CreateEventDvrService().ImportCompletedRecordingAsync(tail.Id);
+
+        imported.Should().BeFalse("the 27-minute tail loses to the 2h 42m failed piece");
+        fixture.Db.ChangeTracker.Clear();
+        var promoted = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == longer.Id);
+        promoted.Status.Should().Be(DvrRecordingStatus.Imported);
+        Path.GetDirectoryName(promoted.OutputPath).Should().Be(eventFolder,
+            "the promoted capture lands beside the tail, in the event folder");
+        File.Exists(promoted.OutputPath).Should().BeTrue();
+        (await fixture.Db.EventFiles.SingleAsync()).FilePath.Should().Be(promoted.OutputPath);
+        (await fixture.Db.Events.SingleAsync()).FilePath.Should().Be(promoted.OutputPath);
+
+        var ignored = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == tail.Id);
+        ignored.Status.Should().Be(DvrRecordingStatus.Ignored);
+        ignored.OutputPath.Should().Contain(".sportarr-dvr-recovery");
+        File.Exists(ignored.OutputPath).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task SweepImportsTheLongerPieceAndASecondSweepLeavesItInPlace()
+    {
+        await using var fixture = await NamingFixture.CreateAsync();
+        var (longer, tail) = await SeedRotationPiecesAsync(fixture);
+
+        var service = fixture.CreateEventDvrService();
+
+        (await service.ImportAllCompletedRecordingsAsync()).Should().Be(0);
+        (await service.ImportAllCompletedRecordingsAsync()).Should().Be(0);
+
+        fixture.Db.ChangeTracker.Clear();
+        (await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == longer.Id)).Status
+            .Should().Be(DvrRecordingStatus.Imported);
+        var ignored = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == tail.Id);
+        ignored.Status.Should().Be(DvrRecordingStatus.Ignored);
+        ignored.OutputPath.Should().Contain(".sportarr-dvr-recovery");
+        var file = await fixture.Db.EventFiles.SingleAsync();
+        file.IsIptvRecording.Should().BeTrue();
+        new FileInfo(file.FilePath).Length.Should().Be(2 * 1024 * 1024,
+            "the event file is the longer capture, not the tail");
+        (await fixture.Db.Events.SingleAsync()).FilePath.Should().Be(file.FilePath);
+    }
+
+    [Fact]
+    public async Task LongerCompletedPieceWinsOverAShorterTailOnManualImport()
+    {
+        await using var fixture = await NamingFixture.CreateAsync();
+        var (longer, tail) = await SeedRotationPiecesAsync(fixture);
+        var plainPath = Path.Combine(fixture.Directory, "37-piece.ts");
+        File.Move(longer.OutputPath!, plainPath);
+        longer.Status = DvrRecordingStatus.Completed;
+        longer.DurationSeconds = 9734;
+        longer.OutputPath = plainPath;
+        longer.ErrorMessage = null;
+        await fixture.Db.SaveChangesAsync();
+
+        var imported = await fixture.CreateEventDvrService().ImportCompletedRecordingAsync(tail.Id);
+
+        imported.Should().BeFalse();
+        fixture.Db.ChangeTracker.Clear();
+        var promoted = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == longer.Id);
+        promoted.Status.Should().Be(DvrRecordingStatus.Imported);
+        promoted.OutputPath.Should().NotContain(".sportarr-dvr-recovery");
+        File.Exists(promoted.OutputPath).Should().BeTrue();
+        (await fixture.Db.EventFiles.SingleAsync()).FilePath.Should().Be(promoted.OutputPath);
+        (await fixture.Db.Events.SingleAsync()).FilePath.Should().Be(promoted.OutputPath);
+
+        var ignored = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == tail.Id);
+        ignored.Status.Should().Be(DvrRecordingStatus.Ignored);
+        ignored.ErrorMessage.Should().Contain("37");
+        ignored.ErrorMessage.Should().Contain("2h 42m");
+        ignored.ErrorMessage.Should().Contain("27m");
+        ignored.OutputPath.Should().Contain(".sportarr-dvr-recovery");
+        File.Exists(ignored.OutputPath).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task ShorterOrMissingSiblingDoesNotChangeTheImport()
+    {
+        await using var fixture = await NamingFixture.CreateAsync();
+        var (longer, tail) = await SeedRotationPiecesAsync(fixture);
+        File.Delete(longer.OutputPath!);
+        longer.OutputPath = null;
+        var shortSiblingPath = fixture.CreateRecordingFile("short-sibling.ts");
+        fixture.Db.DvrRecordings.Add(new DvrRecording
+        {
+            Id = 38,
+            EventId = tail.EventId,
+            ChannelId = tail.ChannelId,
+            Title = tail.Title,
+            Status = DvrRecordingStatus.Failed,
+            ScheduledStart = longer.ScheduledStart,
+            ScheduledEnd = longer.ScheduledEnd,
+            ActualStart = new DateTime(2026, 12, 19, 18, 0, 0, DateTimeKind.Utc),
+            ActualEnd = new DateTime(2026, 12, 19, 18, 10, 0, DateTimeKind.Utc),
+            ErrorMessage = "Recorder exited unexpectedly (code 1)",
+            OutputPath = shortSiblingPath,
+        });
+        await fixture.Db.SaveChangesAsync();
+
+        var imported = await fixture.CreateEventDvrService().ImportCompletedRecordingAsync(tail.Id);
+
+        imported.Should().BeTrue();
+        fixture.Db.ChangeTracker.Clear();
+        (await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == tail.Id)).Status
+            .Should().Be(DvrRecordingStatus.Imported);
+        (await fixture.Db.EventFiles.SingleAsync()).FilePath.Should().Be(tail.OutputPath);
+        File.Exists(shortSiblingPath).Should().BeTrue("the shorter failed piece stays where it is");
+    }
+
+    [Fact]
+    public async Task PromotionStopsWhenTheCaptureCannotLeaveTheRecoveryFolder()
+    {
+        await using var fixture = await NamingFixture.CreateAsync();
+        var (longer, _) = await SeedRotationPiecesAsync(fixture);
+        // A folder in the way makes the move out of the recovery folder fail.
+        System.IO.Directory.CreateDirectory(Path.Combine(fixture.Directory, "long-piece.ts"));
+
+        await fixture.Service.PromoteCaptureAsync(longer);
+
+        fixture.Db.ChangeTracker.Clear();
+        var kept = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == longer.Id);
+        kept.Status.Should().Be(DvrRecordingStatus.Failed,
+            "a capture that stayed in the recovery folder must not import from there");
+        kept.OutputPath.Should().Contain(".sportarr-dvr-recovery");
+        File.Exists(kept.OutputPath).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task LongerPieceThatStartedBeforeTheWindowIsStillPromoted()
+    {
+        await using var fixture = await NamingFixture.CreateAsync();
+        var (longer, tail) = await SeedRotationPiecesAsync(fixture);
+        // A manual start can begin a capture before its padded window opens:
+        // recording 37 starts at 16:14, a minute before the 16:15 window.
+        longer.ActualStart = new DateTime(2026, 12, 19, 16, 14, 0, DateTimeKind.Utc);
+        await fixture.Db.SaveChangesAsync();
+
+        var imported = await fixture.CreateEventDvrService().ImportCompletedRecordingAsync(tail.Id);
+
+        imported.Should().BeFalse("the early start still covers the window");
+        fixture.Db.ChangeTracker.Clear();
+        var promoted = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == longer.Id);
+        promoted.Status.Should().Be(DvrRecordingStatus.Imported);
+        promoted.OutputPath.Should().NotContain(".sportarr-dvr-recovery");
+        File.Exists(promoted.OutputPath).Should().BeTrue();
+        (await fixture.Db.EventFiles.SingleAsync()).FilePath.Should().Be(promoted.OutputPath);
+        var ignored = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == tail.Id);
+        ignored.Status.Should().Be(DvrRecordingStatus.Ignored);
+        ignored.ErrorMessage.Should().Contain("37");
+        ignored.ErrorMessage.Should().Contain("27m");
+        ignored.OutputPath.Should().Contain(".sportarr-dvr-recovery");
+        File.Exists(ignored.OutputPath).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task TailIsParkedWhenTheLongerPieceIsAlreadyTheEventsFile()
+    {
+        await using var fixture = await NamingFixture.CreateAsync();
+        var (longer, tail) = await SeedRotationPiecesAsync(fixture);
+        // An indexer file holds the event's part, so recording 37's import
+        // opens a manual choice instead of importing.
+        var indexerPath = fixture.CreateRecordingFile("match.WEBDL-1080p.mkv");
+        fixture.Db.EventFiles.Add(new EventFile
+        {
+            EventId = tail.EventId!.Value,
+            FilePath = indexerPath,
+            Quality = "WEBDL-1080p",
+            Added = longer.ActualEnd!.Value.AddMinutes(-1),
+            Exists = true,
+        });
+        await fixture.Db.SaveChangesAsync();
+
+        var service = fixture.CreateEventDvrService();
+
+        // The hook promotes 37; its import opens the choice; the tail waits.
+        (await service.ImportAllCompletedRecordingsAsync()).Should().Be(0);
+        fixture.Db.ChangeTracker.Clear();
+        var promotedRow = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == longer.Id);
+        promotedRow.Status.Should().Be(DvrRecordingStatus.Completed);
+        var promotedPath = promotedRow.OutputPath!;
+        var choice = await fixture.Db.PendingImports.SingleAsync();
+        choice.DownloadId.Should().Be("dvr-37");
+        choice.Status.Should().Be(PendingImportStatus.Pending);
+        (await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == tail.Id)).Status
+            .Should().Be(DvrRecordingStatus.Completed, "the tail waits while the choice is open");
+
+        // The user settles the choice with the recording, the way the accept
+        // endpoint does: the recording becomes the event file and the choice
+        // row stays behind, resolved.
+        var indexerFile = await fixture.Db.EventFiles.SingleAsync();
+        fixture.Db.EventFiles.Remove(indexerFile);
+        File.Delete(indexerFile.FilePath);
+        fixture.Db.EventFiles.Add(new EventFile
+        {
+            EventId = tail.EventId!.Value,
+            FilePath = promotedPath,
+            Quality = "HDTV-1080p",
+            Source = "IPTV",
+            IsIptvRecording = true,
+            Size = new FileInfo(promotedPath).Length,
+            Exists = true,
+        });
+        promotedRow.Status = DvrRecordingStatus.Imported;
+        promotedRow.ImportedAt = DateTime.UtcNow;
+        promotedRow.ErrorMessage = null;
+        choice.Status = PendingImportStatus.Completed;
+        choice.ResolvedAt = DateTime.UtcNow;
+        (await fixture.Db.Events.SingleAsync()).FilePath = promotedPath;
+        await fixture.Db.SaveChangesAsync();
+
+        // The next sweep must park the tail, not import it beside 37's file.
+        (await service.ImportAllCompletedRecordingsAsync()).Should().Be(0);
+
+        fixture.Db.ChangeTracker.Clear();
+        var ignored = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == tail.Id);
+        ignored.Status.Should().Be(DvrRecordingStatus.Ignored);
+        ignored.ErrorMessage.Should().Contain("37");
+        ignored.ErrorMessage.Should().Contain("2h 42m");
+        ignored.ErrorMessage.Should().Contain("27m");
+        ignored.OutputPath.Should().Contain(".sportarr-dvr-recovery");
+        File.Exists(ignored.OutputPath).Should().BeTrue();
+        (await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == longer.Id)).Status
+            .Should().Be(DvrRecordingStatus.Imported);
+        (await fixture.Db.EventFiles.SingleAsync()).FilePath.Should().Be(promotedPath);
+    }
+
+    [Fact]
+    public async Task PromotionCarriesOnWhenTheRollbackOfAFailedSaveAlsoFails()
+    {
+        var interceptor = new FailOneSaveWhenArmed();
+        await using var fixture = await NamingFixture.CreateAsync(interceptor);
+        var (longer, tail) = await SeedRotationPiecesAsync(fixture);
+        // The save after the move out fails, and the file the failed save
+        // leaves behind blocks the move back into the recovery folder. The
+        // capture stays where it landed and the promotion carries on.
+        interceptor.BlockPath = longer.OutputPath;
+        interceptor.Armed = true;
+
+        var imported = await fixture.CreateEventDvrService().ImportCompletedRecordingAsync(tail.Id);
+
+        imported.Should().BeFalse();
+        fixture.Db.ChangeTracker.Clear();
+        var promoted = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == longer.Id);
+        promoted.Status.Should().Be(DvrRecordingStatus.Imported);
+        promoted.OutputPath.Should().NotContain(".sportarr-dvr-recovery");
+        File.Exists(promoted.OutputPath).Should().BeTrue();
+        var ignored = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == tail.Id);
+        ignored.Status.Should().Be(DvrRecordingStatus.Ignored);
+        ignored.OutputPath.Should().Contain(".sportarr-dvr-recovery");
+        File.Exists(ignored.OutputPath).Should().BeTrue();
+    }
+
+    // Issue #499, reviewer round: with DvrSimultaneousChannels = 2 both
+    // copies of one window complete seconds apart (primary 1080p at
+    // 3597 s, redundant 720p at 3600 s). The sweep must not swap them:
+    // the primary stays imported and the copy stays Completed in place.
+    [Fact]
+    public async Task TwoCompleteCopiesSecondsApartKeepThePrimaryAndLeaveTheCopyInPlace()
+    {
+        await using var fixture = await NamingFixture.CreateAsync();
+        var windowStart = new DateTime(2026, 12, 19, 16, 55, 0, DateTimeKind.Utc);
+        var windowEnd = new DateTime(2026, 12, 19, 17, 55, 0, DateTimeKind.Utc);
+        var primary = fixture.Recording;
+        primary.ScheduledStart = windowStart.AddMinutes(5);
+        primary.ScheduledEnd = windowEnd;
+        primary.PostPadding = 0;
+        primary.ActualStart = windowStart.AddSeconds(3);
+        primary.ActualEnd = windowEnd;
+        primary.DurationSeconds = 3597;
+        primary.Status = DvrRecordingStatus.Completed;
+        primary.OutputPath = fixture.CreateRecordingFile("copy-primary.ts");
+
+        var copyPath = fixture.CreateRecordingFile("copy-redundant.ts");
+        var copy = new DvrRecording
+        {
+            Id = 2,
+            EventId = primary.EventId,
+            ChannelId = primary.ChannelId,
+            Title = primary.Title,
+            Status = DvrRecordingStatus.Completed,
+            ScheduledStart = primary.ScheduledStart,
+            ScheduledEnd = primary.ScheduledEnd,
+            PostPadding = 0,
+            ActualStart = windowStart,
+            ActualEnd = windowEnd,
+            DurationSeconds = 3600,
+            Quality = "HDTV-720p",
+            OutputPath = copyPath,
+        };
+        fixture.Db.DvrRecordings.Add(copy);
+        await fixture.Db.SaveChangesAsync();
+
+        var imported = await fixture.CreateEventDvrService().ImportAllCompletedRecordingsAsync();
+
+        imported.Should().Be(1, "only the primary imports; the copy stays Completed in place");
+        fixture.Db.ChangeTracker.Clear();
+        var importedRow = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == primary.Id);
+        importedRow.Status.Should().Be(DvrRecordingStatus.Imported);
+        (await fixture.Db.EventFiles.SingleAsync()).FilePath.Should().Be(importedRow.OutputPath);
+        (await fixture.Db.Events.SingleAsync()).FilePath.Should().Be(importedRow.OutputPath);
+
+        var kept = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == copy.Id);
+        kept.Status.Should().Be(DvrRecordingStatus.Completed,
+            "a full copy seconds behind the primary is not a rotation tail");
+        kept.ImportedAt.Should().BeNull();
+        kept.OutputPath.Should().Be(copyPath);
+        File.Exists(copyPath).Should().BeTrue();
+    }
+
+    // Issue #499, reviewer round: the sweep can reach the tail before the
+    // full copy imports. The copy ran to its own window end, but it is
+    // still a candidate: the tail must not import over it.
+    [Fact]
+    public async Task FullUnimportedCopyRanToItsWindowEndStillBeatsTheTail()
+    {
+        await using var fixture = await NamingFixture.CreateAsync();
+        fixture.Recording.Event!.EventDate = new DateTime(2026, 12, 19, 17, 30, 0, DateTimeKind.Utc);
+        var tail = fixture.Recording;
+        tail.ScheduledStart = new DateTime(2026, 12, 19, 16, 20, 0, DateTimeKind.Utc);
+        tail.ScheduledEnd = new DateTime(2026, 12, 19, 19, 40, 0, DateTimeKind.Utc);
+        tail.ActualStart = new DateTime(2026, 12, 19, 19, 7, 56, DateTimeKind.Utc);
+        tail.ActualEnd = new DateTime(2026, 12, 19, 19, 34, 51, DateTimeKind.Utc);
+        tail.DurationSeconds = 1615;
+        tail.Status = DvrRecordingStatus.Completed;
+        tail.OutputPath = fixture.CreateRecordingFile("rotated-tail.ts");
+
+        var full = new DvrRecording
+        {
+            Id = 37,
+            EventId = tail.EventId,
+            ChannelId = tail.ChannelId,
+            Title = tail.Title,
+            Status = DvrRecordingStatus.Completed,
+            ScheduledStart = new DateTime(2026, 12, 19, 16, 20, 0, DateTimeKind.Utc),
+            ScheduledEnd = new DateTime(2026, 12, 19, 19, 30, 0, DateTimeKind.Utc),
+            PostPadding = 30,
+            ActualStart = new DateTime(2026, 12, 19, 16, 20, 0, DateTimeKind.Utc),
+            ActualEnd = new DateTime(2026, 12, 19, 20, 0, 0, DateTimeKind.Utc),
+            DurationSeconds = 13200,
+            Quality = "HDTV-1080p",
+            OutputPath = fixture.CreateRecordingFile("full-window-copy.ts"),
+        };
+        fixture.Db.DvrRecordings.Add(full);
+        await fixture.Db.SaveChangesAsync();
+
+        var imported = await fixture.CreateEventDvrService().ImportCompletedRecordingAsync(tail.Id);
+
+        imported.Should().BeFalse("the 3h 40m full copy beats the 27-minute tail");
+        fixture.Db.ChangeTracker.Clear();
+        var promoted = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == full.Id);
+        promoted.Status.Should().Be(DvrRecordingStatus.Imported);
+        File.Exists(promoted.OutputPath).Should().BeTrue();
+        (await fixture.Db.EventFiles.SingleAsync()).FilePath.Should().Be(promoted.OutputPath);
+        (await fixture.Db.Events.SingleAsync()).FilePath.Should().Be(promoted.OutputPath);
+
+        var ignored = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == tail.Id);
+        ignored.Status.Should().Be(DvrRecordingStatus.Ignored);
+        ignored.ErrorMessage.Should().Contain("37");
+        ignored.ErrorMessage.Should().Contain("3h 40m");
+        ignored.ErrorMessage.Should().Contain("27m");
+        ignored.OutputPath.Should().Contain(".sportarr-dvr-recovery");
+        File.Exists(ignored.OutputPath).Should().BeTrue();
+    }
+
+    // The promoted capture becomes the event file, so it gets the
+    // post-recording command like any normal completion.
+    [Fact]
+    public async Task PromotedCaptureRunsThePostRecordingCommandOnceWithTheFinalPath()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var work = Path.Combine(Path.GetTempPath(), $"promote-announce-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(work);
+        try
+        {
+            var callLog = Path.Combine(work, "calls.log");
+            var script = Path.Combine(work, "post-recording.sh");
+            await File.WriteAllTextAsync(script,
+                "#!/bin/sh\n" +
+                $"printf '%s|%s|%s|%s\\n' \"$SPORTARR_RECORDING_PATH\" \"$SPORTARR_RECORDING_ID\" \"$SPORTARR_EVENT_ID\" \"$SPORTARR_DURATION_SECONDS\" >> '{callLog}'\n");
+            File.SetUnixFileMode(script,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+            await using var fixture = await NamingFixture.CreateAsync(postRecordingCommand: script);
+            var (longer, _) = await SeedRotationPiecesAsync(fixture);
+
+            await fixture.Service.PromoteCaptureAsync(longer);
+
+            var calls = await WaitForScriptCallsAsync(callLog);
+            calls.Should().NotBeEmpty("the promoted capture announces like a normal completion");
+            // Give a second run time to show up before the count is checked.
+            await Task.Delay(TimeSpan.FromSeconds(1));
+            calls = await File.ReadAllLinesAsync(callLog);
+
+            fixture.Db.ChangeTracker.Clear();
+            var promoted = await fixture.Db.DvrRecordings.SingleAsync(r => r.Id == longer.Id);
+            promoted.Status.Should().Be(DvrRecordingStatus.Completed);
+            calls.Should().ContainSingle()
+                .Which.Should().Be($"{promoted.OutputPath}|37|1|{promoted.DurationSeconds}");
+        }
+        finally
+        {
+            Directory.Delete(work, recursive: true);
+        }
+    }
+
+    private static async Task<string[]> WaitForScriptCallsAsync(string callLog)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(15);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (File.Exists(callLog))
+            {
+                var lines = await File.ReadAllLinesAsync(callLog);
+                if (lines.Length > 0)
+                {
+                    return lines;
+                }
+            }
+            await Task.Delay(100);
+        }
+        return Array.Empty<string>();
+    }
+
+    // Fails one SaveChangesAsync while armed. BlockPath is a file the failed
+    // save leaves behind, in the way of a rollback move.
+    private sealed class FailOneSaveWhenArmed : SaveChangesInterceptor
+    {
+        public bool Armed { get; set; }
+        public string? BlockPath { get; set; }
+        private bool _failed;
+
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (Armed && !_failed)
+            {
+                _failed = true;
+                if (BlockPath != null)
+                    File.WriteAllText(BlockPath, "blocked");
+                throw new IOException("Injected save failure");
+            }
+            return base.SavingChangesAsync(eventData, result, cancellationToken);
+        }
+    }
+
     private sealed class NamingFixture : IAsyncDisposable
     {
         private readonly SqliteConnection _connection;
@@ -795,7 +1536,8 @@ public class DvrCompletedOutputNamingTests
             return new ConfigService(configuration, NullLogger<ConfigService>.Instance);
         }
 
-        public static async Task<NamingFixture> CreateAsync()
+        public static async Task<NamingFixture> CreateAsync(SaveChangesInterceptor? saveInterceptor = null,
+            string? postRecordingCommand = null)
         {
             var directory = Path.Combine(Path.GetTempPath(), $"dvr-completed-name-{Guid.NewGuid():N}");
             System.IO.Directory.CreateDirectory(directory);
@@ -807,11 +1549,16 @@ public class DvrCompletedOutputNamingTests
             var config = new ConfigService(configuration, NullLogger<ConfigService>.Instance);
             var appConfig = await config.GetConfigAsync();
             appConfig.DvrRecordingPath = directory;
+            if (!string.IsNullOrEmpty(postRecordingCommand))
+                appConfig.DvrPostRecordingCommand = postRecordingCommand;
             await config.SaveConfigAsync(appConfig);
 
             var connection = new SqliteConnection("Data Source=:memory:");
             await connection.OpenAsync();
-            var db = new SportarrDbContext(new DbContextOptionsBuilder<SportarrDbContext>().UseSqlite(connection).Options);
+            var options = new DbContextOptionsBuilder<SportarrDbContext>().UseSqlite(connection);
+            if (saveInterceptor != null)
+                options.AddInterceptors(saveInterceptor);
+            var db = new SportarrDbContext(options.Options);
             await db.Database.EnsureCreatedAsync();
 
             var league = new League { Id = 1, Name = "Fixture League", Sport = "Football" };

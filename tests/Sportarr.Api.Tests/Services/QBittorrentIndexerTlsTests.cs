@@ -27,6 +27,29 @@ public sealed class QBittorrentIndexerTlsTests
         Assert.Equal(expectedClient, factory.ClientName);
     }
 
+    // The link belongs to the indexer, so the indexer TLS policy decides.
+    // A public address always keeps certificate validation.
+    [Theory]
+    [InlineData("https://indexer.example.com/file.torrent")]
+    [InlineData("https://8.8.8.8/file.torrent")]
+    [InlineData("http://172.24.8.1/file.torrent")]
+    public async Task TorrentFetchKeepsValidationOutsidePrivateHttpsAddresses(string url)
+    {
+        var factory = new RecordingFactory();
+        var client = new QBittorrentClient(
+            new HttpClient(new FailureHandler()), NullLogger<QBittorrentClient>.Instance, factory);
+        var config = new DownloadClient
+        {
+            Name = "qbit-test", Type = DownloadClientType.QBittorrent,
+            Host = "localhost", Port = 8080,
+            DisableSslCertificateValidation = true
+        };
+
+        await client.AddTorrentWithResultAsync(config, url, "sportarr");
+
+        Assert.Equal("TorrentResolver", factory.ClientName);
+    }
+
     private sealed class RecordingFactory : IHttpClientFactory
     {
         public string? ClientName { get; private set; }

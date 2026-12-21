@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import {
   ArrowPathIcon,
@@ -23,7 +24,19 @@ interface OrphanedEvent {
   fileRecordCount: number;
 }
 
+interface MissingFile {
+  fileId: number;
+  eventId: number;
+  title?: string;
+  eventDate?: string;
+  filePath: string;
+  missingSince: string;
+  leagueId?: number;
+  league?: string;
+}
+
 const ORPHANED_EVENTS_TYPE = 12;
+const MISSING_FILES_TYPE = 22;
 
 const healthCheckTypeNames: { [key: number]: string } = {
   0: 'Root Folder',
@@ -44,7 +57,10 @@ const healthCheckTypeNames: { [key: number]: string } = {
   15: 'Backups',
   16: 'Health Check',
   17: 'Drop Folder',
-  18: 'Hidden File'
+  18: 'Hidden File',
+  22: 'Missing Files',
+  23: 'EPG Guide',
+  24: 'Event Unrecorded'
 };
 
 const levelNames = ['All OK', 'Notice', 'Warning', 'Error'];
@@ -53,7 +69,8 @@ const levelBgColors = ['bg-green-900/20', 'bg-blue-900/20', 'bg-yellow-900/20', 
 const levelBorderColors = ['border-green-700/50', 'border-blue-700/50', 'border-yellow-700/50', 'border-red-700/50'];
 
 export default function SystemHealthPage() {
-  const { data: sharedChecks, dataUpdatedAt, isPending, refetch } = useSystemHealth();
+  const queryClient = useQueryClient();
+  const { data: sharedChecks, dataUpdatedAt, isPending } = useSystemHealth();
   const [frozenChecks, setFrozenChecks] = useState<SystemHealthCheck[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [frozenLastCheck, setFrozenLastCheck] = useState<Date | null>(null);
@@ -61,6 +78,8 @@ export default function SystemHealthPage() {
   const [orphanedEvents, setOrphanedEvents] = useState<OrphanedEvent[] | null>(null);
   const [showOrphaned, setShowOrphaned] = useState(false);
   const [fixingOrphaned, setFixingOrphaned] = useState(false);
+  const [missingFiles, setMissingFiles] = useState<MissingFile[] | null>(null);
+  const [showMissingFiles, setShowMissingFiles] = useState(false);
   const healthChecks = autoRefresh ? sharedChecks ?? [] : frozenChecks;
   const lastCheck = autoRefresh
     ? (dataUpdatedAt ? new Date(dataUpdatedAt) : null)
@@ -81,6 +100,24 @@ export default function SystemHealthPage() {
     setShowOrphaned(next);
     if (next && orphanedEvents === null) {
       await loadOrphanedEvents();
+    }
+  };
+
+  const loadMissingFiles = async () => {
+    try {
+      const { data } = await apiClient.get<MissingFile[]>('/system/health/orphaned-events?missing=true');
+      setMissingFiles(data);
+    } catch (err) {
+      console.error('Failed to load missing files:', err);
+      toast.error('Failed to load missing files');
+    }
+  };
+
+  const toggleMissingFiles = async () => {
+    const next = !showMissingFiles;
+    setShowMissingFiles(next);
+    if (next && missingFiles === null) {
+      await loadMissingFiles();
     }
   };
 
@@ -129,15 +166,22 @@ export default function SystemHealthPage() {
     }
   };
 
-  const loadHealthChecks = async () => {
+  const loadHealthChecks = async (recheck = false) => {
+    // The health pass may have reset a stamped row, so the cached missing
+    // file list is stale. Clear it so the next Show files refetches.
+    setMissingFiles(null);
+    setShowMissingFiles(false);
     try {
       setIsLoading(true);
-      const result = await refetch();
-      if (result.isError) throw result.error;
-      if (result.data) {
-        setFrozenChecks(result.data);
-        setFrozenLastCheck(new Date(result.dataUpdatedAt));
-      }
+      // Only the Refresh button re-checks the disk. The banner poll and the
+      // refetches after Dismiss, Restore, and Fix all stay on the plain
+      // path. The fresh result goes straight into the shared cache instead
+      // of a hook refetch.
+      const { data } = await apiClient.get<SystemHealthCheck[]>(
+        recheck ? '/system/health?recheck=true' : '/system/health');
+      queryClient.setQueryData<SystemHealthCheck[]>(['system', 'health'], data);
+      setFrozenChecks(data);
+      setFrozenLastCheck(new Date());
     } catch (error) {
       console.error('Failed to load health checks:', error);
     } finally {
@@ -200,7 +244,7 @@ export default function SystemHealthPage() {
               Auto-refresh
             </label>
             <button
-              onClick={loadHealthChecks}
+              onClick={() => loadHealthChecks(true)}
               disabled={isLoading}
               className="flex items-center rounded-lg bg-red-600 px-4 py-2 text-white transition-colors hover:bg-red-700 disabled:opacity-50"
             >
@@ -357,6 +401,47 @@ export default function SystemHealthPage() {
                                     </Link>
                                   ) : (
                                     <span className="ml-4 text-gray-500 flex-shrink-0">{evt.league || 'No league'}</span>
+                                  )}
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {check.type === MISSING_FILES_TYPE && (
+                      <div className="mt-3">
+                        <button
+                          onClick={toggleMissingFiles}
+                          className="px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-200 text-sm rounded-lg transition-colors"
+                        >
+                          {showMissingFiles ? 'Hide files' : 'Show files'}
+                        </button>
+                        {showMissingFiles && (
+                          <div className="mt-3 space-y-1">
+                            {missingFiles === null ? (
+                              <p className="text-gray-400 text-sm">Loading...</p>
+                            ) : missingFiles.length === 0 ? (
+                              <p className="text-gray-400 text-sm">No missing files found. Refresh the health checks.</p>
+                            ) : (
+                              missingFiles.map((file) => (
+                                <div key={file.fileId} className="flex items-center justify-between px-3 py-2 bg-black/30 border border-gray-800 rounded-lg text-sm">
+                                  <div className="min-w-0">
+                                    <span className="text-white">{file.title}</span>
+                                    <span className="text-gray-500 ml-2 break-all">{file.filePath}</span>
+                                    <span className="text-gray-500 ml-2">
+                                      missing since {new Date(file.missingSince).toLocaleDateString()}
+                                    </span>
+                                  </div>
+                                  {file.leagueId ? (
+                                    <Link
+                                      to={`/leagues/${file.leagueId}`}
+                                      className="ml-4 text-red-400 hover:text-red-300 flex-shrink-0"
+                                    >
+                                      {file.league || 'View league'}
+                                    </Link>
+                                  ) : (
+                                    <span className="ml-4 text-gray-500 flex-shrink-0">{file.league || 'No league'}</span>
                                   )}
                                 </div>
                               ))

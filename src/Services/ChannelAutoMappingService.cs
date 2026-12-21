@@ -707,7 +707,7 @@ public class ChannelAutoMappingService
 
         // Promote / refresh / drop based on the final scores. Manual
         // mappings are untouched in any branch.
-        var channelQuality = DetectChannelQuality(channel.Name);
+        var channelQuality = EffectiveQuality(channel);
         int newlyCreated = 0;
         var allLeagueIds = scores.Keys.Concat(existingMappings.Select(m => m.LeagueId)).Distinct().ToList();
 
@@ -815,6 +815,23 @@ public class ChannelAutoMappingService
         return ChannelQuality.HD;
     }
 
+    /// <summary>
+    /// The quality one channel contributes to a ranking. A manual
+    /// override or a finished recording's measurement replaces the
+    /// name score; the label follows a manual override.
+    /// </summary>
+    private ChannelQuality EffectiveQuality(IptvChannel channel)
+    {
+        var fromName = DetectChannelQuality(channel.Name);
+        return fromName with
+        {
+            Score = ChannelQualityRank.Score(channel, fromName.Score),
+            Label = channel.QualityScoreIsManual && !string.IsNullOrEmpty(channel.DetectedQuality)
+                ? channel.DetectedQuality
+                : fromName.Label,
+        };
+    }
+
     // ============================================================================
     // Best Quality Channel Selection
     // ============================================================================
@@ -844,7 +861,7 @@ public class ChannelAutoMappingService
             {
                 Mapping = m,
                 Channel = m.Channel!,
-                Quality = DetectChannelQuality(m.Channel!.Name),
+                Quality = EffectiveQuality(m.Channel!),
                 StatusScore = GetStatusScore(m.Channel!.Status)
             })
             .OrderByDescending(x => ChannelHealth.Rank(x.Channel.Status)) // Dead channels last
@@ -878,7 +895,7 @@ public class ChannelAutoMappingService
 
         return mappings
             .Where(m => m.Channel != null && m.Channel.IsEnabled && m.Channel.Source?.IsActive == true)
-            .Select(m => (m.Channel!, DetectChannelQuality(m.Channel!.Name)))
+            .Select(m => (m.Channel!, EffectiveQuality(m.Channel!)))
             .OrderByDescending(x => ChannelHealth.Rank(x.Item1.Status))
             .ThenByDescending(x => x.Item2.Score)
             .ThenByDescending(x => GetStatusScore(x.Item1.Status))
@@ -999,7 +1016,7 @@ public class ChannelAutoMappingService
         var candidates = usable
             .Select(m => new PreferredCandidate(
                 m,
-                DetectChannelQuality(m.Channel!.Name),
+                EffectiveQuality(m.Channel!),
                 guide.CountMatches(m.Channel!.TvgId, matcher)))
             .ToList();
         var ranked = RankPreferredCandidates(candidates);
@@ -1035,7 +1052,9 @@ public class ChannelAutoMappingService
                 mapping.IsPreferred = mapping.ChannelId == best.Mapping.ChannelId;
                 // This pick is automatic, so the next run can replace it.
                 mapping.PreferredSetByUser = false;
-                mapping.Priority = DetectChannelQuality(mapping.Channel?.Name ?? "").Score;
+                mapping.Priority = mapping.Channel != null
+                    ? EffectiveQuality(mapping.Channel).Score
+                    : DetectChannelQuality(string.Empty).Score;
             }
             await _db.SaveChangesAsync();
 

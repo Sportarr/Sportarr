@@ -14,6 +14,7 @@ public class EpisodeNumberResolver
     private readonly ILogger<EpisodeNumberResolver> _logger;
     private readonly Dictionary<string, Task<int?>> _exactNumbers = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Task<Dictionary<string, int>?>> _seasonSnapshots = new();
+    private readonly Dictionary<string, Task<int>> _seasonEpisodeMaxima = new();
 
     public EpisodeNumberResolver(
         SportarrDbContext db,
@@ -72,6 +73,7 @@ public class EpisodeNumberResolver
                 eventInfo.EpisodeNumber = authoritativeNumber;
             }
 
+            eventInfo.EpisodeDigits = await GetSeasonEpisodeDigitsAsync(eventInfo);
             return authoritativeNumber.Value;
         }
 
@@ -80,15 +82,42 @@ public class EpisodeNumberResolver
             _logger.LogWarning(
                 "[Episode Number] The hub did not return {EventId}. Using stored episode E{EpisodeNumber}",
                 eventInfo.ExternalId, eventInfo.EpisodeNumber);
+            eventInfo.EpisodeDigits = await GetSeasonEpisodeDigitsAsync(eventInfo);
             return eventInfo.EpisodeNumber.Value;
         }
 
         var localNumber = await CalculateLocalNumberAsync(eventInfo);
         eventInfo.EpisodeNumber = localNumber;
+        eventInfo.EpisodeDigits = await GetSeasonEpisodeDigitsAsync(eventInfo);
         _logger.LogWarning(
             "[Episode Number] The hub did not return {EventId}. Using local episode E{EpisodeNumber}",
             eventInfo.ExternalId, localNumber);
         return localNumber;
+    }
+
+    /// <summary>
+    /// The digit width every episode of the event's league-season carries in
+    /// generated names. The width follows the season's highest episode
+    /// number, so names sort in episode order once a season passes 99 events.
+    /// </summary>
+    public async Task<int> GetSeasonEpisodeDigitsAsync(Event eventInfo)
+    {
+        var highest = eventInfo.EpisodeNumber ?? 0;
+
+        if (eventInfo.LeagueId.HasValue)
+        {
+            var key = $"{eventInfo.LeagueId.Value}\n{GetSeason(eventInfo)}";
+            if (!_seasonEpisodeMaxima.TryGetValue(key, out var maxTask))
+            {
+                maxTask = SeasonEventsQuery(eventInfo)
+                    .Select(e => (int?)e.EpisodeNumber)
+                    .MaxAsync(v => v ?? 0);
+                _seasonEpisodeMaxima[key] = maxTask;
+            }
+            highest = Math.Max(highest, await maxTask);
+        }
+
+        return Math.Max(2, highest.ToString().Length);
     }
 
     private async Task<SeasonSnapshot> GetSeasonSnapshotAsync(Event eventInfo)
@@ -116,7 +145,31 @@ public class EpisodeNumberResolver
         if (!eventInfo.LeagueId.HasValue)
             return 1;
 
+        var eventKeys = await SeasonEventsQuery(eventInfo)
+            .Where(e => e.Status != "Postponed" && e.Status != "postponed"
+                        && e.Status != "Cancelled" && e.Status != "cancelled"
+                        && e.Status != "Canceled" && e.Status != "canceled")
+            .OrderBy(e => e.EventDate)
+            .ThenBy(e => e.ExternalId)
+            .ThenBy(e => e.Id)
+            .Select(e => new { e.Id, e.EventDate, e.ExternalId })
+            .ToListAsync();
+
+        var position = eventKeys.FindIndex(e => e.Id == eventInfo.Id);
+        if (position >= 0)
+            return position + 1;
+
+        position = eventKeys.Count(e => e.EventDate < eventInfo.EventDate
+            || (e.EventDate == eventInfo.EventDate
+                && string.Compare(e.ExternalId ?? string.Empty, eventInfo.ExternalId ?? string.Empty,
+                    StringComparison.Ordinal) < 0));
+        return position + 1;
+    }
+
+    private IQueryable<Event> SeasonEventsQuery(Event eventInfo)
+    {
         var query = _db.Events.Where(e => e.LeagueId == eventInfo.LeagueId);
+
         if (!string.IsNullOrWhiteSpace(eventInfo.Season))
         {
             var season = eventInfo.Season;
@@ -137,25 +190,7 @@ public class EpisodeNumberResolver
             query = query.Where(e => (e.BroadcastDate ?? e.EventDate).Year == seasonYear);
         }
 
-        var eventKeys = await query
-            .Where(e => e.Status != "Postponed" && e.Status != "postponed"
-                        && e.Status != "Cancelled" && e.Status != "cancelled"
-                        && e.Status != "Canceled" && e.Status != "canceled")
-            .OrderBy(e => e.EventDate)
-            .ThenBy(e => e.ExternalId)
-            .ThenBy(e => e.Id)
-            .Select(e => new { e.Id, e.EventDate, e.ExternalId })
-            .ToListAsync();
-
-        var position = eventKeys.FindIndex(e => e.Id == eventInfo.Id);
-        if (position >= 0)
-            return position + 1;
-
-        position = eventKeys.Count(e => e.EventDate < eventInfo.EventDate
-            || (e.EventDate == eventInfo.EventDate
-                && string.Compare(e.ExternalId ?? string.Empty, eventInfo.ExternalId ?? string.Empty,
-                    StringComparison.Ordinal) < 0));
-        return position + 1;
+        return query;
     }
 
     private static string GetSeason(Event eventInfo)

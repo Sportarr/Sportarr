@@ -42,6 +42,7 @@ public class EventChannelResolverService
     private readonly SportarrDbContext _db;
     private readonly ILogger<EventChannelResolverService> _logger;
     private readonly ConfigService? _configService;
+    private readonly TimeProvider _time;
 
     /// <summary>
     /// The candidate source for a guide listing match.
@@ -87,6 +88,10 @@ public class EventChannelResolverService
     // the cap on guesses.
     private const int EventChannelConfidence = 95;
     private const int EventChannelLanguageConfidence = 92;
+    // A name with a clock but no date places the game on the provider's
+    // today, within a day of now. Weaker than a full stamp, but above the
+    // cap on guesses.
+    private const int EventChannelTimeConfidence = 93;
 
     // The matcher's view of events and the zone of each source. A scope
     // lives for one request or one pass, so these caches stay fresh.
@@ -114,11 +119,13 @@ public class EventChannelResolverService
     private const int W_REGIONAL_PREFERENCE = 8;
 
     public EventChannelResolverService(
-        SportarrDbContext db, ILogger<EventChannelResolverService> logger, ConfigService? configService = null)
+        SportarrDbContext db, ILogger<EventChannelResolverService> logger, ConfigService? configService = null,
+        TimeProvider? time = null)
     {
         _db = db;
         _logger = logger;
         _configService = configService;
+        _time = time ?? TimeProvider.System;
         _preferredCountry = NormalizeRegion(Environment.GetEnvironmentVariable("SPORTARR_PREFERRED_COUNTRY"));
         _preferredLanguage = NormalizeRegion(Environment.GetEnvironmentVariable("SPORTARR_PREFERRED_LANGUAGE"));
         if (_preferredCountry != null || _preferredLanguage != null)
@@ -227,7 +234,7 @@ public class EventChannelResolverService
                     ch.Id,
                     ch.Name,
                     ch.Source?.Name ?? "(unknown)",
-                    ch.QualityScore,
+                    ChannelQualityRank.Score(ch, ch.QualityScore),
                     ch.DetectedQuality,
                     score,
                     EventChannelSource));
@@ -331,7 +338,7 @@ public class EventChannelResolverService
                 ch.Id,
                 ch.Name,
                 ch.Source?.Name ?? "(unknown)",
-                ch.QualityScore,
+                ChannelQualityRank.Score(ch, ch.QualityScore),
                 ch.DetectedQuality,
                 score,
                 source));
@@ -391,11 +398,22 @@ public class EventChannelResolverService
         var nearby = await NearbyTargetsAsync(evt, ct);
 
         // Stamps more than a day and a half away cannot fit this event in
-        // any zone, so they say nothing about the zone here.
+        // any zone, so they say nothing about the zone here. A time-only
+        // name has no date to measure, so it stays.
         var reach = TimeSpan.FromHours(36);
-        var near = parsed.Where(p => (p.Name.Stamp - evt.EventDate).Duration() <= reach).ToList();
+        var near = parsed.Where(p => p.Name.IsTimeOnly
+            || (p.Name.Stamp - evt.EventDate).Duration() <= reach).ToList();
         var zones = new Dictionary<(int SourceId, string Group), ZoneVote>();
         var sourceZones = new Dictionary<int, ZoneVote>();
+        // A time-only clock fits the window in many zones at once, so a
+        // crowd of them can outvote the dated names. Dated names vote when
+        // the set holds any.
+        static List<(IptvChannel Channel, EventChannelName Name)> ZoneVoters(
+            List<(IptvChannel Channel, EventChannelName Name)> names)
+        {
+            var dated = names.Where(p => !p.Name.IsTimeOnly).ToList();
+            return dated.Count > 0 ? dated : names;
+        }
         ZoneVote ZoneFor(IptvChannel channel)
         {
             var group = channel.Group ?? string.Empty;
@@ -403,14 +421,14 @@ public class EventChannelResolverService
             if (!sourceZones.TryGetValue(channel.SourceId, out var sourceZone))
             {
                 sourceZone = InferZoneCached(
-                    near.Where(p => p.Channel.SourceId == channel.SourceId).ToList(), nearby);
+                    ZoneVoters(near.Where(p => p.Channel.SourceId == channel.SourceId).ToList()), nearby);
                 sourceZones[channel.SourceId] = sourceZone;
             }
             var groupNames = near
                 .Where(p => p.Channel.SourceId == channel.SourceId && (p.Channel.Group ?? string.Empty) == group)
                 .ToList();
             zone = groupNames.Count >= MinStampsForGroupZone
-                ? InferZoneCached(groupNames, nearby)
+                ? InferZoneCached(ZoneVoters(groupNames), nearby)
                 : sourceZone;
             zones[(channel.SourceId, group)] = zone;
             return zone;
@@ -434,7 +452,7 @@ public class EventChannelResolverService
             // nothing either way.
             if (vote.Doubtful.Contains(name)) continue;
             var zone = vote.Zone;
-            var delta = EventChannelNameMatcher.DeltaInZone(name.Stamp, evt.EventDate, zone);
+            var delta = EventChannelNameMatcher.DeltaFor(name, evt.EventDate, zone, _time);
 
             // A stamp that fits another game of the same teams better, or
             // fits only that game, names that game. This holds for a
@@ -445,7 +463,7 @@ public class EventChannelResolverService
                     && EventChannelNameMatcher.SidesFit(name, other)
                     && !EventChannelNameMatcher.NamesOtherCompetition(name, other))
                 .Select(other => (Target: other,
-                    Delta: EventChannelNameMatcher.DeltaInZone(name.Stamp, other.Event.EventDate, zone)))
+                    Delta: EventChannelNameMatcher.DeltaFor(name, other.Event.EventDate, zone, _time)))
                 .Where(r => r.Delta != null)
                 .ToList();
             if (rivals.Any(r => delta == null || r.Delta!.Value.Duration() < delta.Value.Duration()))
@@ -472,7 +490,8 @@ public class EventChannelResolverService
                 continue;
             }
 
-            scores[channel.Id] = name.Language == null ? EventChannelConfidence : EventChannelLanguageConfidence;
+            scores[channel.Id] = name.IsTimeOnly ? EventChannelTimeConfidence
+                : name.Language == null ? EventChannelConfidence : EventChannelLanguageConfidence;
         }
         return scores;
     }
@@ -504,7 +523,7 @@ public class EventChannelResolverService
                 .OrderBy(k => k, StringComparer.Ordinal));
         if (!_inferredZones.TryGetValue(key, out var zone))
         {
-            zone = EventChannelNameMatcher.InferZone(names.Select(n => n.Name).ToList(), nearby, _stampZones!);
+            zone = EventChannelNameMatcher.InferZone(names.Select(n => n.Name).ToList(), nearby, _stampZones!, _time);
             _inferredZones[key] = zone;
         }
         return zone;
@@ -1049,11 +1068,12 @@ public class EventChannelResolverService
 
                 if (best == null
                     || score > best.Confidence
-                    || (score == best.Confidence && (ch.QualityScore) > best.QualityScore))
+                    || (score == best.Confidence
+                        && ChannelQualityRank.Score(ch, ch.QualityScore) > best.QualityScore))
                 {
                     best = new EventChannelCandidate(
                         ch.Id, ch.Name, ch.Source?.Name ?? "(unknown)",
-                        ch.QualityScore, ch.DetectedQuality, score, source);
+                        ChannelQualityRank.Score(ch, ch.QualityScore), ch.DetectedQuality, score, source);
                 }
             }
 

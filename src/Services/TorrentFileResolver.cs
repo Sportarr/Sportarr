@@ -29,9 +29,20 @@ public static class TorrentFileResolver
     /// </summary>
     private const long MaxTorrentBytes = 20L * 1024 * 1024;
 
+    /// <summary>
+    /// Ceiling on an error body. Only a short preview goes to the log.
+    /// </summary>
+    private const int MaxErrorPreviewBytes = 4096;
+
+    /// <param name="skipSslValidation">
+    /// Asks to skip certificate validation. The indexer TLS policy allows it
+    /// only for an HTTPS link to a private address, checked on each hop.
+    /// </param>
     public static async Task<TorrentDownloadResult> ResolveAsync(
         string torrentUrl, bool skipSslValidation, IHttpClientFactory httpClientFactory, ILogger logger, CancellationToken ct = default)
     {
+        // The body streams, so the response holds its connection until disposed.
+        HttpResponseMessage? response = null;
         try
         {
             if (!Uri.TryCreate(torrentUrl, UriKind.Absolute, out var uri))
@@ -52,88 +63,24 @@ public static class TorrentFileResolver
                 return TorrentDownloadResult.Failure($"Unsupported URL scheme: {uri.Scheme}. Expected http or https.");
             }
 
-            // Redirects are validated by hand (cross-scheme magnet: redirects),
-            // so both named clients have auto-redirect disabled. Factory-pooled
-            // handlers replace the previous per-call HttpClient.
-            var downloadClient = httpClientFactory.CreateClient(skipSslValidation ? "TorrentResolverSkipSsl" : "TorrentResolver");
-
-            var request = new HttpRequestMessage(HttpMethod.Get, uri);
-            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/x-bittorrent"));
-            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("*/*", 0.8));
-
             logger.LogDebug("[Torrent Download] Downloading torrent from: {Url}", SecretRedactor.Url(torrentUrl));
 
-            var response = await downloadClient.SendAsync(request, ct);
-
-            var redirectCount = 0;
-            const int maxRedirects = 5;
-            while ((response.StatusCode == HttpStatusCode.Redirect ||
-                    response.StatusCode == HttpStatusCode.MovedPermanently ||
-                    response.StatusCode == HttpStatusCode.Found ||
-                    response.StatusCode == HttpStatusCode.SeeOther ||
-                    response.StatusCode == HttpStatusCode.TemporaryRedirect ||
-                    response.StatusCode == HttpStatusCode.PermanentRedirect) &&
-                   redirectCount < maxRedirects)
+            var fetch = await FetchFollowingRedirectsAsync(
+                uri, skipSslValidation, httpClientFactory, logger, "application/x-bittorrent", ct);
+            if (fetch.MagnetLink != null)
             {
-                var location = response.Headers.Location?.ToString();
-                if (string.IsNullOrEmpty(location))
-                {
-                    logger.LogWarning("[Torrent Download] Redirect response without Location header");
-                    break;
-                }
-
-                // The case this resolver exists for: a redirect to a magnet link.
-                if (location.StartsWith("magnet:", StringComparison.OrdinalIgnoreCase))
-                {
-                    logger.LogInformation("[Torrent Download] Redirect to magnet link detected");
-                    return TorrentDownloadResult.MagnetRedirect(location);
-                }
-
-                Uri redirectUri;
-                if (Uri.TryCreate(location, UriKind.Absolute, out redirectUri!))
-                {
-                    // Absolute URL - use as-is
-                }
-                else if (Uri.TryCreate(uri, location, out redirectUri!))
-                {
-                    // Relative URL - resolve against original
-                }
-                else
-                {
-                    logger.LogWarning("[Torrent Download] Invalid redirect URL from indexer: {Location}",
-                        SecretRedactor.Url(location.Length > 100 ? location.Substring(0, 100) + "..." : location));
-                    return TorrentDownloadResult.Failure(
-                        "Indexer returned an invalid redirect URL. The indexer may be misconfigured.");
-                }
-
-                if (string.IsNullOrEmpty(redirectUri.Host) || redirectUri.Host.Contains(' '))
-                {
-                    logger.LogWarning("[Torrent Download] Invalid hostname in redirect URL: {Host}", redirectUri.Host);
-                    return TorrentDownloadResult.Failure(
-                        "Indexer redirect URL has an invalid hostname. The indexer may be misconfigured.");
-                }
-
-                logger.LogDebug("[Torrent Download] Following redirect ({Count}/{Max}): {Url}",
-                    redirectCount + 1, maxRedirects, SecretRedactor.Url(redirectUri.ToString()));
-
-                response.Dispose();
-                var redirectRequest = new HttpRequestMessage(HttpMethod.Get, redirectUri);
-                redirectRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/x-bittorrent"));
-                redirectRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("*/*", 0.8));
-                response = await downloadClient.SendAsync(redirectRequest, ct);
-                redirectCount++;
+                return TorrentDownloadResult.MagnetRedirect(fetch.MagnetLink);
             }
-
-            if (redirectCount >= maxRedirects)
+            if (fetch.Error != null)
             {
-                logger.LogWarning("[Torrent Download] Too many redirects ({Count}) - aborting", redirectCount);
-                return TorrentDownloadResult.Failure("Too many redirects from indexer. The download link may be broken.");
+                return TorrentDownloadResult.Failure(fetch.Error);
             }
+            response = fetch.Response!;
 
             if (!response.IsSuccessStatusCode)
             {
                 var statusCode = (int)response.StatusCode;
-                var errorBody = await response.Content.ReadAsStringAsync(ct);
+                var errorBody = await ReadErrorPreviewAsync(response.Content, ct);
 
                 logger.LogWarning("[Torrent Download] Torrent download failed with HTTP {StatusCode}: {Body}",
                     statusCode, SecretRedactor.Message(errorBody.Length > 200 ? errorBody.Substring(0, 200) : errorBody));
@@ -261,5 +208,135 @@ public static class TorrentFileResolver
             logger.LogError("[Torrent Download] Unexpected error downloading torrent: {Error}", SecretRedactor.Message(ex.ToString()));
             return TorrentDownloadResult.Failure($"Error downloading torrent: {SecretRedactor.Message(ex.Message)}");
         }
+        finally
+        {
+            response?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Sends a GET for an indexer link and follows redirects by hand. Each hop
+    /// gets the indexer TLS policy. Only http and https hops are followed.
+    /// A redirect to a magnet link stops the walk. The caller owns and must
+    /// dispose the returned response, which has only its headers read.
+    /// </summary>
+    internal static async Task<RedirectFetch> FetchFollowingRedirectsAsync(
+        Uri uri, bool skipSslValidation, IHttpClientFactory httpClientFactory, ILogger logger, string accept, CancellationToken ct)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, uri);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue(accept));
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("*/*", 0.8));
+
+        var response = await (await CreateClientAsync(httpClientFactory, skipSslValidation, uri, ct))
+            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+
+        var currentUri = uri;
+        var redirectCount = 0;
+        const int maxRedirects = 5;
+        while ((response.StatusCode == HttpStatusCode.Redirect ||
+                response.StatusCode == HttpStatusCode.MovedPermanently ||
+                response.StatusCode == HttpStatusCode.Found ||
+                response.StatusCode == HttpStatusCode.SeeOther ||
+                response.StatusCode == HttpStatusCode.TemporaryRedirect ||
+                response.StatusCode == HttpStatusCode.PermanentRedirect) &&
+               redirectCount < maxRedirects)
+        {
+            var location = response.Headers.Location?.ToString();
+            if (string.IsNullOrEmpty(location))
+            {
+                logger.LogWarning("[Torrent Download] Redirect response without Location header");
+                break;
+            }
+
+            // The case this resolver exists for: a redirect to a magnet link.
+            if (location.StartsWith("magnet:", StringComparison.OrdinalIgnoreCase))
+            {
+                logger.LogInformation("[Torrent Download] Redirect to magnet link detected");
+                response.Dispose();
+                return RedirectFetch.Magnet(location);
+            }
+
+            Uri redirectUri;
+            if (Uri.TryCreate(location, UriKind.Absolute, out redirectUri!))
+            {
+                // Absolute URL - use as-is
+            }
+            else if (Uri.TryCreate(currentUri, location, out redirectUri!))
+            {
+                // Relative URL - resolve against the current hop
+            }
+            else
+            {
+                logger.LogWarning("[Torrent Download] Invalid redirect URL from indexer: {Location}",
+                    SecretRedactor.Url(location.Length > 100 ? location.Substring(0, 100) + "..." : location));
+                response.Dispose();
+                return RedirectFetch.Failed(
+                    "Indexer returned an invalid redirect URL. The indexer may be misconfigured.");
+            }
+
+            if (string.IsNullOrEmpty(redirectUri.Host) || redirectUri.Host.Contains(' '))
+            {
+                logger.LogWarning("[Torrent Download] Invalid hostname in redirect URL: {Host}", redirectUri.Host);
+                response.Dispose();
+                return RedirectFetch.Failed(
+                    "Indexer redirect URL has an invalid hostname. The indexer may be misconfigured.");
+            }
+
+            if (redirectUri.Scheme != "http" && redirectUri.Scheme != "https")
+            {
+                logger.LogWarning("[Torrent Download] Unsupported redirect scheme: {Scheme}", redirectUri.Scheme);
+                response.Dispose();
+                return RedirectFetch.Failed($"Indexer redirected to an unsupported URL scheme: {redirectUri.Scheme}.");
+            }
+
+            logger.LogDebug("[Torrent Download] Following redirect ({Count}/{Max}): {Url}",
+                redirectCount + 1, maxRedirects, SecretRedactor.Url(redirectUri.ToString()));
+
+            response.Dispose();
+            var redirectRequest = new HttpRequestMessage(HttpMethod.Get, redirectUri);
+            redirectRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue(accept));
+            redirectRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("*/*", 0.8));
+            response = await (await CreateClientAsync(httpClientFactory, skipSslValidation, redirectUri, ct))
+                .SendAsync(redirectRequest, HttpCompletionOption.ResponseHeadersRead, ct);
+            currentUri = redirectUri;
+            redirectCount++;
+        }
+
+        if (redirectCount >= maxRedirects)
+        {
+            logger.LogWarning("[Torrent Download] Too many redirects ({Count}) - aborting", redirectCount);
+            response.Dispose();
+            return RedirectFetch.Failed("Too many redirects from indexer. The download link may be broken.");
+        }
+
+        return RedirectFetch.Ok(response);
+    }
+
+    internal sealed record RedirectFetch(HttpResponseMessage? Response, string? MagnetLink, string? Error)
+    {
+        public static RedirectFetch Ok(HttpResponseMessage response) => new(response, null, null);
+        public static RedirectFetch Magnet(string link) => new(null, link, null);
+        public static RedirectFetch Failed(string error) => new(null, null, error);
+    }
+
+    // The link is an indexer link. The indexer TLS policy decides, for each
+    // hop, if the fetch can skip certificate validation.
+    private static async Task<HttpClient> CreateClientAsync(IHttpClientFactory httpClientFactory, bool skipSslValidation, Uri uri, CancellationToken ct) =>
+        httpClientFactory.CreateClient(await IndexerTlsPolicy.AllowsSkippingValidationAsync(skipSslValidation, uri, ct)
+            ? "TorrentResolverSkipSsl"
+            : "TorrentResolver");
+
+    private static async Task<string> ReadErrorPreviewAsync(HttpContent content, CancellationToken ct)
+    {
+        await using var stream = await content.ReadAsStreamAsync(ct);
+        var buffer = new byte[MaxErrorPreviewBytes];
+        var total = 0;
+        int read;
+        while (total < buffer.Length && (read = await stream.ReadAsync(buffer.AsMemory(total), ct)) > 0)
+        {
+            total += read;
+        }
+
+        return BoundedHttpContent.ResolveEncoding(content).GetString(buffer, 0, total);
     }
 }

@@ -57,6 +57,15 @@ public class Team
     public string? UserAliases { get; set; }
 
     /// <summary>
+    /// Recording priority rank for DVR stream-slot conflicts (issue #504).
+    /// Higher wins: under the Preempt conflict policy a booking cancels the
+    /// lowest-ranked overlapping recording, and a recording whose event
+    /// outranks the request keeps its slot. Local-only: metadata sync must
+    /// NEVER write this field, the same as UserAliases.
+    /// </summary>
+    public int Priority { get; set; }
+
+    /// <summary>
     /// League/competition the team belongs to
     /// </summary>
     public int? LeagueId { get; set; }

@@ -635,9 +635,12 @@ public class DvrIndexerConflictPolicyTests : IDisposable
         builder.Services.AddSingleton(rig.Services.GetRequiredService<ConfigService>());
         builder.Services.AddValidatorsFromAssemblyContaining<ScheduleDvrRecordingRequestValidator>();
         builder.Services.AddSingleton(CreateService(rig));
+        // The import endpoint reads the superseded recording's message, so
+        // the DbContext is a real dependency now.
+        builder.Services.AddSingleton(rig.Db);
         foreach (var type in new[]
         {
-            typeof(DvrRecordingService), typeof(DvrQualityScoreCalculator), typeof(SportarrDbContext),
+            typeof(DvrRecordingService), typeof(DvrQualityScoreCalculator),
             typeof(IptvOrgSyncService), typeof(EventChannelResolverService), typeof(DvrAutoSchedulerService),
             typeof(DvrChannelReresolveService), typeof(FFmpegRecorderService), typeof(DiskSpaceService)
         })
@@ -656,6 +659,41 @@ public class DvrIndexerConflictPolicyTests : IDisposable
 
         recording.Status.Should().Be(DvrRecordingStatus.Completed);
         File.Exists(recordingPath).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task ManualImportAnswersBadRequestWhenSourcePrecedenceIgnoredTheRecording()
+    {
+        await using var rig = await PartIdentityIntegrationHarness.CreateAsync(multipart: false);
+        await ConfigureAsync(rig, config => config.DvrReplaceRecordingsWithIndexerReleases = true);
+        var (recording, _, _) = await AddConflictAsync(rig, "WEBDL-720p");
+
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Testing" });
+        builder.WebHost.UseTestServer();
+        builder.Logging.ClearProviders();
+        builder.Services.AddSingleton(rig.Services.GetRequiredService<ConfigService>());
+        builder.Services.AddValidatorsFromAssemblyContaining<ScheduleDvrRecordingRequestValidator>();
+        builder.Services.AddSingleton(CreateService(rig));
+        builder.Services.AddSingleton(rig.Db);
+        foreach (var type in new[]
+        {
+            typeof(DvrRecordingService), typeof(DvrQualityScoreCalculator),
+            typeof(IptvOrgSyncService), typeof(EventChannelResolverService), typeof(DvrAutoSchedulerService),
+            typeof(DvrChannelReresolveService), typeof(FFmpegRecorderService), typeof(DiskSpaceService)
+        })
+        {
+            builder.Services.AddScoped(type, _ => throw new InvalidOperationException("The import must not resolve unrelated services."));
+        }
+        await using var app = builder.Build();
+        app.MapDvrEndpoints();
+        await app.StartAsync();
+
+        using var response = await app.GetTestClient().PostAsync($"/api/dvr/recordings/{recording.Id}/import", null);
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest,
+            "a source-precedence rejection is not a supersession by a longer recording");
+        recording.Status.Should().Be(DvrRecordingStatus.Ignored);
+        recording.ErrorMessage.Should().Be(SourcePrecedence.IptvRecordingRejection);
     }
 
     [Fact]

@@ -57,6 +57,9 @@ interface Event {
   homeScore?: string;
   awayScore?: string;
   status?: string;
+  // True when the event lost a DVR stream slot to a higher-priority
+  // recording and the backlog search still owes it a search (#504).
+  preemptedSearchPending?: boolean;
 }
 
 interface WantedResponse {
@@ -440,7 +443,19 @@ const WantedPage: React.FC<WantedPageProps> = ({ embedded = false, fixedTab }) =
                       </button>
                     </td>
                   )}
-                  <td className="px-3 py-1.5 font-medium text-white truncate">{event.title}</td>
+                  <td className="px-3 py-1.5 font-medium text-white truncate">
+                    <span className="inline-flex items-center gap-2 max-w-full">
+                      <span className="truncate">{event.title}</span>
+                      {event.preemptedSearchPending && (
+                        <span
+                          className="px-1.5 py-0.5 bg-purple-900/30 text-purple-400 text-xs rounded flex-shrink-0"
+                          title="Lost a stream slot to a higher-priority recording. The backlog search looks for it once it has aired."
+                        >
+                          Preempted
+                        </span>
+                      )}
+                    </span>
+                  </td>
                   {isVisible('league') && (
                     <td className="px-2 py-1.5">
                       {event.leagueName ? (
@@ -556,6 +571,14 @@ const WantedPage: React.FC<WantedPageProps> = ({ embedded = false, fixedTab }) =
                 <span className="px-2 py-1 bg-red-900/30 text-red-400 text-xs rounded flex items-center gap-1">
                   <ClockIcon className="w-3 h-3" />
                   Past Event
+                </span>
+              )}
+              {event.preemptedSearchPending && (
+                <span
+                  className="px-2 py-1 bg-purple-900/30 text-purple-400 text-xs rounded"
+                  title="Lost a stream slot to a higher-priority recording. The backlog search looks for it once it has aired."
+                >
+                  Preempted
                 </span>
               )}
               {/* Search status indicator */}

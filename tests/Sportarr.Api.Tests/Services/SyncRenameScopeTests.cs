@@ -46,4 +46,20 @@ public class SyncRenameScopeTests
         FileRenameService.NumberingChanged("/m/UFC/UFC 300 - S2026E04.mkv", "/m/UFC/UFC 300 - Bluray-1080p.mkv")
             .Should().BeFalse();
     }
+
+    [Fact]
+    public void APaddingWidthChangeCountsAsANumberingChange()
+    {
+        // Issue #509: a season past 99 events names every episode with three
+        // digits, so E08 must become E008 and not read as the same episode.
+        FileRenameService.NumberingChanged(
+                "/m/F1/Season 2026/Formula 1 - S2026E08 - Australian Grand Prix Practice 2.mkv",
+                "/m/F1/Season 2026/Formula 1 - S2026E008 - Australian Grand Prix Practice 2.mkv")
+            .Should().BeTrue("the padding width changed, so the name must be rewritten");
+
+        FileRenameService.NumberingChanged(
+                "/m/F1/Season 2026/Formula 1 - S2026E08 - Australian Grand Prix Practice 2.mkv",
+                "/m/F1/Season 2026/Formula 1 - S2026.E08 - Australian Grand Prix Practice 2.mkv")
+            .Should().BeFalse("a separator change is not a numbering change");
+    }
 }

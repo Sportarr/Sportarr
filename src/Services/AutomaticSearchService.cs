@@ -1463,6 +1463,17 @@ public class AutomaticSearchService : IAutomaticSearchService
             }
             if (!isManualSearch)
             {
+                // Retention or the file watcher can unmonitor the event while the search runs.
+                // The reload above is the first fresh read under the event lock.
+                if (!evt.Monitored)
+                {
+                    result.Success = false;
+                    result.Message = "Event is unmonitored (skipped by automatic search)";
+                    _logger.LogInformation("[{SearchType}] Skipping {Title}: unmonitored during the search",
+                        searchType, evt.Title);
+                    return result;
+                }
+
                 var activeSelectedPart = await _db.DownloadQueue.AsNoTracking()
                     .Where(d => d.EventId == eventId && ActiveDownloadGate.InFlightStatuses.Contains(d.Status))
                     .Where(d => isFullEventPart

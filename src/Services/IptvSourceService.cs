@@ -305,7 +305,8 @@ public class IptvSourceService
             // league mappings, team mappings, and the ENTIRE DvrRecordings
             // history for the source, and reset favorites, hidden flags, and
             // EPG mappings.
-            var liveCount = await UpsertChannelsAsync(source, channels);
+            var newlyWantedGuideIds = new HashSet<string>(StringComparer.Ordinal);
+            var liveCount = await UpsertChannelsAsync(source, channels, newlyWantedGuideIds);
 
             // Update source metadata
             source.ChannelCount = liveCount;
@@ -316,6 +317,11 @@ public class IptvSourceService
 
             _logger.LogInformation("[IPTV] Synced {Count} channels for source: {Name}",
                 liveCount, source.Name);
+
+            // A guide sync that ran before this refresh dropped the
+            // programmes of ids the playlist did not read yet. The sources
+            // carrying the new ones re-sync in the background.
+            QueueGuideSync(newlyWantedGuideIds);
 
             return liveCount;
         }
@@ -339,6 +345,45 @@ public class IptvSourceService
     public const string RemovedFromPlaylistError = "No longer present in the provider playlist";
 
     /// <summary>
+    /// Kick the guide re-sync for ids the playlist just started reading.
+    /// Fire and forget, the same shape as the initial sync in AddSourceAsync:
+    /// the request returns while the guide downloads.
+    /// </summary>
+    private void QueueGuideSync(IEnumerable<string?> guideIds)
+    {
+        var ids = guideIds
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .Select(id => id!)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        if (ids.Count == 0) return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var scope = _scopeFactory.CreateScope();
+                var epg = scope.ServiceProvider.GetRequiredService<EpgService>();
+                await epg.QueueSyncForGuideIdsAsync(ids);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "[IPTV] Could not queue the guide re-sync for {Count} newly wanted id(s)", ids.Count);
+            }
+        });
+    }
+
+    /// <summary>
+    /// The guide id a sync keeps programmes for, or null when the channel
+    /// does not read the guide: it needs an id and is either enabled or
+    /// manually mapped.
+    /// </summary>
+    private static string? WantedGuideId(IptvChannel channel) =>
+        !string.IsNullOrWhiteSpace(channel.TvgId) && (channel.IsEnabled || channel.TvgIdIsManual)
+            ? channel.TvgId
+            : null;
+
+    /// <summary>
     /// Reconcile the freshly parsed channel list against the existing rows
     /// without ever recreating a surviving channel. Matching is three-pass:
     /// stream URL first (stable for M3U, carries the stream id for Xtream),
@@ -350,8 +395,13 @@ public class IptvSourceService
     /// references them; rows with mappings, recordings, or a favorite flag
     /// are retired (disabled + marked) instead, because deleting them would
     /// cascade away the user's mappings and recording history.
+    /// When <paramref name="newlyWantedGuideIds"/> is given, it collects the
+    /// guide ids the refresh just made wanted, for the caller to re-sync.
     /// </summary>
-    internal async Task<int> UpsertChannelsAsync(IptvSource source, List<IptvChannel> incoming)
+    internal async Task<int> UpsertChannelsAsync(
+        IptvSource source,
+        List<IptvChannel> incoming,
+        HashSet<string>? newlyWantedGuideIds = null)
     {
         var existing = await _db.IptvChannels
             .Where(c => c.SourceId == source.Id)
@@ -433,6 +483,8 @@ public class IptvSourceService
         // Update matched rows in place.
         foreach (var (ex, inc) in matched)
         {
+            var wantedGuideIdBefore = WantedGuideId(ex);
+
             ex.Name = inc.Name;
             ex.StreamUrl = inc.StreamUrl;
             ex.ChannelNumber = inc.ChannelNumber;
@@ -443,8 +495,13 @@ public class IptvSourceService
             ex.Country = inc.Country;
             ex.Language = inc.Language;
             ex.DetectedNetwork = inc.DetectedNetwork;
-            ex.DetectedQuality = inc.DetectedQuality;
-            ex.QualityScore = inc.QualityScore;
+            // A quality the user set by hand stays. The playlist's name
+            // detection only fills channels nobody corrected.
+            if (!ex.QualityScoreIsManual)
+            {
+                ex.DetectedQuality = inc.DetectedQuality;
+                ex.QualityScore = inc.QualityScore;
+            }
             ex.HasArchive = inc.HasArchive;
             ex.ArchiveDays = inc.ArchiveDays;
 
@@ -480,6 +537,12 @@ public class IptvSourceService
                 ex.IsEnabled = true;
                 ex.LastError = null;
                 ex.Status = IptvChannelStatus.Unknown;
+            }
+
+            var wantedGuideIdAfter = WantedGuideId(ex);
+            if (wantedGuideIdAfter != null && wantedGuideIdAfter != wantedGuideIdBefore)
+            {
+                newlyWantedGuideIds?.Add(wantedGuideIdAfter);
             }
         }
 
@@ -537,6 +600,12 @@ public class IptvSourceService
 
         var added = incoming.Where(c => !consumedIncoming.Contains(c)).ToList();
         _db.IptvChannels.AddRange(added);
+
+        foreach (var channel in added)
+        {
+            var guideId = WantedGuideId(channel);
+            if (guideId != null) newlyWantedGuideIds?.Add(guideId);
+        }
 
         _logger.LogInformation(
             "[IPTV] Channel reconcile for {Name}: {Updated} updated, {Added} added, {Removed} removed, {Retired} retired (had mappings/recordings/favorite)",
@@ -807,6 +876,47 @@ public class IptvSourceService
             return null;
 
         channel.IsEnabled = !channel.IsEnabled;
+        await _db.SaveChangesAsync();
+
+        // Enabling makes the guide id wanted. A sync that ran while the
+        // channel was off dropped its programmes; re-sync the sources
+        // listing the id so the guide fills in.
+        if (channel.IsEnabled)
+        {
+            QueueGuideSync(new[] { channel.TvgId });
+        }
+
+        return channel;
+    }
+
+    /// <summary>
+    /// Set a channel's quality label and score by hand, or clear the
+    /// override with a null score and restore name detection.
+    /// </summary>
+    public async Task<IptvChannel?> SetChannelQualityAsync(int channelId, int? score, string? label)
+    {
+        var channel = await _db.IptvChannels.FindAsync(channelId);
+        if (channel == null)
+            return null;
+
+        if (score.HasValue)
+        {
+            channel.QualityScore = score.Value;
+            channel.DetectedQuality = label ?? channel.DetectedQuality;
+            channel.QualityScoreIsManual = true;
+            _logger.LogInformation("[IPTV] Channel {ChannelId} quality set by hand: {Score} ({Label})",
+                channelId, channel.QualityScore, channel.DetectedQuality);
+        }
+        else
+        {
+            channel.QualityScoreIsManual = false;
+            var (detectedLabel, detectedScore) = M3uParserService.DetectChannelQuality(channel.Name);
+            channel.DetectedQuality = detectedLabel;
+            channel.QualityScore = detectedScore;
+            _logger.LogInformation("[IPTV] Channel {ChannelId} quality override cleared; back to {Score} ({Label}) from the name",
+                channelId, channel.QualityScore, channel.DetectedQuality);
+        }
+
         await _db.SaveChangesAsync();
 
         return channel;
@@ -1129,6 +1239,12 @@ public class IptvSourceService
             .Where(c => channelIds.Contains(c.Id))
             .ToListAsync();
 
+        // Only the rows that flip count: an id a sync already kept does
+        // not need the guide re-synced.
+        var newlyEnabledGuideIds = enabled
+            ? channels.Where(c => !c.IsEnabled).Select(c => c.TvgId).ToList()
+            : new List<string?>();
+
         foreach (var channel in channels)
         {
             channel.IsEnabled = enabled;
@@ -1138,6 +1254,8 @@ public class IptvSourceService
 
         _logger.LogInformation("[IPTV] Bulk {Action} {Count} channels",
             enabled ? "enabled" : "disabled", channels.Count);
+
+        QueueGuideSync(newlyEnabledGuideIds);
 
         return channels.Count;
     }

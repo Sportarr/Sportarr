@@ -20,6 +20,7 @@ interface Notification {
   onRecordingStarted?: boolean;
   onRecordingCompleted?: boolean;
   onRecordingFailed?: boolean;
+  onEventUnrecorded?: boolean;
   onEpgSyncCompleted?: boolean;
   onUpgrade?: boolean;
   onRename?: boolean;
@@ -119,105 +120,105 @@ const notificationTemplates: NotificationTemplate[] = [
     implementation: 'Discord',
     description: 'Send notifications via Discord webhook',
     icon: '💬',
-    fields: ['webhook', 'username', 'onGrab', 'onDownload', 'onUpgrade', 'onHealthIssue', 'onApplicationUpdate', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed']
+    fields: ['webhook', 'username', 'onGrab', 'onDownload', 'onUpgrade', 'onHealthIssue', 'onApplicationUpdate', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed', 'onEventUnrecorded']
   },
   {
     name: 'Telegram',
     implementation: 'Telegram',
     description: 'Send notifications via Telegram bot',
     icon: '✈️',
-    fields: ['token', 'chatId', 'onGrab', 'onDownload', 'onUpgrade', 'onHealthIssue', 'onApplicationUpdate', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed']
+    fields: ['token', 'chatId', 'onGrab', 'onDownload', 'onUpgrade', 'onHealthIssue', 'onApplicationUpdate', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed', 'onEventUnrecorded']
   },
   {
     name: 'Email (SMTP)',
     implementation: 'Email',
     description: 'Send notifications via email',
     icon: '📧',
-    fields: ['server', 'port', 'useSsl', 'username', 'password', 'from', 'to', 'subject', 'onGrab', 'onDownload', 'onUpgrade', 'onHealthIssue', 'onApplicationUpdate', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed']
+    fields: ['server', 'port', 'useSsl', 'username', 'password', 'from', 'to', 'subject', 'onGrab', 'onDownload', 'onUpgrade', 'onHealthIssue', 'onApplicationUpdate', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed', 'onEventUnrecorded']
   },
   {
     name: 'Webhook',
     implementation: 'Webhook',
     description: 'Send JSON notifications to a custom URL (works with media-automation tools like Autoscan)',
     icon: '🔗',
-    fields: ['webhook', 'method', 'username', 'password', 'headers', 'onGrab', 'onDownload', 'onUpgrade', 'onRename', 'onEventAdded', 'onEventDelete', 'onEventFileDelete', 'onEventFileDeleteForUpgrade', 'onHealthIssue', 'onHealthRestored', 'onApplicationUpdate', 'onManualInteractionRequired', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed', 'onEpgSyncCompleted']
+    fields: ['webhook', 'method', 'username', 'password', 'headers', 'onGrab', 'onDownload', 'onUpgrade', 'onRename', 'onEventAdded', 'onEventDelete', 'onEventFileDelete', 'onEventFileDeleteForUpgrade', 'onHealthIssue', 'onHealthRestored', 'onApplicationUpdate', 'onManualInteractionRequired', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed', 'onEventUnrecorded', 'onEpgSyncCompleted']
   },
   {
     name: 'Notifiarr',
     implementation: 'Notifiarr',
     description: 'Send events directly to notifiarr.com for Discord notifications, no separate client needed',
     icon: '🔔',
-    fields: ['apiKey', 'onGrab', 'onDownload', 'onUpgrade', 'onRename', 'onEventAdded', 'onEventDelete', 'onEventFileDelete', 'onEventFileDeleteForUpgrade', 'onHealthIssue', 'onHealthRestored', 'onApplicationUpdate', 'onManualInteractionRequired', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed']
+    fields: ['apiKey', 'onGrab', 'onDownload', 'onUpgrade', 'onRename', 'onEventAdded', 'onEventDelete', 'onEventFileDelete', 'onEventFileDeleteForUpgrade', 'onHealthIssue', 'onHealthRestored', 'onApplicationUpdate', 'onManualInteractionRequired', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed', 'onEventUnrecorded']
   },
   {
     name: 'Pushover',
     implementation: 'Pushover',
     description: 'Send push notifications via Pushover',
     icon: '📱',
-    fields: ['userKey', 'apiToken', 'devices', 'priority', 'sound', 'retry', 'expire', 'onGrab', 'onDownload', 'onUpgrade', 'onHealthIssue', 'onApplicationUpdate', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed']
+    fields: ['userKey', 'apiToken', 'devices', 'priority', 'sound', 'retry', 'expire', 'onGrab', 'onDownload', 'onUpgrade', 'onHealthIssue', 'onApplicationUpdate', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed', 'onEventUnrecorded']
   },
   {
     name: 'Slack',
     implementation: 'Slack',
     description: 'Send notifications to Slack channel',
     icon: '💼',
-    fields: ['webhook', 'username', 'channel', 'onGrab', 'onDownload', 'onUpgrade', 'onHealthIssue', 'onApplicationUpdate', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed']
+    fields: ['webhook', 'username', 'channel', 'onGrab', 'onDownload', 'onUpgrade', 'onHealthIssue', 'onApplicationUpdate', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed', 'onEventUnrecorded']
   },
   {
     name: 'Apprise',
     implementation: 'Apprise',
     description: 'Send notifications through an Apprise API server (80+ services)',
     icon: '📡',
-    fields: ['serverUrl', 'configKey', 'appriseUrls', 'onGrab', 'onDownload', 'onUpgrade', 'onRename', 'onEventAdded', 'onEventDelete', 'onHealthIssue', 'onHealthRestored', 'onApplicationUpdate', 'onManualInteractionRequired', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed']
+    fields: ['serverUrl', 'configKey', 'appriseUrls', 'onGrab', 'onDownload', 'onUpgrade', 'onRename', 'onEventAdded', 'onEventDelete', 'onHealthIssue', 'onHealthRestored', 'onApplicationUpdate', 'onManualInteractionRequired', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed', 'onEventUnrecorded']
   },
   {
     name: 'ntfy',
     implementation: 'Ntfy',
     description: 'Push notifications via ntfy.sh or a self-hosted ntfy server',
     icon: '📣',
-    fields: ['ntfyServerUrl', 'ntfyTopic', 'ntfyAccessToken', 'username', 'password', 'ntfyPriority', 'ntfyTags', 'ntfyClickUrl', 'onGrab', 'onDownload', 'onUpgrade', 'onRename', 'onEventAdded', 'onEventDelete', 'onHealthIssue', 'onHealthRestored', 'onApplicationUpdate', 'onManualInteractionRequired', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed']
+    fields: ['ntfyServerUrl', 'ntfyTopic', 'ntfyAccessToken', 'username', 'password', 'ntfyPriority', 'ntfyTags', 'ntfyClickUrl', 'onGrab', 'onDownload', 'onUpgrade', 'onRename', 'onEventAdded', 'onEventDelete', 'onHealthIssue', 'onHealthRestored', 'onApplicationUpdate', 'onManualInteractionRequired', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed', 'onEventUnrecorded']
   },
   {
     name: 'Gotify',
     implementation: 'Gotify',
     description: 'Push notifications via a self-hosted Gotify server',
     icon: '📮',
-    fields: ['gotifyServerUrl', 'gotifyAppToken', 'gotifyPriority', 'onGrab', 'onDownload', 'onUpgrade', 'onRename', 'onEventAdded', 'onEventDelete', 'onHealthIssue', 'onHealthRestored', 'onApplicationUpdate', 'onManualInteractionRequired', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed']
+    fields: ['gotifyServerUrl', 'gotifyAppToken', 'gotifyPriority', 'onGrab', 'onDownload', 'onUpgrade', 'onRename', 'onEventAdded', 'onEventDelete', 'onHealthIssue', 'onHealthRestored', 'onApplicationUpdate', 'onManualInteractionRequired', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed', 'onEventUnrecorded']
   },
   {
     name: 'Join',
     implementation: 'Join',
     description: 'Push notifications to Android devices via Join (joaoapps)',
     icon: '📱',
-    fields: ['joinApiKey', 'joinDeviceId', 'onGrab', 'onDownload', 'onUpgrade', 'onHealthIssue', 'onApplicationUpdate', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed']
+    fields: ['joinApiKey', 'joinDeviceId', 'onGrab', 'onDownload', 'onUpgrade', 'onHealthIssue', 'onApplicationUpdate', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed', 'onEventUnrecorded']
   },
   {
     name: 'Mattermost',
     implementation: 'Mattermost',
     description: 'Send notifications to a self-hosted Mattermost channel',
     icon: '💠',
-    fields: ['mattermostWebhook', 'username', 'channel', 'onGrab', 'onDownload', 'onUpgrade', 'onHealthIssue', 'onApplicationUpdate', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed']
+    fields: ['mattermostWebhook', 'username', 'channel', 'onGrab', 'onDownload', 'onUpgrade', 'onHealthIssue', 'onApplicationUpdate', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed', 'onEventUnrecorded']
   },
   {
     name: 'Pushbullet',
     implementation: 'Pushbullet',
     description: 'Push notifications via Pushbullet',
     icon: '🚀',
-    fields: ['pushbulletApiKey', 'pushbulletDeviceIden', 'onGrab', 'onDownload', 'onUpgrade', 'onHealthIssue', 'onApplicationUpdate', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed']
+    fields: ['pushbulletApiKey', 'pushbulletDeviceIden', 'onGrab', 'onDownload', 'onUpgrade', 'onHealthIssue', 'onApplicationUpdate', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed', 'onEventUnrecorded']
   },
   {
     name: 'SimplePush',
     implementation: 'SimplePush',
     description: 'Push notifications via SimplePush',
     icon: '✉️',
-    fields: ['simplePushApiKey', 'onGrab', 'onDownload', 'onUpgrade', 'onHealthIssue', 'onApplicationUpdate', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed']
+    fields: ['simplePushApiKey', 'onGrab', 'onDownload', 'onUpgrade', 'onHealthIssue', 'onApplicationUpdate', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed', 'onEventUnrecorded']
   },
   {
     name: 'Custom Script',
     implementation: 'CustomScript',
     description: 'Run a script on events with details passed as SPORTARR_* environment variables',
     icon: '📜',
-    fields: ['scriptPath', 'arguments', 'onGrab', 'onDownload', 'onUpgrade', 'onRename', 'onEventAdded', 'onEventDelete', 'onEventFileDelete', 'onEventFileDeleteForUpgrade', 'onHealthIssue', 'onHealthRestored', 'onApplicationUpdate', 'onManualInteractionRequired', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed', 'onEpgSyncCompleted']
+    fields: ['scriptPath', 'arguments', 'onGrab', 'onDownload', 'onUpgrade', 'onRename', 'onEventAdded', 'onEventDelete', 'onEventFileDelete', 'onEventFileDeleteForUpgrade', 'onHealthIssue', 'onHealthRestored', 'onApplicationUpdate', 'onManualInteractionRequired', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed', 'onEventUnrecorded', 'onEpgSyncCompleted']
   },
   // Media Server Connections
   {
@@ -246,7 +247,7 @@ const notificationTemplates: NotificationTemplate[] = [
     implementation: 'Kodi',
     description: 'GUI notifications and library refresh via JSON-RPC. Kodi reads local NFO files natively, no plugin needed.',
     icon: '🎯',
-    fields: ['host', 'username', 'password', 'pathMapFrom', 'pathMapTo', 'onGrab', 'onDownload', 'onUpgrade', 'onRename', 'onEventFileDelete', 'onEventFileDeleteForUpgrade', 'onHealthIssue', 'onHealthRestored', 'onApplicationUpdate', 'onManualInteractionRequired', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed']
+    fields: ['host', 'username', 'password', 'pathMapFrom', 'pathMapTo', 'onGrab', 'onDownload', 'onUpgrade', 'onRename', 'onEventFileDelete', 'onEventFileDeleteForUpgrade', 'onHealthIssue', 'onHealthRestored', 'onApplicationUpdate', 'onManualInteractionRequired', 'onRecordingStarted', 'onRecordingCompleted', 'onRecordingFailed', 'onEventUnrecorded']
   }
 ];
 
@@ -293,6 +294,7 @@ export default function NotificationsSettings({ showAdvanced = false }: Notifica
     onApplicationUpdate: false,
     onRecordingCompleted: true,
     onRecordingFailed: true,
+    onEventUnrecorded: false,
     onRecordingStarted: false,
     onEpgSyncCompleted: false,
     includeHealthWarnings: false,
@@ -328,6 +330,9 @@ export default function NotificationsSettings({ showAdvanced = false }: Notifica
       onApplicationUpdate: false,
       onRecordingCompleted: true,
       onRecordingFailed: true,
+      // A media-server template has no toggle; a hidden true there
+      // would rescan its whole library on every unrecorded warning.
+      onEventUnrecorded: template.fields.includes('onEventUnrecorded'),
       onRecordingStarted: false,
       onEpgSyncCompleted: false,
       onEventFileDelete: template.implementation === 'Kodi' ? true : undefined,
@@ -410,6 +415,7 @@ export default function NotificationsSettings({ showAdvanced = false }: Notifica
         onApplicationUpdate: false,
         onRecordingCompleted: true,
         onRecordingFailed: true,
+        onEventUnrecorded: false,
         onRecordingStarted: false,
         onEpgSyncCompleted: false,
         includeHealthWarnings: false,
@@ -423,6 +429,7 @@ export default function NotificationsSettings({ showAdvanced = false }: Notifica
   const handleEditNotification = (notification: Notification) => {
     setEditingNotification(notification);
     setFormData(notification);
+    setTestResult(null);
     const template = notificationTemplates.find(t => t.implementation === notification.implementation);
     setSelectedTemplate(template || null);
     setShowAddModal(true);
@@ -444,7 +451,7 @@ export default function NotificationsSettings({ showAdvanced = false }: Notifica
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
 
-  const handleTestNotification = async (notification: Partial<Notification>) => {
+  const handleTestNotification = async (notification: Partial<Notification>, fromForm = false) => {
     setTesting(true);
     setTestResult(null);
 
@@ -460,7 +467,7 @@ export default function NotificationsSettings({ showAdvanced = false }: Notifica
         configJson: JSON.stringify(config)
       };
 
-      const response = id
+      const response = id && !fromForm
         ? await apiPost(`/api/notification/${id}/test`, {})
         : await apiPost('/api/notification/test', payload);
 
@@ -493,6 +500,7 @@ export default function NotificationsSettings({ showAdvanced = false }: Notifica
       onApplicationUpdate: false,
       onRecordingCompleted: true,
       onRecordingFailed: true,
+      onEventUnrecorded: false,
       onRecordingStarted: false,
       onEpgSyncCompleted: false,
       includeHealthWarnings: false,
@@ -551,7 +559,7 @@ export default function NotificationsSettings({ showAdvanced = false }: Notifica
         <div className="flex items-center justify-between mb-6">
           <h3 className="text-xl font-semibold text-white">Your Notifications</h3>
           <button
-            onClick={() => setShowAddModal(true)}
+            onClick={() => { setTestResult(null); setShowAddModal(true); }}
             className="flex items-center px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-lg transition-colors"
           >
             <PlusIcon className="w-4 h-4 mr-2" />
@@ -609,6 +617,9 @@ export default function NotificationsSettings({ showAdvanced = false }: Notifica
                       )}
                       {notification.onEpgSyncCompleted && (
                         <span className={BADGE_BLUE}>EPG Sync</span>
+                      )}
+                      {notification.onEventUnrecorded && (
+                        <span className={BADGE_BLUE}>Event Unrecorded</span>
                       )}
                     </div>
                   </div>
@@ -1674,6 +1685,18 @@ export default function NotificationsSettings({ showAdvanced = false }: Notifica
                         </label>
                       )}
 
+                      {selectedTemplate?.fields.includes('onEventUnrecorded') && (
+                        <label className="flex items-center space-x-3 cursor-pointer p-3 bg-black/30 rounded-lg hover:bg-black/50 transition-colors">
+                          <input
+                            type="checkbox"
+                            checked={formData.onEventUnrecorded || false}
+                            onChange={(e) => handleFormChange('onEventUnrecorded', e.target.checked)}
+                            className="w-4 h-4 rounded border-gray-600 bg-gray-800 text-red-600 focus:ring-red-600"
+                          />
+                          <span className="text-sm font-medium text-gray-300">On Event Unrecorded</span>
+                        </label>
+                      )}
+
                       {selectedTemplate?.fields.includes('onEpgSyncCompleted') && (
                         <label className="flex items-center space-x-3 cursor-pointer p-3 bg-black/30 rounded-lg hover:bg-black/50 transition-colors">
                           <input
@@ -1794,7 +1817,7 @@ export default function NotificationsSettings({ showAdvanced = false }: Notifica
                     Cancel
                   </button>
                   <button
-                    onClick={() => handleTestNotification(formData as Notification)}
+                    onClick={() => handleTestNotification(formData as Notification, true)}
                     disabled={testing}
                     className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-lg transition-colors flex items-center"
                   >

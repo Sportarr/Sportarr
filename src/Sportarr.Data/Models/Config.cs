@@ -8,7 +8,13 @@ namespace Sportarr.Api.Models;
 [XmlRoot("Config")]
 public class Config
 {
-    public const int DefaultEpgMaxDownloadSizeMb = 256;
+    // Merged provider guides run to hundreds of megabytes, so the stock limit
+    // has to admit one without a setting change.
+    public const int DefaultEpgMaxDownloadSizeMb = 512;
+    // The stock limit before the move above. ConfigService raises a config
+    // that still holds this value once, so an existing install admits a
+    // merged guide without a setting change.
+    public const int PreviousDefaultEpgMaxDownloadSizeMb = 256;
     public const int MinimumEpgMaxDownloadSizeMb = 1;
     public const int MaximumEpgMaxDownloadSizeMb = 512;
 
@@ -17,6 +23,20 @@ public class Config
     public string AuthenticationMethod { get; set; } = "None"; // None, Basic, Forms
     public string AuthenticationRequired { get; set; } = "DisabledForLocalAddresses";
     public bool AuthenticationEnabled { get; set; } = false;
+
+    /// <summary>
+    /// IPs or CIDR ranges of the reverse proxy, comma or newline separated.
+    /// External authentication reads sign-in headers only from these peers.
+    /// </summary>
+    public string TrustedProxies { get; set; } = "";
+
+    /// <summary>
+    /// External authentication was on before Trusted proxies existed. While
+    /// the list is empty, these installs keep trusting any private-network
+    /// peer, so an upgrade does not lock them out. A health warning asks
+    /// for the list. Set once by the settings upgrade, cleared by a save.
+    /// </summary>
+    public bool ExternalAuthLegacyProxyTrust { get; set; } = false;
 
     // The first-run setup guide was dismissed or finished. Server-side so the
     // guide stays gone from every browser and machine, not just the one that
@@ -370,6 +390,12 @@ public class Config
     /// of higher or equal priority).
     /// </summary>
     public string DvrConflictPolicy { get; set; } = "Refuse";
+
+    /// <summary>
+    /// How many hours before an event's start the unrecorded-event
+    /// warning looks. Saved values are clamped to 1-72.
+    /// </summary>
+    public int DvrUnrecordedWarningHours { get; set; } = 6;
 
     // DVR Catchup Settings
     //

@@ -58,7 +58,11 @@ public enum HealthCheckType
     WatchFolderInaccessible,
     HiddenFileNotTracked,
     UpdateFailed,
-    UpdateCannotInstall
+    UpdateCannotInstall,
+    TrustedProxiesMissing,
+    MissingFilesOnDisk,
+    EpgGuideNotSynced,
+    EventUnrecorded
 }
 
 /// <summary>

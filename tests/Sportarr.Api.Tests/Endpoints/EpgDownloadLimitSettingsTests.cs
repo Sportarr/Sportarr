@@ -51,7 +51,7 @@ public class EpgDownloadLimitSettingsTests
     {
         await using var server = await SettingsServer.StartAsync(300);
         var settings = JsonNode.Parse(await server.Client.GetStringAsync("api/settings"))!.AsObject();
-        settings["epgMaxDownloadSizeMb"] = 700;
+        settings["epgMaxDownloadSizeMb"] = 2000;
 
         using var response = await server.Client.PutAsJsonAsync("api/settings", settings);
 

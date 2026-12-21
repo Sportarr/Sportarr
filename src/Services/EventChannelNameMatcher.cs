@@ -29,7 +29,7 @@ public static class EventChannelNameMatcher
     public static readonly TimeSpan LatestStamp = TimeSpan.FromMinutes(15);
 
     private static readonly Regex StampAtEnd = new(
-        @"\((?<stamp>\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?)\)\s*$",
+        @"\((?<stamp>\d{4}[- ]\d{2}[- ]\d{2}[ T]\d{2}:\d{2}(?::\d{2})?)\)\s*$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private static readonly Regex TrailingBracket = new(
@@ -53,7 +53,8 @@ public static class EventChannelNameMatcher
 
     private static readonly string[] StampFormats =
     {
-        "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm"
+        "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm",
+        "yyyy MM dd HH:mm:ss", "yyyy MM dd HH:mm"
     };
 
     private static readonly Regex NonWord = new(@"[^\w\s]", RegexOptions.Compiled);
@@ -106,6 +107,25 @@ public static class EventChannelNameMatcher
         @"\s*[:|,\-\u2013]?\s*(?:week|wk|matchday|match\s+day|md|round|rd|game|leg)\s*\d+\s*$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+    // A slot number in front of the teams, as in "4   Club Brugge vs …".
+    private static readonly Regex SlotNumber = new(
+        @"^\d{1,3}\s+",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    // A competition tail after the teams, as in "Liverpool  Premier League
+    // Matchweek 12 2026/2027". Two spaces keep a team name with one space whole.
+    private static readonly Regex CompetitionTail = new(
+        @"\s{2,}.*\b(?:matchweek|match\s+week|matchday|match\s+day|week|round)\s*\d+(?:\s*\d{4}/\d{2,4})?\s*$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    // A long-form date after a pipe, as in "… | Saturday 19 December 2026 17:30".
+    private const string LongDateFormat = "dddd d MMMM yyyy HH:mm";
+
+    // A clock at the end of the name with no date, as in "… 8:00pm".
+    private static readonly Regex TrailingClock = new(
+        @"\s(?<h>\d{1,2}):(?<m>\d{2})(?::\d{2})?\s*(?<ap>[ap]m)?\s*$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
     // A language after a dash or in square brackets, as in "- Spanish" or
     // "[Spanish]".
     private static readonly Regex TrailingLanguage = new(
@@ -126,20 +146,68 @@ public static class EventChannelNameMatcher
     /// </summary>
     public static EventChannelName? TryParse(string? channelName, string? group = null)
     {
-        if (string.IsNullOrWhiteSpace(channelName) || !channelName.TrimEnd().EndsWith(')'))
+        if (string.IsNullOrWhiteSpace(channelName))
         {
             return null;
         }
 
-        var stampMatch = StampAtEnd.Match(channelName);
-        if (!stampMatch.Success
-            || !DateTime.TryParseExact(stampMatch.Groups["stamp"].Value, StampFormats, CultureInfo.InvariantCulture,
-                DateTimeStyles.None, out var stamp))
+        string body;
+        DateTime stamp;
+        var isTimeOnly = false;
+        var bracketed = StampAtEnd.Match(channelName);
+        var pipe = channelName.LastIndexOf('|');
+        var clock = TrailingClock.Match(channelName);
+
+        // A bracketed stamp at the end, dashed or spaced.
+        if (bracketed.Success
+            && DateTime.TryParseExact(bracketed.Groups["stamp"].Value, StampFormats, CultureInfo.InvariantCulture,
+                DateTimeStyles.None, out stamp))
+        {
+            body = channelName[..bracketed.Index];
+        }
+        // A long-form date after the last pipe, as in "… | Saturday 19
+        // December 2026 17:30". .NET rejects a weekday that does not fit.
+        else if (pipe >= 0
+            && DateTime.TryParseExact(channelName[(pipe + 1)..].Trim(), LongDateFormat, CultureInfo.InvariantCulture,
+                DateTimeStyles.None, out stamp))
+        {
+            // "Prefix: teams" in one segment reads as two, so the loop finds the core.
+            body = channelName[..pipe];
+            var colon = body.IndexOf(':');
+            if (colon >= 0)
+            {
+                body = body[..colon] + "|" + body[(colon + 1)..];
+            }
+        }
+        // A trailing clock with no date, as in "… 8:00pm".
+        else if (clock.Success)
+        {
+            var hour = int.Parse(clock.Groups["h"].Value, CultureInfo.InvariantCulture);
+            var meridiem = clock.Groups["ap"].Value;
+            // With am or pm the hour is 1 to 12, and without one 0 to 23.
+            if (meridiem.Length == 0 ? hour > 23 : hour < 1 || hour > 12)
+            {
+                return null;
+            }
+            if (meridiem.Length > 0)
+            {
+                hour = hour % 12 + (string.Equals(meridiem, "pm", StringComparison.OrdinalIgnoreCase) ? 12 : 0);
+            }
+            var minute = int.Parse(clock.Groups["m"].Value, CultureInfo.InvariantCulture);
+            if (minute > 59)
+            {
+                return null;
+            }
+            stamp = new DateTime(1, 1, 1, hour, minute, 0, DateTimeKind.Unspecified);
+            isTimeOnly = true;
+            body = channelName[..clock.Index];
+        }
+        else
         {
             return null;
         }
 
-        var segments = channelName[..stampMatch.Index].Split('|');
+        var segments = body.Split('|');
         // The first segment is the prefix. The teams are in the last segment
         // that holds two sides, so "| A vs B | Game 7" still reads.
         for (var i = segments.Length - 1; i >= 1; i--)
@@ -179,20 +247,28 @@ public static class EventChannelNameMatcher
                 sideB,
                 language,
                 DateTime.SpecifyKind(stamp, DateTimeKind.Unspecified),
-                rerun);
+                rerun,
+                isTimeOnly);
         }
         return null;
     }
 
-    // Takes round labels and a dashed or bracketed language off a side.
+    // Takes a slot number, round labels, a competition tail and a dashed or
+    // bracketed language off a side.
     private static string CleanSide(string side, ref string? language)
     {
         var cleaned = side.Trim();
         while (true)
         {
             var before = cleaned;
+            cleaned = SlotNumber.Replace(cleaned, string.Empty, 1).Trim();
             cleaned = LeadingLabel.Replace(cleaned, string.Empty, 1).Trim();
             cleaned = TrailingLabel.Replace(cleaned, string.Empty, 1).Trim();
+            var tail = CompetitionTail.Match(cleaned);
+            if (tail.Success)
+            {
+                cleaned = cleaned[..tail.Index].Trim();
+            }
             var lang = TrailingLanguage.Match(cleaned);
             if (lang.Success && LanguageNames.Contains(lang.Groups["lang"].Value))
             {
@@ -370,7 +446,8 @@ public static class EventChannelNameMatcher
             return true;
         }
 
-        return zones.All(zone => zone.IsInvalidTime(name.Stamp)
+        // A time-only name has no date, so it cannot prove another meeting.
+        return !name.IsTimeOnly && zones.All(zone => zone.IsInvalidTime(name.Stamp)
             || (TimeZoneInfo.ConvertTimeToUtc(name.Stamp, zone) - target.Event.EventDate).Duration() > OtherMeetingGap);
     }
 
@@ -460,6 +537,40 @@ public static class EventChannelNameMatcher
     }
 
     /// <summary>
+    /// How far an event may start from the day a time-only name is read on.
+    /// The clock names the provider's today. An event a day away is another
+    /// meeting of the same teams.
+    /// </summary>
+    public static readonly TimeSpan TimeOnlyReach = TimeSpan.FromHours(24);
+
+    /// <summary>
+    /// The delta of a name for one event, read in one zone. A time-only name
+    /// is read on the current day in that zone. An event further than
+    /// <see cref="TimeOnlyReach"/> from now gets no delta for it.
+    /// </summary>
+    public static TimeSpan? DeltaFor(
+        EventChannelName name, DateTime eventStartUtc, TimeZoneInfo zone, TimeProvider? time = null)
+    {
+        DateTime stamp;
+        if (name.IsTimeOnly)
+        {
+            // The clock names the provider's today, not the event's day. An
+            // event far from today is another meeting of the same teams.
+            var nowUtc = (time ?? TimeProvider.System).GetUtcNow().UtcDateTime;
+            if ((eventStartUtc - nowUtc).Duration() > TimeOnlyReach)
+            {
+                return null;
+            }
+            stamp = TimeZoneInfo.ConvertTime(nowUtc, zone).Date + name.Stamp.TimeOfDay;
+        }
+        else
+        {
+            stamp = name.Stamp;
+        }
+        return DeltaInZone(stamp, eventStartUtc, zone);
+    }
+
+    /// <summary>
     /// The zone one source writes its stamps in. Each zone is scored by how
     /// many names land in the window of an event they name. The best score
     /// wins. A tie goes to the earlier zone in the list. When tied zones
@@ -469,7 +580,8 @@ public static class EventChannelNameMatcher
     public static ZoneVote InferZone(
         IReadOnlyCollection<EventChannelName> names,
         IReadOnlyCollection<EventChannelTarget> targets,
-        IReadOnlyList<TimeZoneInfo> zones)
+        IReadOnlyList<TimeZoneInfo> zones,
+        TimeProvider? time = null)
     {
         var pairs = names
             .SelectMany(n => targets.Where(t => TeamsMatch(n, t)).Select(t => (Name: n, Target: t)))
@@ -478,7 +590,7 @@ public static class EventChannelNameMatcher
         // For each zone, the event each name fits best.
         var placements = zones
             .Select(zone => pairs
-                .Select(p => (p.Name, p.Target, Delta: DeltaInZone(p.Name.Stamp, p.Target.Event.EventDate, zone)))
+                .Select(p => (p.Name, p.Target, Delta: DeltaFor(p.Name, p.Target.Event.EventDate, zone, time)))
                 .Where(p => p.Delta != null)
                 .GroupBy(p => p.Name)
                 .ToDictionary(g => g.Key, g => g.OrderBy(p => p.Delta!.Value.Duration()).First().Target.Event.Id))
@@ -533,6 +645,8 @@ public static class EventChannelNameMatcher
         Add(FindZone("America/Chicago"));
         Add(FindZone("America/Los_Angeles"));
         Add(FindZone("Europe/Paris"));
+        // Brisbane keeps UTC+10 all year, without Sydney's summer shift.
+        Add(FindZone("Australia/Brisbane"));
         return zones;
     }
 
@@ -561,9 +675,10 @@ public static class EventChannelNameMatcher
     /// makes the final decision.
     /// </summary>
     public static bool AnyNearMatch(
-        IEnumerable<ParsedEventChannel> channels, EventChannelTarget target, IReadOnlyList<TimeZoneInfo> zones) =>
+        IEnumerable<ParsedEventChannel> channels, EventChannelTarget target, IReadOnlyList<TimeZoneInfo> zones,
+        TimeProvider? time = null) =>
         channels.Any(c => TeamsMatch(c.Name, target)
-            && zones.Any(z => DeltaInZone(c.Name.Stamp, target.Event.EventDate, z) != null));
+            && zones.Any(z => DeltaFor(c.Name, target.Event.EventDate, z, time) != null));
 
     /// <summary>
     /// Normalizes a name for team matching. The words are lower case, without
@@ -634,7 +749,8 @@ public static class EventChannelNameMatcher
 
 /// <summary>
 /// A per-event channel name split into its parts. The stamp is in the
-/// provider's local time, so its zone is not known.
+/// provider's local time, so its zone is not known. A time-only name gives
+/// a clock alone, held in Stamp.
 /// </summary>
 public sealed record EventChannelName(
     string Prefix,
@@ -643,7 +759,8 @@ public sealed record EventChannelName(
     string SideB,
     string? Language,
     DateTime Stamp,
-    bool IsRerun)
+    bool IsRerun,
+    bool IsTimeOnly = false)
 {
     public string[] SideAWords { get; } = EventChannelNameMatcher.Words(SideA);
     public string[] SideBWords { get; } = EventChannelNameMatcher.Words(SideB);

@@ -20,6 +20,7 @@ import {
   TrashIcon,
 } from '@heroicons/react/24/outline';
 import { apiPost, apiGet, apiDelete } from '../utils/api';
+import { safeExternalUrl } from '../utils/request';
 
 interface SeasonSearchModalProps {
   isOpen: boolean;
@@ -935,11 +936,11 @@ export default function SeasonSearchModal({
                                           <NoSymbolIcon className="w-3 h-3 text-orange-400 flex-shrink-0 mt-0.5" />
                                         )}
                                         <div className="min-w-0 flex-1">
-                                          {result.infoUrl ? (
+                                          {safeExternalUrl(result.infoUrl) ? (
                                             /* Link to the release's details page on the
                                                indexer. */
                                             <a
-                                              href={result.infoUrl}
+                                              href={safeExternalUrl(result.infoUrl) ?? undefined}
                                               target="_blank"
                                               rel="noopener noreferrer"
                                               onClick={(e) => e.stopPropagation()}

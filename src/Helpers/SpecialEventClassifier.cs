@@ -274,13 +274,13 @@ public static class SpecialEventClassifier
     }
 
     /// <summary>
-    /// True when the league sync must leave this event out because its
-    /// category (preseason, playoff or final) is switched off for the league.
+    /// True when the event's category (preseason, playoff or final) is
+    /// switched off for the league. The sync keeps such an event in the
+    /// schedule, but the league does not monitor it.
     ///
-    /// Sports without teams never leave an event out for its category. Their
-    /// round numbers are show or card numbers, so a wrestling episode numbered
-    /// 2, 4, 8, 16 or 125 looks like a knockout stage to the classifier. For
-    /// them the categories only decide what is monitored.
+    /// Sports without teams never report an event here. Their round numbers
+    /// are show or card numbers, so a wrestling episode numbered 2, 4, 8, 16
+    /// or 125 looks like a knockout stage to the classifier.
     /// </summary>
     public static bool IsDisabledSpecial(League league, Event source, IReadOnlySet<int>? cupStageSizes)
     {
@@ -301,16 +301,16 @@ public static class SpecialEventClassifier
         _ => SpecialEventTeamMode.SelectedTeams
     };
 
+    /// <summary>
+    /// True when a league with a team selection keeps this event. Off keeps
+    /// the games of the selected teams, as SelectedTeams does. Off only stops
+    /// the monitoring (see LeagueEventSyncService.ShouldMonitorEvent).
+    /// </summary>
     public static bool IsIncludedByTeamSelection(League league, string? round, string? title,
         bool matchesTeam, IReadOnlySet<int>? cupStageSizes = null, bool? hasLaterSeasonFinal = null)
     {
         var tier = Classify(round, title, cupStageSizes, hasLaterSeasonFinal);
-        return TeamMode(league, tier) switch
-        {
-            SpecialEventTeamMode.Off => false,
-            SpecialEventTeamMode.AllTeams => true,
-            _ => matchesTeam
-        };
+        return TeamMode(league, tier) == SpecialEventTeamMode.AllTeams || matchesTeam;
     }
 
     /// <summary>

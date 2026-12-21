@@ -54,7 +54,8 @@ public class ConfigService : IConfigService
                 }
                 _logger.LogInformation("[CONFIG] Configuration loaded successfully");
 
-                if (ApplyOneTimeUpgrades(_cachedConfig))
+                var upgraded = ApplyOneTimeUpgrades(_cachedConfig);
+                if (ClearStaleLegacyProxyTrust(_cachedConfig) || upgraded)
                 {
                     await SaveConfigInternalAsync(_cachedConfig);
                 }
@@ -76,7 +77,8 @@ public class ConfigService : IConfigService
                 }
                 _logger.LogInformation("[CONFIG] Configuration restored from the backup copy");
 
-                if (ApplyOneTimeUpgrades(_cachedConfig))
+                var upgraded = ApplyOneTimeUpgrades(_cachedConfig);
+                if (ClearStaleLegacyProxyTrust(_cachedConfig) || upgraded)
                 {
                     await SaveConfigInternalAsync(_cachedConfig);
                 }
@@ -176,7 +178,7 @@ public class ConfigService : IConfigService
     /// <summary>
     /// Internal save method (assumes lock is already held)
     /// </summary>
-    private const int CurrentSettingsUpgradeLevel = 1;
+    private const int CurrentSettingsUpgradeLevel = 3;
 
     /// <summary>
     /// Upgrades applied once per config file, stamped by SettingsUpgradeLevel
@@ -205,7 +207,52 @@ public class ConfigService : IConfigService
             }
         }
 
+        if (config.SettingsUpgradeLevel < 2)
+        {
+            // Trusted proxies is new. An install that already uses External
+            // authentication has no list yet, so it keeps the old trust of
+            // private-network peers until the user sets one.
+            if (string.Equals(config.AuthenticationMethod, "external", StringComparison.OrdinalIgnoreCase) &&
+                string.IsNullOrWhiteSpace(config.TrustedProxies))
+            {
+                _logger.LogWarning(
+                    "[CONFIG] External authentication has no trusted proxies. Sign-in headers stay accepted from any private network address until you set Trusted proxies under Settings > General > Security");
+                config.ExternalAuthLegacyProxyTrust = true;
+            }
+        }
+
+        if (config.SettingsUpgradeLevel < 3)
+        {
+            // An install on the old stock limit holds 256 in config.xml, so
+            // the raised default never reached it and a merged provider guide
+            // kept failing the download. A custom value stays.
+            if (config.EpgMaxDownloadSizeMb == Config.PreviousDefaultEpgMaxDownloadSizeMb)
+            {
+                _logger.LogInformation(
+                    "[CONFIG] EPG download limit raised from {Old} to {New} MB so a merged provider guide can sync; lower it under IPTV > Options > Advanced if you prefer",
+                    Config.PreviousDefaultEpgMaxDownloadSizeMb, Config.DefaultEpgMaxDownloadSizeMb);
+                config.EpgMaxDownloadSizeMb = Config.DefaultEpgMaxDownloadSizeMb;
+            }
+        }
+
         config.SettingsUpgradeLevel = CurrentSettingsUpgradeLevel;
+        return true;
+    }
+
+    /// <summary>
+    /// The legacy proxy trust belongs only to External authentication. A
+    /// config edited by hand can leave it set for another method, and it
+    /// would then come back if External is turned on again.
+    /// </summary>
+    private bool ClearStaleLegacyProxyTrust(Config config)
+    {
+        if (!config.ExternalAuthLegacyProxyTrust ||
+            string.Equals(config.AuthenticationMethod, "external", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        config.ExternalAuthLegacyProxyTrust = false;
         return true;
     }
 

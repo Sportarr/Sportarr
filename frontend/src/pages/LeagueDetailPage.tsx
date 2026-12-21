@@ -885,6 +885,7 @@ export default function LeagueDetailPage() {
       automaticMissingMaxAgeDays?: number;
       automaticUpgradeEnabled?: boolean;
       automaticUpgradeMaxAgeDays?: number;
+      priority?: number;
     }) => {
       const sport = league?.sport ?? '';
       const name = league?.name ?? '';
@@ -1049,6 +1050,7 @@ export default function LeagueDetailPage() {
     automaticMissingMaxAgeDays?: number,
     automaticUpgradeEnabled?: boolean,
     automaticUpgradeMaxAgeDays?: number,
+    priority?: number,
   ) => {
     void _rootFolderId;
     void league;
@@ -1082,6 +1084,7 @@ export default function LeagueDetailPage() {
       automaticMissingMaxAgeDays,
       automaticUpgradeEnabled,
       automaticUpgradeMaxAgeDays,
+      priority,
     });
   };
 

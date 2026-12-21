@@ -392,7 +392,8 @@ export default function LeagueSearchPage() {
       automaticMissingEnabled,
       automaticMissingMaxAgeDays,
       automaticUpgradeEnabled,
-      automaticUpgradeMaxAgeDays
+      automaticUpgradeMaxAgeDays,
+      priority
     }: {
       leagueId: number;
       monitoredTeamIds: string[];
@@ -427,6 +428,7 @@ export default function LeagueSearchPage() {
       automaticMissingMaxAgeDays?: number;
       automaticUpgradeEnabled?: boolean;
       automaticUpgradeMaxAgeDays?: number;
+      priority?: number;
     }) => {
       // Teamless sports auto-monitor; other sports require at least one selected team.
       const teamless = isTeamlessSport(sport, leagueName, sportFormat) || usesFightingEventTypes(sport, leagueName);
@@ -461,6 +463,7 @@ export default function LeagueSearchPage() {
         automaticMissingMaxAgeDays: automaticMissingMaxAgeDays ?? 0,
         automaticUpgradeEnabled: automaticUpgradeEnabled ?? true,
         automaticUpgradeMaxAgeDays: automaticUpgradeMaxAgeDays ?? 0,
+        priority: priority ?? 0,
       });
 
       if (!settingsResponse.ok) {
@@ -617,6 +620,7 @@ export default function LeagueSearchPage() {
     automaticMissingMaxAgeDays?: number,
     automaticUpgradeEnabled?: boolean,
     automaticUpgradeMaxAgeDays?: number,
+    priority?: number,
   ) => {
     void _keepAllEvents;
     const modalData = addModalDataRef.current;
@@ -654,7 +658,8 @@ export default function LeagueSearchPage() {
         automaticMissingEnabled,
         automaticMissingMaxAgeDays,
         automaticUpgradeEnabled,
-        automaticUpgradeMaxAgeDays
+        automaticUpgradeMaxAgeDays,
+        priority,
       });
     } else {
       addLeagueMutation.mutate({

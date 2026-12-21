@@ -115,6 +115,7 @@ public class IptvStreamRedirectTests
             };
         }));
 
+        using var tokens = new HlsProxyTokenStore();
         var initialUri = new Uri("https://provider.example/start");
         using var masterResponse = await IptvEndpoints.SendStreamRequestAsync(
             client,
@@ -125,15 +126,14 @@ public class IptvStreamRedirectTests
             masterResponse,
             initialUri,
             channelId: 24,
+            tokens,
             logger: null,
             CancellationToken.None);
 
         var variantProxyUrl = master
             .Split('\n', StringSplitOptions.RemoveEmptyEntries)
-            .Single(line => line.Contains("/api/iptv/stream/url?url=", StringComparison.Ordinal));
-        var variantUri = new Uri(Uri.UnescapeDataString(
-            variantProxyUrl[(variantProxyUrl.IndexOf("url=", StringComparison.Ordinal) + 4)..]
-                .Split('&')[0]));
+            .Single(line => line.Contains("/api/iptv/stream/url?t=", StringComparison.Ordinal));
+        var variantUri = new Uri(ResolveToken(tokens, variantProxyUrl));
         variantUri.Should().Be(new Uri("https://cdn.example.net/live/variants/high/index.m3u8"));
 
         using var variantResponse = await IptvEndpoints.SendStreamRequestAsync(
@@ -144,15 +144,14 @@ public class IptvStreamRedirectTests
             variantResponse,
             variantUri,
             channelId: 24,
+            tokens,
             logger: null,
             CancellationToken.None);
 
         var segmentProxyUrl = variant
             .Split('\n', StringSplitOptions.RemoveEmptyEntries)
-            .Single(line => line.Contains("/api/iptv/stream/url?url=", StringComparison.Ordinal));
-        var segmentUri = new Uri(Uri.UnescapeDataString(
-            segmentProxyUrl[(segmentProxyUrl.IndexOf("url=", StringComparison.Ordinal) + 4)..]
-                .Split('&')[0]));
+            .Single(line => line.Contains("/api/iptv/stream/url?t=", StringComparison.Ordinal));
+        var segmentUri = new Uri(ResolveToken(tokens, segmentProxyUrl));
 
         segmentUri.Should().Be(new Uri("https://cdn.example.net/live/variants/high/segments/segment001.ts"));
         requestedUris.Should().Equal(
@@ -255,6 +254,56 @@ public class IptvStreamRedirectTests
 
         response.StatusCode.Should().Be(HttpStatusCode.MultipleChoices);
         requestCount.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task AnOversizedPlaylistIsAnUpstreamFailure()
+    {
+        using var tokens = new HlsProxyTokenStore();
+        using var response = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(new EndlessStream((byte)'#'))
+        };
+
+        var act = () => IptvEndpoints.ReadAndRewriteHlsPlaylistAsync(
+            response,
+            new Uri("https://provider.example/live/index.m3u8"),
+            channelId: null,
+            tokens,
+            logger: null,
+            CancellationToken.None);
+
+        // The handlers turn this exception into 502.
+        await act.Should().ThrowAsync<HttpRequestException>()
+            .WithMessage("*ceiling*");
+    }
+
+    private static string ResolveToken(HlsProxyTokenStore tokens, string proxyUrl)
+    {
+        var token = proxyUrl[(proxyUrl.IndexOf("t=", StringComparison.Ordinal) + 2)..].Split('&')[0];
+        tokens.TryResolve(token, out var url).Should().BeTrue();
+        return url;
+    }
+
+    /// <summary>
+    /// A body that never ends, as a hostile server would send.
+    /// </summary>
+    private sealed class EndlessStream(byte fill) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => 0; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            Array.Fill(buffer, fill, offset, count);
+            return count;
+        }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)

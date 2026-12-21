@@ -41,6 +41,7 @@ interface SecuritySettings {
   password: string;
   apiKey: string;
   certificateValidation: string;
+  trustedProxies?: string;
 }
 
 interface ProxySettings {
@@ -88,6 +89,7 @@ export default function GeneralSettings({ showAdvanced = false }: GeneralSetting
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [apiKeyCopied, setApiKeyCopied] = useState(false);
+  const [peerNote, setPeerNote] = useState<string | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
 
@@ -118,6 +120,7 @@ export default function GeneralSettings({ showAdvanced = false }: GeneralSetting
     password: '',
     apiKey: '',
     certificateValidation: 'enabled',
+    trustedProxies: '',
   });
 
   // Proxy Settings
@@ -438,6 +441,33 @@ export default function GeneralSettings({ showAdvanced = false }: GeneralSetting
       });
     } finally {
       setSaving(false);
+    }
+  };
+
+  // Behind a reverse proxy the server sees the proxy, so its address is
+  // the one to trust. A direct connection shows the browser's own address,
+  // and trusting that would lock the browser out.
+  const fillConnectionAddress = async () => {
+    setPeerNote(null);
+    try {
+      const response = await apiGet('/api/settings/connection-peer');
+      if (!response.ok) throw new Error('The address could not be read.');
+      const { address, forwarded } = await response.json();
+      if (!address) throw new Error('The address could not be read.');
+      if (!forwarded) {
+        setPeerNote('Open this page through your proxy, then try again.');
+        return;
+      }
+      setSecuritySettings(prev => {
+        const current = (prev.trustedProxies ?? '').trim();
+        const entries = current.split(/[\s,;]+/).filter(Boolean);
+        if (entries.includes(address)) return prev;
+        return { ...prev, trustedProxies: current ? `${current}, ${address}` : address };
+      });
+    } catch (err) {
+      toast.error('Address Not Read', {
+        description: err instanceof Error ? err.message : 'The address could not be read.',
+      });
     }
   };
 
@@ -817,8 +847,9 @@ export default function GeneralSettings({ showAdvanced = false }: GeneralSetting
           </div>
 
           <div>
-            <label className="block text-white font-medium mb-2">Authentication Method</label>
+            <label htmlFor="authentication-method" className="block text-white font-medium mb-2">Authentication Method</label>
             <select
+              id="authentication-method"
               value={securitySettings.authenticationMethod}
               onChange={(e) => setSecuritySettings(prev => ({ ...prev, authenticationMethod: e.target.value }))}
               className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-red-600"
@@ -836,6 +867,36 @@ export default function GeneralSettings({ showAdvanced = false }: GeneralSetting
                 : 'Username and password are required for Forms and Basic authentication.'}
             </p>
           </div>
+
+          {securitySettings.authenticationMethod === 'external' && (
+            <div>
+              <label htmlFor="trusted-proxies" className="block text-white font-medium mb-2">Trusted proxies</label>
+              <textarea
+                id="trusted-proxies"
+                rows={2}
+                value={securitySettings.trustedProxies ?? ''}
+                onChange={(e) => setSecuritySettings(prev => ({ ...prev, trustedProxies: e.target.value }))}
+                className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-red-600 font-mono text-sm"
+                placeholder="172.18.0.2, 10.0.0.0/24"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2 mt-1">
+                <p className="text-xs text-gray-500">
+                  Addresses of your reverse proxy. Sign-in headers from any other address are ignored.
+                </p>
+                <button
+                  type="button"
+                  onClick={fillConnectionAddress}
+                  className="px-3 py-1 bg-gray-700 hover:bg-gray-600 text-white text-xs rounded-lg transition-colors"
+                >
+                  Use this connection's address
+                </button>
+              </div>
+              {peerNote && <p className="text-xs text-yellow-400 mt-1">{peerNote}</p>}
+              <p className="text-xs text-gray-500 mt-1">
+                Your proxy must remove these headers from client requests: X-Forwarded-User, X-Auth-Request-User, Remote-User, X-Authentik-Username, X-Remote-User, X-WebAuth-User
+              </p>
+            </div>
+          )}
 
           {/* Authentication Required - only show when auth method is forms or basic */}
           {(securitySettings.authenticationMethod === 'forms' || securitySettings.authenticationMethod === 'basic') && (

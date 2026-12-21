@@ -32,3 +32,15 @@ Webhook and Custom Script connections can enable **On EPG Sync Complete**. Sport
 The webhook event type is `EpgSyncCompleted`. Its payload includes `epgSourceId`, `epgSourceName`, `channelCount`, `programCount`, `autoMappedChannelCount`, and `completedAt` in UTC.
 
 Custom scripts receive the same values as `SPORTARR_EPGSOURCEID`, `SPORTARR_EPGSOURCENAME`, `SPORTARR_CHANNELCOUNT`, `SPORTARR_PROGRAMCOUNT`, `SPORTARR_AUTOMAPPEDCHANNELCOUNT`, and `SPORTARR_COMPLETEDAT`. `SPORTARR_EVENT_TYPE` is `OnEpgSyncCompleted`.
+
+## Event unrecorded
+
+Connections can enable **On Event Unrecorded**. The DVR auto-scheduler fires when a monitored event of a league with DVR on starts within **Unrecorded Warning (hours)** of now (set on the IPTV Options page, default 6) and has no Scheduled or Recording row. The message holds the league, the start time in UTC, and the reason nothing will record it:
+
+- **No channel found** - no usable league or team mapping, and no per-event channel named for the match.
+- **Stream slot lost to a higher-priority recording** - the event's booking lost its slot to a higher-priority one.
+- **Previous recording was cancelled** or **Previous recording failed** - the newest recording row of the event says so, with its stored error message when one exists.
+- **Stream limit reached** - a channel was found, but every source that could carry the event was full at the start time, or the global recording cap was full.
+- **Not scheduled yet** - a channel was found, but the auto-scheduler has not booked the event yet.
+
+One notification per event and reason: the same reason on a later pass sends nothing, a changed reason sends again, an event that leaves the warning and returns speaks again, and a warning counts as told only once a provider accepted it. The webhook event type is `EventUnrecorded`. The same scan raises a health warning, so the problem shows on the health page without a notification set up.

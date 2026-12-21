@@ -560,18 +560,22 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
         // transient unreachability while still letting genuine user
         // deletions clean themselves up over time.
         var graceDays = config.EventFileMissingDeleteAfterDays;
+
+        // A record under an unreachable root folder stays. Its share can
+        // come back with the file. So do the records of a root folder
+        // where more than half of the records are missing.
+        var pruneHeld = graceDays > 0
+            ? await MassPruneRootsAsync(db, rootPaths, cancellationToken)
+            : new Dictionary<string, (int Missing, int Total)>();
+        bool IsHeld(string? path) => IsUnderUnreachableRoot(path)
+            || (RootFolderReachability.RootOf(path, rootPaths) is string root && pruneHeld.ContainsKey(root));
+
         if (graceDays > 0)
         {
             var cutoff = now.AddDays(-graceDays);
-            // A record under an unreachable root folder stays. Its share can
-            // come back with the file. So do the records of a root folder
-            // where more than half of the records are missing.
-            var pruneHeld = await MassPruneRootsAsync(db, rootPaths, cancellationToken);
             // A root that lets go warns again when a later hold starts.
             foreach (var released in _heldRootWarned.Keys.Where(root => !pruneHeld.ContainsKey(root)).ToList())
                 _heldRootWarned.Remove(released);
-            bool IsHeld(string? path) => IsUnderUnreachableRoot(path)
-                || (RootFolderReachability.RootOf(path, rootPaths) is string root && pruneHeld.ContainsKey(root));
             var stale = await db.EventFiles.AsNoTracking()
                 .Where(ef => !ef.Exists && ef.MissingSince != null && ef.MissingSince <= cutoff)
                 .Select(ef => new { ef.Id, ef.FilePath })
@@ -630,6 +634,15 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
                     "[Disk Scan] Cleared legacy file fields on {Count} events whose files are past the grace period",
                     eventsWithLingeringPath.Count);
             }
+        }
+
+        try
+        {
+            await PruneRedundantMissingRowsAsync(db, IsHeld, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "[Disk Scan] Redundant missing row prune failed; continuing with normal scan");
         }
 
         // Keep both rows until the files are reconciled. Dropping one row leaves its video untracked.
@@ -692,6 +705,51 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
         // Remove stale disk-discovered PendingImport rows whose source file is gone
         await CleanupStalePendingImportsAsync(db, config, cancellationToken);
     }
+
+    /// <summary>
+    /// Remove missing file records whose part a present record already holds.
+    /// A file on disk fills the part, so the missing record only records a
+    /// replaced file. A record under a held root stays, because its share can
+    /// come back with the file.
+    /// </summary>
+    private async Task<int> PruneRedundantMissingRowsAsync(
+        SportarrDbContext db, Func<string?, bool> isHeld, CancellationToken cancellationToken)
+    {
+        var rows = await db.EventFiles
+            .Select(ef => new { ef.Id, ef.EventId, ef.FilePath, ef.Exists, ef.PartNumber, ef.PartName })
+            .ToListAsync(cancellationToken);
+
+        var presentParts = new HashSet<(int EventId, string Key)>();
+        foreach (var row in rows.Where(r => r.Exists))
+            presentParts.Add((row.EventId, PartKeyOf(row.PartNumber, row.PartName)));
+
+        var redundantIds = rows
+            .Where(r => !r.Exists && presentParts.Contains((r.EventId, PartKeyOf(r.PartNumber, r.PartName))))
+            .Where(r => !isHeld(r.FilePath))
+            .Select(r => r.Id)
+            .ToList();
+        if (redundantIds.Count == 0)
+            return 0;
+
+        var doomed = await db.EventFiles
+            .Where(ef => redundantIds.Contains(ef.Id))
+            .ToListAsync(cancellationToken);
+        db.EventFiles.RemoveRange(doomed);
+        var removed = await db.SaveChangesAsync(cancellationToken);
+
+        if (removed > 0)
+            _logger.LogInformation(
+                "[Disk Scan] Removed {Count} missing file record(s) whose part another file on disk now holds",
+                removed);
+        return removed;
+    }
+
+    private static string PartKeyOf(int? partNumber, string? partName) =>
+        (partNumber is null or 0) && EventPartDetector.IsFullEvent(partName)
+            ? "whole"
+            : partNumber is int number
+                ? $"n:{number}"
+                : $"name:{(partName ?? string.Empty).ToLowerInvariant()}";
 
     /// <summary>
     /// Remove disk-discovered PendingImport rows (DownloadClientId == null - found by

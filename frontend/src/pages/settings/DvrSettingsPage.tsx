@@ -50,6 +50,9 @@ interface DvrSettings {
   // lowest-priority overlapping Scheduled row to make room
   // (active Recording rows are never preempted).
   conflictPolicy: string;
+  // How many hours before an event's start the unrecorded-event warning
+  // looks. Clamped to 1-72 on save.
+  unrecordedWarningHours: number;
   deleteAfterImport: boolean;
   // Source precedence: a usenet/torrent release replaces an IPTV recording
   // whatever its quality.
@@ -177,6 +180,7 @@ const defaultDvrSettings: DvrSettings = {
   maxConcurrentRecordings: 0,
   simultaneousChannels: 1,
   conflictPolicy: 'Refuse',
+  unrecordedWarningHours: 6,
   deleteAfterImport: false,
   replaceRecordingsWithIndexerReleases: false,
   indexerConflictPolicy: 'Ask',
@@ -1395,6 +1399,20 @@ export default function DvrSettingsPage() {
                     <p className="text-xs text-gray-500 mt-1">
                       Applies when an IPTV source's MaxStreams cap or the global cap above is reached.
                       Active recordings are never preempted.
+                    </p>
+                  </div>
+                  <div>
+                    <label className="block text-sm font-medium text-gray-300 mb-2">Unrecorded Warning (hours)</label>
+                    <input
+                      type="number"
+                      value={dvrSettings.unrecordedWarningHours}
+                      onChange={(e) => handleSettingsChange('unrecordedWarningHours', Math.min(72, Math.max(1, parseInt(e.target.value) || 1)))}
+                      min="1"
+                      max="72"
+                      className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-red-600"
+                    />
+                    <p className="text-xs text-gray-500 mt-1">
+                      Warn when a monitored event starts within this many hours with no recording scheduled.
                     </p>
                   </div>
                   <div>

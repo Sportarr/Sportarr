@@ -1,6 +1,8 @@
 using Sportarr.Api.Data;
+using Sportarr.Api.Helpers;
 using Sportarr.Api.Models;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Sportarr.Api.Services;
 
@@ -51,9 +53,12 @@ public class HealthCheckService
     }
 
     /// <summary>
-    /// Perform all health checks and return results
+    /// Perform all health checks and return results.
+    /// recheckMissingFiles re-reads the disk for restored files. The banner
+    /// polls every 60 s and the monitor runs the same pass, so only the
+    /// health page's Refresh sets it.
     /// </summary>
-    public async Task<List<HealthCheckResult>> PerformAllChecksAsync()
+    public async Task<List<HealthCheckResult>> PerformAllChecksAsync(bool recheckMissingFiles = false)
     {
         var results = new List<HealthCheckResult>();
 
@@ -71,7 +76,8 @@ public class HealthCheckService
             results.AddRange(await CheckIndexersAsync());
             results.AddRange(await CheckDiskSpaceAsync());
             results.AddRange(await CheckAuthenticationAsync());
-            results.AddRange(await CheckOrphanedEventsAsync());
+            results.AddRange(await CheckOrphanedEventsAsync(recheckMissingFiles));
+            results.AddRange(await CheckUnrecordedEventsAsync());
             results.AddRange(await CheckRenamedLeagueFoldersAsync());
             results.AddRange(CheckHiddenUntrackedFiles());
             results.AddRange(await CheckUpdateAvailableAsync());
@@ -79,6 +85,7 @@ public class HealthCheckService
             results.AddRange(await CheckDatabaseMigrationNeededAsync());
             results.AddRange(await CheckMetadataApiAsync());
             results.AddRange(await CheckNotificationsAsync());
+            results.AddRange(await CheckEpgSourcesAsync());
 
             // If no issues found, add OK result
             if (!results.Any())
@@ -566,6 +573,22 @@ public class HealthCheckService
                 });
             }
 
+            if (string.Equals(config.AuthenticationMethod, "external", StringComparison.OrdinalIgnoreCase) &&
+                Sportarr.Api.Helpers.SsrfGuard.ParseTrustedProxies(config.TrustedProxies).Count == 0)
+            {
+                results.Add(new HealthCheckResult
+                {
+                    Type = HealthCheckType.TrustedProxiesMissing,
+                    Level = HealthCheckLevel.Warning,
+                    Message = "Trusted proxies are not set",
+                    Details = (config.ExternalAuthLegacyProxyTrust
+                                  ? "External authentication accepts sign-in headers from any local network address. " +
+                                    "Until you set Trusted proxies, devices on your network can open Sportarr without signing in. "
+                                  : "External authentication ignores all sign-in headers. ") +
+                              "Enter the address of your reverse proxy in Settings > General > Security > Trusted proxies."
+                });
+            }
+
             // Check if API key is configured
             if (string.IsNullOrWhiteSpace(config.ApiKey))
             {
@@ -605,7 +628,7 @@ public class HealthCheckService
     /// <summary>
     /// Check for orphaned events (events without files)
     /// </summary>
-    private async Task<List<HealthCheckResult>> CheckOrphanedEventsAsync()
+    private async Task<List<HealthCheckResult>> CheckOrphanedEventsAsync(bool recheckMissingFiles)
     {
         var results = new List<HealthCheckResult>();
 
@@ -628,27 +651,123 @@ public class HealthCheckService
         // Files that were there and are not any more. Only the empty-path case
         // was counted, so a file deleted or moved outside Sportarr left the
         // event looking complete with nothing to say otherwise.
-        var vanishedCount = await _db.EventFiles
-            .Where(f => !f.Exists && f.MissingSince != null)
-            .CountAsync();
+        //
+        // An ordinary poll counts the stamped rows and stops. Only a recheck
+        // reads the disk: a File.Exists per row would wake idle media disks
+        // on every banner poll, and stall the pass on a dead mount.
+        var vanishedCount = 0;
+        List<string>? rootPaths = null;
+
+        if (recheckMissingFiles)
+        {
+            var stamped = await _db.EventFiles
+                .Where(f => !f.Exists && f.MissingSince != null)
+                .ToListAsync();
+            if (stamped.Count == 0)
+                return results;
+
+            rootPaths = await _db.RootFolders.AsNoTracking().Select(r => r.Path).ToListAsync();
+            var unreachableRoots = rootPaths
+                .Where(root => !string.IsNullOrEmpty(root) && RootFolderReachability.IsRootUnreachable(root))
+                .ToList();
+            var config = await _configService.GetConfigAsync();
+
+            // The reset clears rows here, so a restored file clears the notice
+            // without waiting for the next disk scan. A row under a root folder
+            // that is gone or empty keeps its stamp, like the disk scan leaves
+            // it: the share is down, and checking its files one by one would
+            // stall the pass on a dead mount.
+            var reset = 0;
+            try
+            {
+                foreach (var file in stamped)
+                {
+                    if (RootFolderReachability.RootOf(file.FilePath, rootPaths) is string root
+                        && unreachableRoots.Contains(root))
+                        continue;
+                    if ((!LibraryPathFilter.IsExcluded(file.FilePath, config.RecycleBin)
+                         || FileParking.IsParkedPath(file.FilePath))
+                        && File.Exists(file.FilePath))
+                    {
+                        file.MarkPresent();
+                        file.LastVerified = DateTime.UtcNow;
+                        _logger.LogDebug("[Health] File found again: {Path}", file.FilePath);
+                        reset++;
+                    }
+                }
+                if (reset > 0)
+                    await _db.SaveChangesAsync();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "[Health] Could not clear restored files");
+                reset = 0;
+            }
+
+            vanishedCount = stamped.Count - reset;
+        }
+        else
+        {
+            vanishedCount = await _db.EventFiles
+                .Where(f => !f.Exists && f.MissingSince != null)
+                .CountAsync();
+        }
 
         if (vanishedCount > 0)
         {
+            rootPaths ??= await _db.RootFolders.AsNoTracking().Select(r => r.Path).ToListAsync();
             var graceDays = (await _configService.GetConfigAsync()).EventFileMissingDeleteAfterDays;
             var records = await _db.EventFiles.AsNoTracking()
                 .Select(f => new { f.FilePath, f.Exists, f.MissingSince })
                 .ToListAsync();
-            var rootPaths = await _db.RootFolders.AsNoTracking().Select(r => r.Path).ToListAsync();
             var (firstMissing, held) = RemovableMissing(
                 records.Select(r => ((string?)r.FilePath, r.Exists, r.MissingSince)), rootPaths, graceDays);
             results.Add(new HealthCheckResult
             {
-                Type = HealthCheckType.OrphanedEvents,
+                Type = HealthCheckType.MissingFilesOnDisk,
                 Level = HealthCheckLevel.Warning,
                 Message = $"{vanishedCount} imported file(s) are no longer on disk",
                 Details = MissingFilesDetails(firstMissing, graceDays, held)
             });
         }
+
+        return results;
+    }
+
+    /// <summary>
+    /// Monitored events that start within the warning window with no
+    /// recording scheduled, the same scan the DVR auto-scheduler's
+    /// notification runs. The Message never changes, so the health
+    /// monitor sends its generic alert once per episode, not on every
+    /// change in the count.
+    /// </summary>
+    private async Task<List<HealthCheckResult>> CheckUnrecordedEventsAsync()
+    {
+        var results = new List<HealthCheckResult>();
+
+        var config = await _configService.GetConfigAsync();
+        // The settings page clamps the saved window to 1-72. A hand-edited
+        // config.xml can hold anything, so the number shown is the clamped
+        // one the scan uses.
+        var hours = Math.Clamp(config.DvrUnrecordedWarningHours, 1, 72);
+        var scan = await DvrUnrecordedEventScan.ScanAsync(
+            _db, new EventChannelResolverService(_db, NullLogger<EventChannelResolverService>.Instance, _configService),
+            hours, config.TimeZone, DateTime.UtcNow,
+            CancellationToken.None, config.DvrMaxConcurrentRecordings);
+        if (scan.Count == 0)
+        {
+            return results;
+        }
+
+        var listed = string.Join("; ", scan.Take(10).Select(u =>
+            $"{u.Title} ({u.LeagueName}, {u.EventDate:yyyy-MM-dd HH:mm} UTC): {u.Reason}"));
+        results.Add(new HealthCheckResult
+        {
+            Type = HealthCheckType.EventUnrecorded,
+            Level = HealthCheckLevel.Warning,
+            Message = "Monitored events are starting with no recording scheduled",
+            Details = $"{scan.Count} event(s) starting within {hours} hour(s): {listed}"
+        });
 
         return results;
     }
@@ -898,6 +1017,69 @@ public class HealthCheckService
                 Message = $"Notification failed: {notification.Name}",
                 Details = notification.LastNotificationError ?? $"The last attempt to send via {notification.Implementation} failed. Check the configuration and use Test to verify."
             });
+        }
+
+        return results;
+    }
+
+    /// <summary>
+    /// EPG sources whose guide has stopped arriving. A failed sync only
+    /// writes LastError on the source row, and only the IPTV settings page
+    /// shows it, so a provider that outgrew the download limit left the
+    /// guide to run out unnoticed. Staleness is judged against twice the
+    /// configured refresh window, so one missed run is not an alarm.
+    /// </summary>
+    private async Task<List<HealthCheckResult>> CheckEpgSourcesAsync()
+    {
+        var results = new List<HealthCheckResult>();
+
+        var config = await _configService.GetConfigAsync();
+        var sources = await _db.EpgSources
+            .AsNoTracking()
+            .Where(s => s.IsActive)
+            .ToListAsync();
+
+        var now = DateTime.UtcNow;
+        var staleAfter = config.EpgRefreshHours > 0
+            ? TimeSpan.FromHours(config.EpgRefreshHours * 2.0)
+            : (TimeSpan?)null;
+
+        foreach (var source in sources)
+        {
+            if (!string.IsNullOrWhiteSpace(source.LastError))
+            {
+                // Only a size failure is helped by raising the limit. A DNS
+                // or HTTP failure points at the source, not the limit.
+                var sizeFailure =
+                    source.LastError.Contains("download limit", StringComparison.OrdinalIgnoreCase) ||
+                    source.LastError.Contains("once decompressed", StringComparison.OrdinalIgnoreCase);
+                results.Add(new HealthCheckResult
+                {
+                    Type = HealthCheckType.EpgGuideNotSynced,
+                    Level = HealthCheckLevel.Warning,
+                    Message = $"EPG guide '{source.Name}' did not sync",
+                    Details = sizeFailure
+                        ? $"{source.LastError} If the provider's guide is larger than the limit, " +
+                          "raise EPG download limit under IPTV > Options > Advanced > Refresh schedule and limits."
+                        : $"{source.LastError} Check the source under IPTV > Options."
+                });
+                continue;
+            }
+
+            if (staleAfter is null) continue;
+
+            var lastSync = source.LastUpdated ?? source.Created;
+            if (lastSync < now - staleAfter.Value)
+            {
+                results.Add(new HealthCheckResult
+                {
+                    Type = HealthCheckType.EpgGuideNotSynced,
+                    Level = HealthCheckLevel.Warning,
+                    Message = $"EPG guide '{source.Name}' has not synced since {lastSync:yyyy-MM-dd}",
+                    Details = "Listings disappear once the stored programmes run out. " +
+                              "Check the source under IPTV > Options."
+                });
+            }
         }
 
         return results;

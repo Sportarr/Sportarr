@@ -29,6 +29,9 @@ export interface Event {
   monitored: boolean;
   monitoredParts?: string; // Comma-separated list of monitored parts (e.g., "Prelims,Main Card")
   hasFile: boolean;
+  // True when the event lost a DVR stream slot to a higher-priority booking
+  // and the backlog search still owes it a search (issue #504).
+  preemptedSearchPending?: boolean;
   images: Image[] | string[];
   quality?: string;
   qualityProfileId?: number;
@@ -248,6 +251,10 @@ export interface League {
   automaticMissingMaxAgeDays?: number;
   automaticUpgradeEnabled?: boolean;
   automaticUpgradeMaxAgeDays?: number;
+  // Recording priority rank for DVR stream-slot conflicts (issue #504).
+  // An event's rank is the highest of its home team, away team and this
+  // league. Higher wins under the Preempt conflict policy.
+  priority?: number;
 }
 
 export interface Team {
@@ -274,6 +281,9 @@ export interface Team {
   formedYear?: number;
   primaryColor?: string; // Hex color code
   secondaryColor?: string; // Hex color code
+  // Recording priority rank for DVR stream-slot conflicts (issue #504).
+  // Higher wins when two events need the same stream slot.
+  priority?: number;
   added: string;
   lastUpdate?: string;
   // Stats (populated by backend)

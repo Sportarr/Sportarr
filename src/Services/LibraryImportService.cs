@@ -2094,6 +2094,7 @@ public class LibraryImportService
                 Series = eventInfo.League?.Name ?? eventInfo.Sport,
                 Season = eventInfo.SeasonNumber?.ToString("0000") ?? eventInfo.Season ?? brandingDate.Year.ToString(),
                 Episode = episodeNumber.ToString("00"),
+                EpisodeDigits = eventInfo.EpisodeDigits,
                 Part = partSuffix,
                 PartName = partNameSuffix
             };
@@ -2446,7 +2447,8 @@ public class LibraryImportService
             StartInfo = new System.Diagnostics.ProcessStartInfo
             {
                 FileName = "ln",
-                Arguments = $"\"{source}\" \"{destination}\"",
+                // "--" ends option parsing. A name that starts with a dash stays a path.
+                ArgumentList = { "--", source, destination },
                 UseShellExecute = false,
                 RedirectStandardError = true
             }
@@ -2532,7 +2534,7 @@ public class LibraryImportService
                 StartInfo = new System.Diagnostics.ProcessStartInfo
                 {
                     FileName = "chmod",
-                    Arguments = $"{settings.FileChmod} \"{path}\"",
+                    ArgumentList = { "--", settings.FileChmod.Trim(), path },
                     UseShellExecute = false
                 }
             };
@@ -2551,7 +2553,7 @@ public class LibraryImportService
                 StartInfo = new System.Diagnostics.ProcessStartInfo
                 {
                     FileName = "chown",
-                    Arguments = $"{chown} \"{path}\"",
+                    ArgumentList = { "--", chown.Trim(), path },
                     UseShellExecute = false
                 }
             };
@@ -4049,6 +4051,7 @@ public class LibraryImportService
                 Series = matchedEvent.League?.Name ?? matchedEvent.Sport ?? "Unknown",
                 Season = matchedEvent.SeasonNumber?.ToString("0000") ?? matchedEvent.Season ?? brandingDate.Year.ToString(),
                 Episode = episodeNumber.ToString("00"),
+                EpisodeDigits = matchedEvent.EpisodeDigits,
                 Part = partSuffix,
                 PartName = partNameSuffix
             };

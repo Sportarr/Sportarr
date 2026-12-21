@@ -9,6 +9,7 @@ interface TeamRow {
   strTeamShort?: string;
   strAlternate?: string;
   userAliases?: string;
+  priority?: number;
 }
 
 interface TeamAliasesModalProps {
@@ -26,8 +27,10 @@ interface TeamAliasesModalProps {
 export default function TeamAliasesModal({ isOpen, onClose, leagueId, leagueName }: TeamAliasesModalProps) {
   const [teams, setTeams] = useState<TeamRow[]>([]);
   const [edits, setEdits] = useState<Record<number, string>>({});
+  const [priorityEdits, setPriorityEdits] = useState<Record<number, string>>({});
   const [loading, setLoading] = useState(false);
   const [savingId, setSavingId] = useState<number | null>(null);
+  const [savingPriorityId, setSavingPriorityId] = useState<number | null>(null);
 
   // Only the newest league's teams may be shown. The previous league's list
   // stayed on screen until the new one arrived, and could arrive last and
@@ -39,6 +42,7 @@ export default function TeamAliasesModal({ isOpen, onClose, leagueId, leagueName
     if (!isOpen) return;
     const seq = ++loadSeq.current;
     setEdits({});
+    setPriorityEdits({});
     setTeams([]);
     setLoading(true);
     apiClient
@@ -65,6 +69,12 @@ export default function TeamAliasesModal({ isOpen, onClose, leagueId, leagueName
   const isDirty = (team: TeamRow) =>
     edits[team.id] !== undefined && edits[team.id] !== (team.userAliases || '');
 
+  const priorityValueFor = (team: TeamRow) =>
+    priorityEdits[team.id] !== undefined ? priorityEdits[team.id] : String(team.priority ?? 0);
+
+  const priorityIsDirty = (team: TeamRow) =>
+    priorityEdits[team.id] !== undefined && priorityEdits[team.id] !== String(team.priority ?? 0);
+
   const save = async (team: TeamRow) => {
     setSavingId(team.id);
     try {
@@ -84,6 +94,33 @@ export default function TeamAliasesModal({ isOpen, onClose, leagueId, leagueName
       toast.error('Failed to save aliases');
     } finally {
       setSavingId(null);
+    }
+  };
+
+  const savePriority = async (team: TeamRow) => {
+    const parsed = Number(priorityValueFor(team));
+    if (!Number.isInteger(parsed) || parsed < 0 || parsed > 100) {
+      toast.error('Priority must be a whole number between 0 and 100');
+      return;
+    }
+    setSavingPriorityId(team.id);
+    try {
+      const { data } = await apiClient.put<{ id: number; priority: number }>(
+        `/teams/${team.id}/priority`,
+        { priority: parsed }
+      );
+      setTeams((prev) => prev.map((t) => (t.id === team.id ? { ...t, priority: data.priority } : t)));
+      setPriorityEdits((prev) => {
+        const next = { ...prev };
+        delete next[team.id];
+        return next;
+      });
+      toast.success(`Priority saved for ${team.strTeam}`);
+    } catch (err) {
+      console.error('Failed to save priority:', err);
+      toast.error('Failed to save priority');
+    } finally {
+      setSavingPriorityId(null);
     }
   };
 
@@ -109,29 +146,52 @@ export default function TeamAliasesModal({ isOpen, onClose, leagueId, leagueName
         ) : (
           <div className="space-y-2 max-h-[60vh] overflow-y-auto pr-1">
             {teams.map((team) => (
-              <div key={team.id} className="flex items-center gap-3 p-3 bg-gray-800/50 border border-gray-700 rounded-lg">
-                <div className="w-64 flex-shrink-0">
-                  <div className="text-white text-sm font-medium truncate">{team.strTeam}</div>
-                  {team.strAlternate && (
-                    <div className="text-gray-500 text-xs truncate" title={`Synced alternates: ${team.strAlternate}`}>
-                      also: {team.strAlternate}
-                    </div>
-                  )}
+              <div key={team.id} className="p-3 bg-gray-800/50 border border-gray-700 rounded-lg">
+                <div className="flex items-center gap-3">
+                  <div className="w-64 flex-shrink-0">
+                    <div className="text-white text-sm font-medium truncate">{team.strTeam}</div>
+                    {team.strAlternate && (
+                      <div className="text-gray-500 text-xs truncate" title={`Synced alternates: ${team.strAlternate}`}>
+                        also: {team.strAlternate}
+                      </div>
+                    )}
+                  </div>
+                  <input
+                    type="text"
+                    value={valueFor(team)}
+                    onChange={(e) => setEdits((prev) => ({ ...prev, [team.id]: e.target.value }))}
+                    placeholder="Your aliases, comma-separated"
+                    className="flex-1 px-3 py-1.5 bg-gray-800 border border-gray-700 rounded-lg text-white text-sm placeholder-gray-600 focus:outline-none focus:border-red-600"
+                  />
+                  <button
+                    onClick={() => save(team)}
+                    disabled={!isDirty(team) || savingId === team.id}
+                    className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white text-sm rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed flex-shrink-0"
+                  >
+                    {savingId === team.id ? 'Saving...' : 'Save'}
+                  </button>
                 </div>
-                <input
-                  type="text"
-                  value={valueFor(team)}
-                  onChange={(e) => setEdits((prev) => ({ ...prev, [team.id]: e.target.value }))}
-                  placeholder="Your aliases, comma-separated"
-                  className="flex-1 px-3 py-1.5 bg-gray-800 border border-gray-700 rounded-lg text-white text-sm placeholder-gray-600 focus:outline-none focus:border-red-600"
-                />
-                <button
-                  onClick={() => save(team)}
-                  disabled={!isDirty(team) || savingId === team.id}
-                  className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white text-sm rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed flex-shrink-0"
-                >
-                  {savingId === team.id ? 'Saving...' : 'Save'}
-                </button>
+                <div className="flex items-center gap-3 mt-2">
+                  <div className="w-64 flex-shrink-0 text-xs text-gray-400">Recording priority</div>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={priorityValueFor(team)}
+                    onChange={(e) => setPriorityEdits((prev) => ({ ...prev, [team.id]: e.target.value }))}
+                    className="w-24 px-3 py-1.5 bg-gray-800 border border-gray-700 rounded-lg text-white text-sm focus:outline-none focus:border-red-600"
+                  />
+                  <span className="flex-1 text-xs text-gray-500">
+                    Higher wins when two events need the same stream slot (0-100).
+                  </span>
+                  <button
+                    onClick={() => savePriority(team)}
+                    disabled={!priorityIsDirty(team) || savingPriorityId === team.id}
+                    className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white text-sm rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed flex-shrink-0"
+                  >
+                    {savingPriorityId === team.id ? 'Saving...' : 'Save'}
+                  </button>
+                </div>
               </div>
             ))}
           </div>

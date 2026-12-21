@@ -22,8 +22,8 @@ public class CatalogFamily45SearchTests
         { TeamEvent("CFU Club Shield", "Soccer", "Mount Pleasant vs Delfines del Este", "Mount Pleasant", "Delfines del Este", "2026", "2026-08-02", "200"), ["Mount Pleasant vs Delfines del Este", "Delfines del Este vs Mount Pleasant"] },
         { NamedEvent("CHIKARA Pro", "Combat", "Young Lions Cup XVI", "2020", "2020-01-18"), ["Young Lions Cup XVI"] },
         { NamedEvent("CHIKARA Pro", "Combat", "Action Arcade #12", "2020", "2020-06-20"), ["Action Arcade #12"] },
-        { NamedEvent("CMLL", "Combat", "Sabados De Coliseo", "2026", "2026-01-03", "1"), ["Sabados De Coliseo"] },
-        { NamedEvent("CMLL", "Combat", "Domingo Familiar", "2026", "2026-09-13"), ["Domingo Familiar"] }
+        { NamedEvent("CMLL", "Combat", "Sabados De Coliseo", "2026", "2026-01-03", "1"), ["CMLL Sabados De Coliseo 2026"] },
+        { NamedEvent("CMLL", "Combat", "Domingo Familiar", "2026", "2026-09-13"), ["CMLL Domingo Familiar 2026"] }
     };
 
     public static TheoryData<Event, string> ObservedWrongReleases => new()

@@ -25,6 +25,19 @@ public static partial class SecretRedactor
     }
 
     /// <summary>
+    /// Keeps only the scheme, host and port of a URL. Use it where the path
+    /// itself can be the secret, such as a webhook id.
+    /// </summary>
+    public static string UrlOrigin(string? url)
+    {
+        if (string.IsNullOrEmpty(url)) return url ?? string.Empty;
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return Mask;
+
+        // Authority leaves out the user info, so credentials do not appear.
+        return $"{uri.Scheme}://{uri.Authority}";
+    }
+
+    /// <summary>
     /// Masks the value of any JSON property that carries a credential. Works on
     /// the raw request body, so it does not need the payload to parse.
     /// </summary>

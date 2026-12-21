@@ -384,6 +384,36 @@ public static class DatabaseInitializer
             Console.WriteLine($"[Sportarr] Warning: Could not verify IptvChannels iptv-org columns: {ex.Message}");
         }
 
+        // Channel quality override and last measured quality. EF projects
+        // these on every channel query, so a legacy database without them
+        // breaks the IPTV pages. The AddChannelQualityOverride migration
+        // adds the same five columns.
+        try
+        {
+            var qualityCols = new[]
+            {
+                ("QualityScoreIsManual", "INTEGER NOT NULL DEFAULT 0"),
+                ("MeasuredHeight", "INTEGER"),
+                ("MeasuredFrameRate", "REAL"),
+                ("MeasuredBitRate", "INTEGER"),
+                ("MeasuredAt", "TEXT"),
+            };
+            foreach (var (col, type) in qualityCols)
+            {
+                var checkSql = $"SELECT COUNT(*) FROM pragma_table_info('IptvChannels') WHERE name='{col}'";
+                var exists = db.Database.SqlQueryRaw<int>(checkSql).AsEnumerable().FirstOrDefault();
+                if (exists == 0)
+                {
+                    Console.WriteLine($"[Sportarr] IptvChannels.{col} column missing - adding it now...");
+                    db.Database.ExecuteSqlRaw($"ALTER TABLE IptvChannels ADD COLUMN {col} {type}");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[Sportarr] Warning: Could not verify IptvChannels quality columns: {ex.Message}");
+        }
+
         // Ensure the per-league DVR padding overrides exist on
         // Leagues. Same rationale as above - EF projects these on
         // every league query so a legacy DB without them breaks the
@@ -2404,6 +2434,8 @@ public static class DatabaseInitializer
             Password = "", // Never store plaintext
             ApiKey = config.ApiKey ?? "",
             CertificateValidation = config.CertificateValidation?.ToLower() ?? "enabled",
+            TrustedProxies = config.TrustedProxies ?? "",
+            LegacyProxyTrust = config.ExternalAuthLegacyProxyTrust,
             PasswordHash = passwordHash,
             PasswordSalt = passwordSalt,
             PasswordIterations = passwordIterations
@@ -2784,6 +2816,9 @@ public static class DatabaseInitializer
         EnsureColumn(db, "ChannelLeagueMappings", "PreferredSetByUser", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "MediaManagementSettings", "UnmonitorDeletedEvents", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "Teams", "UserAliases", "TEXT");
+        EnsureColumn(db, "Teams", "Priority", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(db, "Leagues", "Priority", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(db, "Events", "PreemptedSearchPending", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "Indexers", "DisableSslCertificateValidation", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(db, "DownloadClients", "BlackholeFolder", "TEXT");
         EnsureColumn(db, "DownloadClients", "WatchFolder", "TEXT");

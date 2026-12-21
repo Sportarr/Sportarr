@@ -1,6 +1,7 @@
 using FluentAssertions;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Sportarr.Api.Data;
@@ -27,8 +28,8 @@ public class TvGuideChannelSearchTests : IDisposable
         _connection.Open();
         _db = new SportarrDbContext(new DbContextOptionsBuilder<SportarrDbContext>().UseSqlite(_connection).Options);
         _db.Database.EnsureCreated();
-        // The guide query never parses XMLTV.
-        _service = new EpgService(NullLogger<EpgService>.Instance, _db, null!, Mock.Of<INotificationService>());
+        // The guide query never parses XMLTV or queues a sync.
+        _service = new EpgService(NullLogger<EpgService>.Instance, _db, null!, Mock.Of<INotificationService>(), Mock.Of<IServiceScopeFactory>());
 
         _db.IptvSources.Add(new IptvSource { Id = 1, Name = "Provider", Url = "http://test", IsActive = true });
         var channels = new List<IptvChannel>();

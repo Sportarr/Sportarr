@@ -117,8 +117,35 @@ public static class SsrfGuard
     /// dropped, so one typo cannot open the guard wider than intended.
     /// </summary>
     public static List<(IPAddress Network, int PrefixLength)> ParseTrustedNetworks(string? raw)
+        => Parse(raw, strict: false, out _, out _);
+
+    /// <summary>
+    /// Parse the Trusted proxies setting. Stricter than the stream guard
+    /// list, because a wrong entry here lets a caller sign in.
+    /// An IPv4 entry must have four dotted decimal parts, so a shorthand such
+    /// as "10/8" is refused. A range wider than /8 for IPv4 or /16 for IPv6
+    /// is refused and returned in <paramref name="tooWideEntries"/>.
+    /// </summary>
+    public static List<(IPAddress Network, int PrefixLength)> ParseTrustedProxies(
+        string? raw, out List<string> invalidEntries, out List<string> tooWideEntries)
+        => Parse(raw, strict: true, out invalidEntries, out tooWideEntries);
+
+    /// <summary>
+    /// Like <see cref="ParseTrustedProxies(string?, out List{string}, out List{string})"/>,
+    /// for callers that only need the accepted entries.
+    /// </summary>
+    public static List<(IPAddress Network, int PrefixLength)> ParseTrustedProxies(string? raw)
+        => Parse(raw, strict: true, out _, out _);
+
+    public const int MinimumProxyPrefixIPv4 = 8;
+    public const int MinimumProxyPrefixIPv6 = 16;
+
+    private static List<(IPAddress Network, int PrefixLength)> Parse(
+        string? raw, bool strict, out List<string> invalidEntries, out List<string> tooWideEntries)
     {
         var result = new List<(IPAddress, int)>();
+        invalidEntries = new List<string>();
+        tooWideEntries = new List<string>();
         if (string.IsNullOrWhiteSpace(raw))
             return result;
 
@@ -127,8 +154,12 @@ public static class SsrfGuard
         {
             var slash = entry.IndexOf('/');
             var host = slash >= 0 ? entry[..slash] : entry;
-            if (!IPAddress.TryParse(host, out var network))
+            if (!IPAddress.TryParse(host, out var network) ||
+                (strict && network.AddressFamily == AddressFamily.InterNetwork && !IsFourPartDecimal(host)))
+            {
+                invalidEntries.Add(entry);
                 continue;
+            }
 
             if (network.IsIPv4MappedToIPv6)
                 network = network.MapToIPv4();
@@ -138,13 +169,32 @@ public static class SsrfGuard
             if (slash >= 0)
             {
                 if (!int.TryParse(entry[(slash + 1)..], out prefix) || prefix < 0 || prefix > maxPrefix)
+                {
+                    invalidEntries.Add(entry);
                     continue;
+                }
+            }
+
+            var minPrefix = network.AddressFamily == AddressFamily.InterNetwork ? MinimumProxyPrefixIPv4 : MinimumProxyPrefixIPv6;
+            if (strict && prefix < minPrefix)
+            {
+                tooWideEntries.Add(entry);
+                continue;
             }
 
             result.Add((network, prefix));
         }
 
         return result;
+    }
+
+    // IPAddress.TryParse also reads "10.1" and "0x0a.0.0.1" as IPv4.
+    // A leading zero is refused, because some tools read "010" as octal.
+    private static bool IsFourPartDecimal(string host)
+    {
+        var parts = host.Split('.');
+        return parts.Length == 4 &&
+               parts.All(p => p.Length is >= 1 and <= 3 && p.All(char.IsAsciiDigit) && (p.Length == 1 || p[0] != '0'));
     }
 
     /// <summary>

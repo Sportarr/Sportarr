@@ -211,10 +211,33 @@ public class DvrRecordingService
         }
     }
 
+    private const string RecoveryFolderName = ".sportarr-dvr-recovery";
+
+    // A Failed row never stores a duration, so the actual start and end are
+    // the only measure both kinds of row share.
+    internal static int? CapturedSeconds(DvrRecording recording)
+    {
+        if (recording.DurationSeconds.HasValue)
+            return recording.DurationSeconds;
+        if (recording.ActualStart is { } start && recording.ActualEnd is { } end)
+            return (int)Math.Max(0, (end - start).TotalSeconds);
+        return null;
+    }
+
     private async Task PreserveFailedCaptureAsync(DvrRecording recording)
     {
-        if (recording.Status != DvrRecordingStatus.Failed ||
-            string.IsNullOrWhiteSpace(recording.OutputPath) || !File.Exists(recording.OutputPath))
+        if (recording.Status != DvrRecordingStatus.Failed)
+            return;
+
+        await MoveIntoRecoveryAsync(recording);
+    }
+
+    public Task MoveSupersededPieceToRecoveryAsync(DvrRecording recording) =>
+        MoveIntoRecoveryAsync(recording);
+
+    private async Task MoveIntoRecoveryAsync(DvrRecording recording)
+    {
+        if (string.IsNullOrWhiteSpace(recording.OutputPath) || !File.Exists(recording.OutputPath))
             return;
 
         var originalPath = recording.OutputPath;
@@ -233,12 +256,12 @@ public class DvrRecordingService
 
             if (basePath == null)
             {
-                _logger.LogWarning("[DVR] Failed recording {Id} is outside DVR storage and media roots; keeping {Path}",
+                _logger.LogWarning("[DVR] Recording {Id} is outside DVR storage and media roots; keeping {Path}",
                     recording.Id, originalPath);
                 return;
             }
 
-            var recoveryDirectory = Path.Combine(basePath, ".sportarr-dvr-recovery");
+            var recoveryDirectory = Path.Combine(basePath, RecoveryFolderName);
             if (IsInsideDirectory(originalPath, recoveryDirectory))
                 return;
 
@@ -262,14 +285,142 @@ public class DvrRecordingService
                 throw;
             }
 
-            _logger.LogInformation("[DVR] Kept failed recording {Id} in recovery folder: {Path}",
+            _logger.LogInformation("[DVR] Kept recording {Id} in recovery folder: {Path}",
                 recording.Id, destination);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "[DVR] Could not move failed recording {Id} to recovery folder; kept {Path}",
+            _logger.LogWarning(ex, "[DVR] Could not move recording {Id} to recovery folder; kept {Path}",
                 recording.Id, originalPath);
         }
+    }
+
+    private async Task MoveOutOfRecoveryAsync(DvrRecording recording)
+    {
+        if (string.IsNullOrWhiteSpace(recording.OutputPath) || !File.Exists(recording.OutputPath))
+            return;
+
+        var originalPath = recording.OutputPath;
+        if (!IsInsideRecoveryFolder(originalPath))
+            return;
+
+        var name = Path.GetFileName(originalPath);
+        var prefix = $"{recording.Id}-";
+        if (name.StartsWith(prefix, StringComparison.Ordinal))
+            name = name[prefix.Length..];
+        // A name clash on the way in added a "{guid}-" part before the name.
+        if (name.Length > 33 && name[32] == '-' && name[..32].All(Uri.IsHexDigit))
+            name = name[33..];
+
+        var folder = await ResolveCaptureFolderAsync(recording);
+        var destination = Path.Combine(folder, name);
+        if (File.Exists(destination))
+            destination = BuildUnusedCapturePath(destination);
+
+        var moved = false;
+        try
+        {
+            SelfMoveTracker.Register(originalPath, destination);
+            File.Move(originalPath, destination);
+            moved = true;
+            recording.OutputPath = destination;
+            recording.LastUpdated = DateTime.UtcNow;
+            await _db.SaveChangesAsync();
+        }
+        catch (Exception ex)
+        {
+            if (moved)
+            {
+                try
+                {
+                    SelfMoveTracker.Register(destination, originalPath);
+                    File.Move(destination, originalPath);
+                    recording.OutputPath = originalPath;
+                }
+                catch (Exception rollbackEx)
+                {
+                    // The capture stays at the moved path and the row follows
+                    // it on the next save. Throwing would hide the save failure.
+                    _logger.LogWarning(rollbackEx,
+                        "[DVR] Could not move recording {Id} back to {Path} after the failed move; it stays at {Moved}",
+                        recording.Id, originalPath, destination);
+                }
+            }
+            _logger.LogWarning(ex, "[DVR] Could not move recording {Id} out of the recovery folder; kept {Path}",
+                recording.Id, recording.OutputPath);
+            return;
+        }
+
+        _logger.LogInformation("[DVR] Recording {Id} left the recovery folder: {Path}", recording.Id, destination);
+    }
+
+    // A promoted capture belongs in the event folder that
+    // GenerateOutputPathAsync builds, not in the recovery folder's parent.
+    // A generated folder under another root could need a cross-volume
+    // move; the parent takes over then.
+    private async Task<string> ResolveCaptureFolderAsync(DvrRecording recording)
+    {
+        var recoveryParent = Path.GetDirectoryName(Path.GetDirectoryName(recording.OutputPath!)!) ?? string.Empty;
+        try
+        {
+            if (recording.Event == null && recording.EventId.HasValue)
+                await _db.Entry(recording).Reference(r => r.Event).LoadAsync();
+            var generated = await GenerateOutputPathAsync(recording);
+            var folder = Path.GetDirectoryName(generated) ?? recoveryParent;
+            return PathsMatch(folder, recoveryParent) || IsInsideDirectory(folder, recoveryParent)
+                ? folder
+                : recoveryParent;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "[DVR] Could not build the capture folder for recording {Id}; using {Path}",
+                recording.Id, recoveryParent);
+            return recoveryParent;
+        }
+    }
+
+    public async Task PromoteCaptureAsync(DvrRecording recording)
+    {
+        if (recording.Status == DvrRecordingStatus.Completed)
+            return;
+        if (string.IsNullOrWhiteSpace(recording.OutputPath) || !File.Exists(recording.OutputPath))
+            return;
+
+        // The rename below works in the file's current folder, so the
+        // capture has to leave the recovery folder first.
+        await MoveOutOfRecoveryAsync(recording);
+        if (IsInsideRecoveryFolder(recording.OutputPath))
+        {
+            // Importing from the recovery folder would hide the event file
+            // behind a dot-folder. The next sweep promotes it again.
+            _logger.LogWarning("[DVR] Recording {Id} is still in the recovery folder; promotion stopped",
+                recording.Id);
+            return;
+        }
+
+        await FinalizeCaptureContainerAsync(recording);
+        await ProbeCompletedOutputAsync(recording);
+        await RenameCompletedOutputAsync(recording);
+
+        if (!string.IsNullOrWhiteSpace(recording.OutputPath) && File.Exists(recording.OutputPath))
+        {
+            try { recording.FileSize = new FileInfo(recording.OutputPath).Length; }
+            catch (IOException) { /* keep the size the row already has */ }
+        }
+        recording.DurationSeconds = CapturedSeconds(recording);
+        if (recording.FileSize.HasValue && recording.DurationSeconds is > 0)
+            recording.AverageBitrate = (recording.FileSize.Value * 8) / recording.DurationSeconds.Value;
+        recording.Status = DvrRecordingStatus.Completed;
+        recording.ErrorMessage = null;
+        recording.LastUpdated = DateTime.UtcNow;
+        await PersistRecordingStatusAsync(recording, "promoted");
+
+        _logger.LogInformation("[DVR] Promoted recording {Id} to completed ({Duration}s, {Size} bytes)",
+            recording.Id, recording.DurationSeconds, recording.FileSize);
+
+        // The promoted capture is the event file, so it gets the same
+        // post-recording command and completed notification as a normal end.
+        await AnnounceCompletedRecordingAsync(recording);
     }
 
     private static bool IsInsideDirectory(string path, string directory)
@@ -279,6 +430,10 @@ public class DvrRecordingService
             !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) &&
             !Path.IsPathRooted(relative);
     }
+
+    private static bool IsInsideRecoveryFolder(string? path) =>
+        !string.IsNullOrEmpty(path) &&
+        Path.GetFileName(Path.GetDirectoryName(path) ?? string.Empty) == RecoveryFolderName;
 
     /// <summary>
     /// Failure notification shared with the watchdog, which detects dead
@@ -401,26 +556,14 @@ public class DvrRecordingService
             throw new ArgumentException($"Channel {request.ChannelId} not found");
         }
 
-        // Conflict check: enforce the configured policy if scheduling
-        // would push the IPTV source past its MaxStreams cap or the
-        // global concurrent-recording cap during the new run's
-        // window. Only counts recordings that overlap in time and
-        // are still active (Scheduled or Recording).
-        //
-        // Catchup rows skip this: they consume no tuner during the event
-        // window (the archive download happens after airing, and
-        // CatchupDownloadService serializes downloads to a single
-        // connection), so overlapping live recordings are not in
-        // contention with them.
-        if (request.Method != DvrRecordingMethod.Catchup)
-        {
-            await EnforceConflictPolicyAsync(request, channel);
-        }
-
         Event? evt = null;
         if (request.EventId.HasValue)
         {
-            evt = await _db.Events.FindAsync(request.EventId.Value);
+            evt = await _db.Events
+                .Include(e => e.HomeTeam)
+                .Include(e => e.AwayTeam)
+                .Include(e => e.League)
+                .FirstOrDefaultAsync(e => e.Id == request.EventId.Value);
             if (evt == null)
             {
                 throw new ArgumentException($"Event {request.EventId} not found");
@@ -433,6 +576,9 @@ public class DvrRecordingService
             // pass. A manual request is the user's own action and is never
             // refused; a legacy row of unknown origin stays manual-
             // compatible because IsAutomatic defaults to false.
+            //
+            // The window check runs before the conflict check: a refused
+            // request must cancel no recording.
             if (request.IsAutomatic)
             {
                 var policyLeague = evt.LeagueId.HasValue
@@ -447,32 +593,48 @@ public class DvrRecordingService
                     return null;
                 }
             }
+        }
 
+        // Conflict check: enforce the configured policy if scheduling
+        // would push the IPTV source past its MaxStreams cap or the
+        // global concurrent-recording cap during the new run's
+        // window. Only counts recordings that overlap in time and
+        // are still active (Scheduled or Recording).
+        //
+        // Catchup rows skip this: they consume no tuner during the event
+        // window (the archive download happens after airing, and
+        // CatchupDownloadService serializes downloads to a single
+        // connection), so overlapping live recordings are not in
+        // contention with them.
+        if (request.Method != DvrRecordingMethod.Catchup)
+        {
+            await EnforceConflictPolicyAsync(request, channel, evt);
+        }
+
+        if (request.IsManual && request.EventId.HasValue)
+        {
             // A manual schedule replaces the event's own Scheduled rows.
             // Internal schedulers each create their own row and must not cancel each other.
-            if (request.IsManual)
-            {
-                var windowStart = request.ScheduledStart.AddMinutes(-request.PrePadding);
-                var windowEnd = request.ScheduledEnd.AddMinutes(request.PostPadding);
+            var windowStart = request.ScheduledStart.AddMinutes(-request.PrePadding);
+            var windowEnd = request.ScheduledEnd.AddMinutes(request.PostPadding);
 
-                var scheduled = await _db.DvrRecordings
-                    .Where(r => r.EventId == request.EventId && r.Status == DvrRecordingStatus.Scheduled)
-                    .ToListAsync();
-                var replaced = scheduled.Where(r => IsReplacementRow(r, windowStart, windowEnd)).ToList();
-                if (replaced.Count > 0)
+            var scheduled = await _db.DvrRecordings
+                .Where(r => r.EventId == request.EventId && r.Status == DvrRecordingStatus.Scheduled)
+                .ToListAsync();
+            var replaced = scheduled.Where(r => IsReplacementRow(r, windowStart, windowEnd)).ToList();
+            if (replaced.Count > 0)
+            {
+                foreach (var row in replaced)
                 {
-                    foreach (var row in replaced)
-                    {
-                        row.Status = DvrRecordingStatus.Cancelled;
-                        row.LastUpdated = DateTime.UtcNow;
-                        var note = $"Replaced by a manual schedule at {DateTime.UtcNow:o}.";
-                        row.ErrorMessage = string.IsNullOrEmpty(row.ErrorMessage)
-                            ? note
-                            : $"{row.ErrorMessage.TrimEnd()} {note}";
-                    }
-                    _logger.LogInformation("[DVR] Replaced scheduled recording(s) {Ids} for event {EventId}",
-                        string.Join(", ", replaced.Select(r => r.Id)), request.EventId.Value);
+                    row.Status = DvrRecordingStatus.Cancelled;
+                    row.LastUpdated = DateTime.UtcNow;
+                    var note = $"Replaced by a manual schedule at {DateTime.UtcNow:o}.";
+                    row.ErrorMessage = string.IsNullOrEmpty(row.ErrorMessage)
+                        ? note
+                        : $"{row.ErrorMessage.TrimEnd()} {note}";
                 }
+                _logger.LogInformation("[DVR] Replaced scheduled recording(s) {Ids} for event {EventId}",
+                    string.Join(", ", replaced.Select(r => r.Id)), request.EventId.Value);
             }
         }
 
@@ -520,6 +682,13 @@ public class DvrRecordingService
             IsAutomatic = request.IsAutomatic,
             Created = DateTime.UtcNow
         };
+
+        // A booking that lands clears the lost-slot flag: the event is
+        // recorded, so the schedulers and the backlog owe it nothing.
+        if (evt != null)
+        {
+            evt.PreemptedSearchPending = false;
+        }
 
         _db.DvrRecordings.Add(recording);
         await _db.SaveChangesAsync();
@@ -2401,7 +2570,10 @@ public class DvrRecordingService
     /// Probe a finalized recording and replace its assumed channel quality
     /// with the media file's detected quality.
     /// </summary>
-    public async Task<MediaProbeResult?> ProbeCompletedOutputAsync(DvrRecording recording)
+    /// <param name="probeFileAsync">Stands in for the recorder's probe in tests.</param>
+    public async Task<MediaProbeResult?> ProbeCompletedOutputAsync(
+        DvrRecording recording,
+        Func<string, Task<MediaProbeResult>>? probeFileAsync = null)
     {
         if (string.IsNullOrWhiteSpace(recording.OutputPath) || !File.Exists(recording.OutputPath))
         {
@@ -2410,7 +2582,7 @@ public class DvrRecordingService
 
         try
         {
-            var probeResult = await _ffmpegRecorder.ProbeFileAsync(recording.OutputPath);
+            var probeResult = await (probeFileAsync ?? _ffmpegRecorder.ProbeFileAsync)(recording.OutputPath);
             if (!probeResult.Success)
             {
                 _logger.LogWarning("[DVR] Failed to probe recording {Id}: {Error}", recording.Id, probeResult.Error);
@@ -2424,6 +2596,23 @@ public class DvrRecordingService
             recording.AudioChannels = probeResult.AudioChannels;
             var resolution = probeResult.GetResolution();
             recording.Quality = QualityParser.MapQuality(QualityParser.QualitySource.IPTV, resolution, false).Name;
+
+            if (probeResult.Height.HasValue && recording.ChannelId > 0)
+            {
+                // ExecuteUpdateAsync writes the channel row straight away.
+                // It does not save the recording's pending changes, which
+                // the finalize path owns.
+                var measuredAt = DateTime.UtcNow;
+                var measuredBitRate = probeResult.VideoBitrate ?? probeResult.TotalBitrate;
+                await _db.IptvChannels
+                    .Where(c => c.Id == recording.ChannelId)
+                    .ExecuteUpdateAsync(setters => setters
+                        .SetProperty(c => c.MeasuredHeight, probeResult.Height)
+                        .SetProperty(c => c.MeasuredFrameRate, probeResult.FrameRate)
+                        .SetProperty(c => c.MeasuredBitRate, measuredBitRate)
+                        .SetProperty(c => c.MeasuredAt, measuredAt));
+            }
+
             return probeResult;
         }
         catch (Exception ex)
@@ -2732,7 +2921,7 @@ public class DvrRecordingService
             var unrenamedPartSuffix = !string.IsNullOrEmpty(recording.PartName)
                 ? $" - {SanitizeFileName(recording.PartName)}"
                 : "";
-            var episodeTag = SanitizeFileName(FileNamingService.SeasonEpisodeTag(season, episode));
+            var episodeTag = SanitizeFileName(FileNamingService.SeasonEpisodeTag(season, episode, eventInfo.EpisodeDigits));
             return $"{SanitizeFileName(eventInfo.Title)} - {episodeTag}{unrenamedPartSuffix} [{timestamp}].{container}";
         }
 
@@ -2753,6 +2942,7 @@ public class DvrRecordingService
             Series = eventInfo.League?.Name ?? eventInfo.Sport,
             Season = season,
             Episode = episode,
+            EpisodeDigits = eventInfo.EpisodeDigits,
             Part = partSuffix
         };
 
@@ -3021,9 +3211,16 @@ public class DvrRecordingService
         return settings;
     }
 
-    private static string SanitizeFileName(string name)
+    // Linux allows quotes and backslashes in file names. ffmpeg gets the
+    // output path inside its argument text, so strip them here too.
+    private static readonly char[] RecordingInvalidFileChars = Path.GetInvalidFileNameChars()
+        .Concat(new[] { '"', '\\' })
+        .Distinct()
+        .ToArray();
+
+    internal static string SanitizeFileName(string name)
     {
-        var invalid = Path.GetInvalidFileNameChars();
+        var invalid = RecordingInvalidFileChars;
         return string.Join("_", name.Split(invalid, StringSplitOptions.RemoveEmptyEntries)).Trim();
     }
 
@@ -3122,7 +3319,7 @@ public class DvrRecordingService
     ///     preempts a recording that has already started (Status =
     ///     Recording) - only Scheduled rows are eligible victims.
     /// </summary>
-    private async Task EnforceConflictPolicyAsync(ScheduleDvrRecordingRequest request, IptvChannel channel)
+    private async Task EnforceConflictPolicyAsync(ScheduleDvrRecordingRequest request, IptvChannel channel, Event? evt)
     {
         var config = await _configService.GetConfigAsync();
         var policy = (config.DvrConflictPolicy ?? "Refuse").Trim();
@@ -3133,6 +3330,9 @@ public class DvrRecordingService
         // Manual schedules skip the event's own Scheduled rows, which they replace.
         var overlapping = await _db.DvrRecordings
             .Include(r => r.Channel).ThenInclude(c => c!.Source)
+            .Include(r => r.Event).ThenInclude(e => e!.HomeTeam)
+            .Include(r => r.Event).ThenInclude(e => e!.AwayTeam)
+            .Include(r => r.Event).ThenInclude(e => e!.League)
             .Where(r => r.Status == DvrRecordingStatus.Scheduled || r.Status == DvrRecordingStatus.Recording)
             .Where(r => r.ScheduledStart.AddMinutes(-r.PrePadding) < windowEnd
                      && r.ScheduledEnd.AddMinutes(r.PostPadding) > windowStart)
@@ -3172,16 +3372,17 @@ public class DvrRecordingService
 
         if (string.Equals(policy, "Preempt", StringComparison.OrdinalIgnoreCase))
         {
-            // Pick the lowest-priority overlapping victim. Currently
-            // priority is implicit (we don't have a priority column
-            // yet) so use Created-ascending: cancel the oldest
-            // Scheduled row that doesn't itself belong to a higher-
-            // value event. Recordings already in Status=Recording
-            // are off-limits.
+            // Cancel the lowest-ranked Scheduled row so a higher-ranked
+            // event keeps the slot. The insert saves the cancel, so a
+            // refused booking cancels nothing.
+            var requestPriority = EventPriority(evt);
             var victim = overlapping
                 .Where(r => r.Status == DvrRecordingStatus.Scheduled)
+                .Where(r => !request.EventId.HasValue || r.EventId != request.EventId.Value)
                 .Where(r => sourceConflict ? r.Channel?.SourceId == channel.SourceId : true)
-                .OrderBy(r => r.Created)
+                .Where(r => EventPriority(r.Event) <= requestPriority)
+                .OrderBy(r => EventPriority(r.Event))
+                .ThenBy(r => r.Created)
                 .FirstOrDefault();
 
             if (victim != null)
@@ -3192,13 +3393,31 @@ public class DvrRecordingService
                 victim.Status = DvrRecordingStatus.Cancelled;
                 victim.ErrorMessage = (victim.ErrorMessage ?? "") +
                     $"Preempted by a higher-priority schedule at {DateTime.UtcNow:o}.";
-                await _db.SaveChangesAsync();
+                if (victim.Event != null)
+                {
+                    victim.Event.PreemptedSearchPending = true;
+                }
                 return;
             }
             // Nothing to preempt - fall through to refuse.
             _logger.LogWarning(
                 "[DVR] Conflict-policy=Preempt: no eligible victim to cancel. {Reason}. Falling back to Refuse.",
                 reason);
+
+            // The automatic request lost to holders that all outrank it.
+            // Flag the event so the schedulers skip it meanwhile and the
+            // backlog pass searches it once it has aired. An event that
+            // already holds a Scheduled or Recording row is not lost.
+            if (request.IsAutomatic && evt != null &&
+                !await _db.DvrRecordings.AnyAsync(r => r.EventId == evt.Id &&
+                    (r.Status == DvrRecordingStatus.Scheduled || r.Status == DvrRecordingStatus.Recording)))
+            {
+                evt.PreemptedSearchPending = true;
+                await _db.SaveChangesAsync();
+                _logger.LogDebug(
+                    "[DVR] Conflict-policy=Preempt: flagged event {EventId} for a backlog search after the refusal. {Reason}",
+                    evt.Id, reason);
+            }
         }
 
         // Default: Refuse.
@@ -3206,6 +3425,16 @@ public class DvrRecordingService
             $"Cannot schedule recording: {reason}. " +
             $"Either cancel a conflicting recording, raise the cap, or change DvrConflictPolicy to Queue or Preempt.");
     }
+
+    /// <summary>
+    /// The event's recording priority rank (issue #504): the highest of
+    /// its home team, away team and league ranks. A missing one counts
+    /// as 0, so an event without ranks ties with every other event.
+    /// </summary>
+    internal static int EventPriority(Event? evt) =>
+        evt is null ? 0 : Math.Max(
+            evt.HomeTeam?.Priority ?? 0,
+            Math.Max(evt.AwayTeam?.Priority ?? 0, evt.League?.Priority ?? 0));
 }
 
 public enum DvrEndChangeOutcome

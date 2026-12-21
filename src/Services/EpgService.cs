@@ -1,7 +1,9 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Sportarr.Api.Data;
 using Sportarr.Api.Models;
 using Sportarr.Api.Services.Interfaces;
+using System.Collections.Concurrent;
 
 namespace Sportarr.Api.Services;
 
@@ -15,17 +17,20 @@ public class EpgService
     private readonly SportarrDbContext _db;
     private readonly XmltvParserService _xmltvParser;
     private readonly INotificationService _notificationService;
+    private readonly IServiceScopeFactory _scopeFactory;
 
     public EpgService(
         ILogger<EpgService> logger,
         SportarrDbContext db,
         XmltvParserService xmltvParser,
-        INotificationService notificationService)
+        INotificationService notificationService,
+        IServiceScopeFactory scopeFactory)
     {
         _logger = logger;
         _db = db;
         _xmltvParser = xmltvParser;
         _notificationService = notificationService;
+        _scopeFactory = scopeFactory;
     }
 
     // ============================================================================
@@ -155,10 +160,54 @@ public class EpgService
     // EPG Sync
     // ============================================================================
 
+    // One sync per source at a time. The queued re-sync for a newly wanted
+    // guide id can overlap a manual or scheduled sync, and two replace
+    // transactions on one source fight for the database write lock.
+    private static readonly ConcurrentDictionary<int, SemaphoreSlim> SyncGates = new();
+
+    // One re-sync queue per source. An id that joins while the source's
+    // sync runs waits for that worker's next pass, so a burst of mappings
+    // costs one guide download per pass instead of one per mapping.
+    private static readonly ConcurrentDictionary<int, GuideSyncQueue> QueuedGuideSyncs = new();
+
+    private sealed class GuideSyncQueue
+    {
+        // Guarded by the instance itself.
+        public readonly Queue<string> Pending = new();
+        public bool WorkerActive;
+    }
+
     /// <summary>
     /// Sync EPG data from a source
     /// </summary>
     public async Task<EpgSyncResult> SyncSourceAsync(int sourceId, CancellationToken cancellationToken = default)
+    {
+        var gate = SyncGates.GetOrAdd(sourceId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken);
+
+        // Guide ids the post-commit auto-map made wanted after the kept set
+        // was decided. Queued once the gate is free, or the re-sync would
+        // wait on the sync that is holding it.
+        var refetchGuideIds = new List<string>();
+        EpgSyncResult result;
+        try
+        {
+            result = await SyncSourceCoreAsync(sourceId, cancellationToken, refetchGuideIds);
+        }
+        finally
+        {
+            gate.Release();
+        }
+
+        if (refetchGuideIds.Count > 0)
+        {
+            await QueueSyncForGuideIdsAsync(refetchGuideIds, cancellationToken);
+        }
+
+        return result;
+    }
+
+    private async Task<EpgSyncResult> SyncSourceCoreAsync(int sourceId, CancellationToken cancellationToken, List<string> refetchGuideIds)
     {
         var source = await _db.EpgSources.FindAsync(sourceId);
         if (source == null)
@@ -214,6 +263,32 @@ public class EpgService
 
             var channelCount = 0;
             var programCount = 0;
+            var mappedCount = 0;
+
+            // The guide ids the playlist reads. Every reader of EpgPrograms
+            // joins on IptvChannel.TvgId, so a programme for any other id is
+            // never read, and a merged guide covering a whole provider costs
+            // the playlist's share of rows instead of the provider's file.
+            // Decided once, before the first programme batch is filtered.
+            HashSet<string>? keptIds = null;
+
+            async Task<HashSet<string>> EnsureKeptIdsAsync()
+            {
+                if (keptIds != null) return keptIds;
+
+                // Auto-map runs inside the transaction so the channel rows
+                // saved so far are visible on this connection, and a rollback
+                // undoes the mappings when the parse fails.
+                mappedCount += await AutoMapChannelsAsync(sourceId);
+                _db.ChangeTracker.Clear();
+
+                var ids = await _db.IptvChannels
+                    .Where(c => !string.IsNullOrEmpty(c.TvgId) && (c.IsEnabled || c.TvgIdIsManual))
+                    .Select(c => c.TvgId!)
+                    .ToListAsync(cancellationToken);
+                keptIds = ids.ToHashSet(StringComparer.Ordinal);
+                return keptIds;
+            }
 
             await using var spoolFile = new FileStream(
                 spool.FilePath!, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: false);
@@ -222,6 +297,15 @@ public class EpgService
                 spoolFile, sourceId, sourceUrl, spool.CharSet,
                 onChannels: async batch =>
                 {
+                    // Every guide channel row stays, even though #506 asked
+                    // to keep only the channels the playlist uses. Four
+                    // readers need the full list. The manual picker lists
+                    // these rows, so a user can map a channel to an id the
+                    // playlist never offers. The map endpoint refuses an id
+                    // that is not stored here. The auto-map matches channel
+                    // names against these rows. The re-sync lookup finds a
+                    // source through them. Only the programme table is
+                    // trimmed, to the ids the playlist reads.
                     _db.EpgChannels.AddRange(batch.Select(c => new EpgChannel
                     {
                         EpgSourceId = sourceId,
@@ -236,8 +320,11 @@ public class EpgService
                 },
                 onPrograms: async batch =>
                 {
-                    // Only future programs are kept, matching the delete above.
-                    var future = batch.Where(p => p.EndTime > now).ToList();
+                    var ids = await EnsureKeptIdsAsync();
+
+                    // Only future programmes on channels the playlist reads
+                    // are kept, matching the delete above.
+                    var future = batch.Where(p => p.EndTime > now && ids.Contains(p.ChannelId)).ToList();
                     programCount += future.Count;
                     if (future.Count == 0) return;
 
@@ -261,6 +348,14 @@ public class EpgService
                 };
             }
 
+            // A guide with channels but no programmes never reaches
+            // onPrograms; auto-map still runs before the commit, so its
+            // mappings land with the guide or roll back with it.
+            if (keptIds == null)
+            {
+                await EnsureKeptIdsAsync();
+            }
+
             // Stamp the source inside the same transaction, on a fresh read,
             // because the batching cleared the tracked copy.
             var syncedSource = await _db.EpgSources.FirstAsync(s => s.Id == sourceId, cancellationToken);
@@ -273,10 +368,26 @@ public class EpgService
 
             _logger.LogInformation("[EPG] Synced {ChannelCount} channels and {ProgramCount} programs for source {Id}",
                 channelCount, programCount, sourceId);
+            _logger.LogInformation("[EPG] Source {Id}: parsed {ParsedCount} programs, kept {KeptCount} for the playlist's channels",
+                sourceId, streamResult.ProgramCount, programCount);
 
-            // Auto-map IPTV channels to EPG channels
-            var mappedCount = await AutoMapChannelsAsync(sourceId);
+            // Auto-map IPTV channels to EPG channels. Runs again after the
+            // commit to catch the rare guide that lists a channel after its
+            // programmes.
+            var postCommitMappedIds = new HashSet<string>(StringComparer.Ordinal);
+            mappedCount += await AutoMapChannelsAsync(sourceId, postCommitMappedIds);
             _logger.LogInformation("[EPG] Auto-mapped {MappedCount} IPTV channels to EPG channels", mappedCount);
+
+            // An id mapped after the kept set was decided had its programmes
+            // dropped during the parse. Hand them to the caller, which queues
+            // the re-sync once the source's gate is free.
+            foreach (var guideId in postCommitMappedIds)
+            {
+                if (keptIds is null || !keptIds.Contains(guideId))
+                {
+                    refetchGuideIds.Add(guideId);
+                }
+            }
 
             var completedAt = DateTime.UtcNow;
             try
@@ -352,10 +463,126 @@ public class EpgService
     }
 
     /// <summary>
+    /// Re-sync, in the background, every active guide source whose saved
+    /// channel rows carry any of the given guide ids. A sync keeps only
+    /// the programmes of ids the playlist reads, so an id that became
+    /// wanted after the last sync - a manual map, a channel enabled, a
+    /// playlist refresh - would otherwise stay empty until the next
+    /// scheduled one, up to EpgRefreshHours away.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the re-syncs finish. When a worker is
+    /// already draining the source, it completes once the ids have joined
+    /// that worker's queue, and the running passes cover them. The lookup
+    /// and the syncs run on a scope of their own, so a request that queued
+    /// them can end while the guide is still downloading.
+    /// </returns>
+    public Task QueueSyncForGuideIdsAsync(IEnumerable<string> guideIds, CancellationToken cancellationToken = default)
+    {
+        var ids = guideIds
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        if (ids.Count == 0) return Task.CompletedTask;
+
+        // The caller's scope can end while the guide downloads, so every
+        // read and the syncs themselves run on a scope of their own.
+        return Task.Run(async () =>
+        {
+            var started = new List<(int SourceId, GuideSyncQueue Queue)>();
+            try
+            {
+                using var scope = _scopeFactory.CreateScope();
+                var epg = scope.ServiceProvider.GetRequiredService<EpgService>();
+
+                List<int> sourceIds;
+                try
+                {
+                    sourceIds = await epg.FindActiveSourcesWithChannelIdsAsync(ids, cancellationToken);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "[EPG] Could not look up guide sources for {IdCount} newly wanted id(s)", ids.Count);
+                    return;
+                }
+
+                foreach (var sourceId in sourceIds)
+                {
+                    var queue = QueuedGuideSyncs.GetOrAdd(sourceId, _ => new GuideSyncQueue());
+                    lock (queue)
+                    {
+                        foreach (var id in ids) queue.Pending.Enqueue(id);
+                        if (queue.WorkerActive) continue;
+                        queue.WorkerActive = true;
+                        started.Add((sourceId, queue));
+                    }
+                }
+                if (started.Count == 0) return;
+
+                _logger.LogInformation("[EPG] {IdCount} guide id(s) became wanted; queued sync of {SourceCount} source(s) listing them",
+                    ids.Count, started.Count);
+
+                foreach (var (sourceId, queue) in started)
+                {
+                    try
+                    {
+                        // The sync reads the wanted ids from the database,
+                        // so one pass covers every id that joined before
+                        // it. Ids that joined while it ran get the next
+                        // pass of this worker, instead of a second worker
+                        // downloading the same guide.
+                        while (true)
+                        {
+                            lock (queue)
+                            {
+                                if (queue.Pending.Count == 0)
+                                {
+                                    queue.WorkerActive = false;
+                                    break;
+                                }
+                                queue.Pending.Clear();
+                            }
+
+                            try
+                            {
+                                await epg.SyncSourceAsync(sourceId);
+                            }
+                            catch (Exception ex)
+                            {
+                                _logger.LogWarning(ex, "[EPG] Queued guide sync of source {Id} failed", sourceId);
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "[EPG] Queued guide sync of source {Id} stopped", sourceId);
+                        lock (queue) queue.WorkerActive = false;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "[EPG] Queued guide sync could not run");
+            }
+        });
+    }
+
+    private async Task<List<int>> FindActiveSourcesWithChannelIdsAsync(List<string> guideIds, CancellationToken cancellationToken)
+    {
+        return await _db.EpgSources
+            .Where(s => s.IsActive)
+            .Where(s => _db.EpgChannels.Any(c => c.EpgSourceId == s.Id && guideIds.Contains(c.ChannelId)))
+            .Select(s => s.Id)
+            .ToListAsync(cancellationToken);
+    }
+
+    /// <summary>
     /// Auto-map IPTV channels to EPG channels based on name similarity.
     /// Only maps channels that don't already have a TvgId set.
+    /// When <paramref name="newlyMappedGuideIds"/> is given, it collects the
+    /// guide ids the mappings just assigned, for the caller to re-sync.
     /// </summary>
-    public async Task<int> AutoMapChannelsAsync(int? epgSourceId = null)
+    public async Task<int> AutoMapChannelsAsync(int? epgSourceId = null, HashSet<string>? newlyMappedGuideIds = null)
     {
         // Get all EPG channels (optionally filtered by source)
         var epgChannelsQuery = _db.EpgChannels.AsQueryable();
@@ -406,6 +633,7 @@ public class EpgService
             if (!string.IsNullOrEmpty(normalizedIptvName) && epgByNormalizedName.TryGetValue(normalizedIptvName, out var matchedChannel))
             {
                 iptvChannel.TvgId = matchedChannel.ChannelId;
+                newlyMappedGuideIds?.Add(matchedChannel.ChannelId);
                 mappedCount++;
                 _logger.LogDebug("[EPG] Mapped '{IptvChannel}' -> '{EpgChannel}' (normalized: {Normalized})",
                     iptvChannel.Name, matchedChannel.DisplayName, normalizedIptvName);
@@ -417,6 +645,7 @@ public class EpgService
             if (epgByDisplayName.TryGetValue(lowerIptvName, out matchedChannel))
             {
                 iptvChannel.TvgId = matchedChannel.ChannelId;
+                newlyMappedGuideIds?.Add(matchedChannel.ChannelId);
                 mappedCount++;
                 _logger.LogDebug("[EPG] Mapped '{IptvChannel}' -> '{EpgChannel}' (exact name match)",
                     iptvChannel.Name, matchedChannel.DisplayName);
@@ -441,6 +670,7 @@ public class EpgService
             if (fuzzyCandidates.Count == 1)
             {
                 iptvChannel.TvgId = fuzzyCandidates[0].ChannelId;
+                newlyMappedGuideIds?.Add(fuzzyCandidates[0].ChannelId);
                 mappedCount++;
                 _logger.LogDebug("[EPG] Mapped '{IptvChannel}' -> '{EpgChannel}' (decoration-only fuzzy match)",
                     iptvChannel.Name, fuzzyCandidates[0].DisplayName);

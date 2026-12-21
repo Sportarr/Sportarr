@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text;
+using FluentAssertions;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
@@ -146,6 +147,54 @@ public class EpisodeNumberResolverTests
 
         Assert.Contains("S2026E55", preview);
         Assert.DoesNotContain("S2026E88", preview);
+    }
+
+    [Fact]
+    public async Task SeasonWithAHundredthEvent_UsesThreeDigits()
+    {
+        await using var fixture = await Fixture.CreateAsync(HttpStatusCode.ServiceUnavailable, "{}");
+        var season = new List<Event>();
+        for (var n = 1; n <= 100; n++)
+            season.Add(await fixture.AddEventAsync(n, $"ev-{n:0000000}", n,
+                new DateTime(2026, 3, 1, 0, 0, 0).AddDays(n - 1)));
+
+        var eighth = season[7];
+
+        (await fixture.Resolver.GetSeasonEpisodeDigitsAsync(eighth)).Should().Be(3);
+
+        await fixture.Resolver.ResolveAsync(eighth);
+
+        eighth.EpisodeDigits.Should().Be(3);
+    }
+
+    [Fact]
+    public async Task SeasonAtNinetyNineEvents_KeepsTwoDigits()
+    {
+        await using var fixture = await Fixture.CreateAsync(HttpStatusCode.ServiceUnavailable, "{}");
+        var season = new List<Event>();
+        for (var n = 1; n <= 99; n++)
+            season.Add(await fixture.AddEventAsync(n, $"ev-{n:0000000}", n,
+                new DateTime(2026, 3, 1, 0, 0, 0).AddDays(n - 1)));
+
+        (await fixture.Resolver.GetSeasonEpisodeDigitsAsync(season[98])).Should().Be(2);
+
+        // The 100th event is still unsaved; resolving it pushes the season
+        // past 99 and every episode of that season gains a digit.
+        var hundredth = new Event
+        {
+            LeagueId = 1,
+            Title = "ev-0000100",
+            Sport = "American Football",
+            ExternalId = "ev-0000100",
+            EventDate = new DateTime(2026, 6, 10, 0, 0, 0),
+            BroadcastDate = new DateTime(2026, 6, 10),
+            Season = "2026",
+            SeasonNumber = 2026
+        };
+
+        (await fixture.Resolver.ResolveAsync(hundredth)).Should().Be(100);
+        hundredth.EpisodeDigits.Should().Be(3);
+        (await fixture.Resolver.GetSeasonEpisodeDigitsAsync(hundredth)).Should().Be(3);
     }
 
     [Fact]

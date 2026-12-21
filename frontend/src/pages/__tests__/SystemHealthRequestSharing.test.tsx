@@ -40,7 +40,7 @@ beforeEach(() => {
     return { data: {} };
   });
   transport.get.mockReset().mockImplementation(async (path: string) => {
-    if (path === '/system/health') return { data: health };
+    if (path === '/system/health' || path === '/system/health?recheck=true') return { data: health };
     if (path === '/activity/counts') return { data: { queueCount: 0, pendingImportCount: 0 } };
     if (path === '/system/status') return { data: {
       appName: 'Sportarr', version: '4.1.9.1', buildTime: '2026-10-01T00:00:00Z',
@@ -119,6 +119,8 @@ it('updates the banner when a warning is restored on the Health page', async () 
 
   await waitFor(() => expect(screen.getAllByText('Sample indexer warning')).toHaveLength(2), { timeout: 3000 });
   expect(client.getQueryData<typeof health>(['system', 'health'])?.[0].dismissed).toBe(false);
+  // The page refetches the plain path after a Restore; only Refresh rechecks.
+  expect(transport.get.mock.calls.some(([path]) => path === '/system/health?recheck=true')).toBe(false);
 }, 10000);
 
 it('does not present a banner dismissal as the last completed health check', async () => {

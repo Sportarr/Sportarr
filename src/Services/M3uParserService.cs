@@ -470,7 +470,7 @@ public class M3uParserService
     /// Detect the quality/resolution of a channel from its name.
     /// Returns (qualityLabel, qualityScore) tuple.
     /// </summary>
-    private static (string? Label, int Score) DetectChannelQuality(string channelName)
+    internal static (string? Label, int Score) DetectChannelQuality(string channelName)
     {
         foreach (var (pattern, label, score) in QualityPatterns)
         {

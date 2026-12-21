@@ -687,7 +687,23 @@ var forwardedHeadersOptions = new ForwardedHeadersOptions
 };
 forwardedHeadersOptions.KnownIPNetworks.Clear();
 forwardedHeadersOptions.KnownProxies.Clear();
+// Keep the real TCP peer before the forwarded headers replace it.
+// The login limit and the proxy header trust use this address.
+app.UseConnectionPeerCapture();
 app.UseForwardedHeaders(forwardedHeadersOptions);
+
+// Stop content type guessing and keep full URLs out of the Referer
+// header on requests to other sites.
+app.Use((context, next) =>
+{
+    context.Response.OnStarting(() =>
+    {
+        context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+        context.Response.Headers["Referrer-Policy"] = "same-origin";
+        return Task.CompletedTask;
+    });
+    return next(context);
+});
 
 // URL Base support for reverse proxy setups (e.g., /sportarr).
 // Must be configured early in the pipeline, before routing.
@@ -747,6 +763,15 @@ app.MapHealthChecks("/health", new Microsoft.AspNetCore.Diagnostics.HealthChecks
     ResponseWriter = async (context, report) =>
     {
         context.Response.ContentType = "application/json";
+
+        // /health is public. The detail holds error text, drive names and
+        // free space, so only a caller with a key or session gets it.
+        if (!await IsAuthenticatedCallerAsync(context))
+        {
+            await context.Response.WriteAsJsonAsync(new { status = report.Status.ToString() });
+            return;
+        }
+
         var result = new
         {
             status = report.Status.ToString(),
@@ -989,6 +1014,7 @@ static async Task<bool> ShouldExposeApiKeyAsync(HttpContext context, SportarrDbC
 {
     var authMethod = "none";
     var authRequired = "disabledForLocalAddresses";
+    SecuritySettings? securitySettings = null;
     var appSettings = await db.AppSettings.FirstOrDefaultAsync();
     if (appSettings != null)
     {
@@ -997,7 +1023,7 @@ static async Task<bool> ShouldExposeApiKeyAsync(HttpContext context, SportarrDbC
             // Normalized like the auth middleware: config.xml carries
             // PascalCase and the startup sync stores lowercase, so the
             // comparisons below only work on lowercased values.
-            var securitySettings = JsonSerializer.Deserialize<SecuritySettings>(appSettings.SecuritySettings);
+            securitySettings = JsonSerializer.Deserialize<SecuritySettings>(appSettings.SecuritySettings);
             authMethod = (securitySettings?.AuthenticationMethod ?? "none").ToLowerInvariant();
             authRequired = (securitySettings?.AuthenticationRequired ?? "disabledForLocalAddresses").ToLowerInvariant();
         }
@@ -1023,19 +1049,19 @@ static async Task<bool> ShouldExposeApiKeyAsync(HttpContext context, SportarrDbC
     // Authelia, Authentik, ...). A browser behind the proxy has no forms session
     // and no key to send, so without this branch the UI can never obtain the key
     // and every write action fails. Mirror the middleware's trust decision: the
-    // proxy's auth headers mean the request was already authenticated upstream,
+    // proxy's auth headers mean the request was already authenticated upstream
+    // (GetExternalAuthUser reads them only from a trusted proxy peer),
     // and a direct connection without them keeps the middleware's local-address
-    // allowance. /initialize.json is a public path, so this gate — not the
-    // middleware — is what stands between an anonymous caller and the key.
+    // allowance only while Trusted proxies is empty. /initialize.json is a public path, so this gate, not the
+    // middleware, is what stands between an anonymous caller and the key.
     if (authMethod == "external")
     {
-        if (!string.IsNullOrEmpty(Sportarr.Api.Middleware.DynamicAuthenticationMiddleware.GetExternalAuthUser(context)))
+        if (!string.IsNullOrEmpty(Sportarr.Api.Middleware.DynamicAuthenticationMiddleware.GetExternalAuthUser(context, securitySettings)))
         {
             return true;
         }
 
-        return authRequired == "disabledforlocaladdresses" &&
-               Sportarr.Api.Middleware.DynamicAuthenticationMiddleware.IsLocalAddress(context);
+        return Sportarr.Api.Middleware.DynamicAuthenticationMiddleware.ExternalLocalExemptionApplies(context, securitySettings, authRequired);
     }
 
     var formsResult = await context.AuthenticateAsync("Forms");
@@ -1049,10 +1075,15 @@ static async Task<bool> ShouldExposeApiKeyAsync(HttpContext context, SportarrDbC
     // was never consulted here, so installs using Basic served the UI but
     // withheld the API key from it - every page rendered and every API call
     // the frontend made then failed ("API key not found in initialize data").
-    var basicResult = await context.AuthenticateAsync("Basic");
-    if (basicResult.Succeeded)
+    // Only in Basic mode, and with the same failure limit as the middleware.
+    // This path is public, so it must not become an unlimited password check.
+    if (authMethod == "basic")
     {
-        return true;
+        var (basicOutcome, _) = await Sportarr.Api.Middleware.DynamicAuthenticationMiddleware.TryBasicAsync(context);
+        if (basicOutcome == Sportarr.Api.Middleware.DynamicAuthenticationMiddleware.BasicOutcome.Succeeded)
+        {
+            return true;
+        }
     }
 
     // The app's forms login stores a DB-backed session id in the
@@ -1074,6 +1105,30 @@ static async Task<bool> ShouldExposeApiKeyAsync(HttpContext context, SportarrDbC
     }
 
     return false;
+}
+
+// True when the request carries a valid API key or a valid session cookie.
+static async Task<bool> IsAuthenticatedCallerAsync(HttpContext context)
+{
+    var apiResult = await context.AuthenticateAsync("API");
+    if (apiResult.Succeeded)
+    {
+        return true;
+    }
+
+    var sessionCookie = context.Request.Cookies["SportarrAuth"];
+    if (string.IsNullOrEmpty(sessionCookie))
+    {
+        return false;
+    }
+
+    var sessionService = context.RequestServices.GetRequiredService<Sportarr.Api.Services.SessionService>();
+    var sessionIp = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+    var sessionUserAgent = context.Request.Headers["User-Agent"].ToString();
+    var (sessionValid, _) = await sessionService.ValidateSessionAsync(
+        sessionCookie, sessionIp, sessionUserAgent,
+        strictIpCheck: true, strictUserAgentCheck: true);
+    return sessionValid;
 }
 
 static string NormalizePathForUrlBase(string path, string configuredUrlBase)

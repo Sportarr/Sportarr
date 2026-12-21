@@ -15,7 +15,10 @@ namespace Sportarr.Api.Services;
 ///
 /// Honors the previously dead League.SearchForMissingEvents and
 /// League.SearchForCutoffUnmetEvents flags. A league must opt in (either flag
-/// true) for its events to participate in the backlog pass.
+/// true) for its events to participate in the backlog pass. An event flagged
+/// as preempted (Event.PreemptedSearchPending) participates even when its
+/// league has not opted in, so an event that lost a stream slot still gets
+/// searched once it has aired.
 /// </summary>
 public class BacklogSearchService : BackgroundService, IManualPassService
 {
@@ -120,17 +123,18 @@ public class BacklogSearchService : BackgroundService, IManualPassService
             .Distinct()
             .ToListAsync(cancellationToken);
 
-        // Pull candidates: monitored events on monitored, opted-in leagues that
-        // have already aired (past grace) and don't yet have a file. Cutoff
-        // upgrade candidates with files are gathered separately below.
-        // Both queries load only the columns the per-league acquisition
-        // windows need: identity, title, air date, and the league's four
-        // policy fields. The full event and league entities are not needed.
+        // Pull candidates: monitored events on monitored leagues that opted
+        // in or were flagged preempted, that have already aired (past grace)
+        // and don't yet have a file. Cutoff upgrade candidates with files are
+        // gathered separately below. Both queries load only the columns the
+        // per-league acquisition windows need: identity, title, air date, and
+        // the league's four policy fields. The full event and league entities
+        // are not needed.
         var missingQuery = db.Events
             .Where(e => e.Monitored
                 && e.League != null
                 && e.League.Monitored
-                && e.League.SearchForMissingEvents
+                && (e.League.SearchForMissingEvents || e.PreemptedSearchPending)
                 && !e.HasFile
                 // Postponed / cancelled events are not "missing" — they won't
                 // happen on their scheduled date and never appear in releases,
@@ -151,12 +155,28 @@ public class BacklogSearchService : BackgroundService, IManualPassService
                 e.Id,
                 e.Title,
                 e.EventDate,
+                e.PreemptedSearchPending,
                 e.League!.AutomaticMissingEnabled,
                 e.League!.AutomaticMissingMaxAgeDays,
                 e.League!.AutomaticUpgradeEnabled,
                 e.League!.AutomaticUpgradeMaxAgeDays,
             })
             .ToListAsync(cancellationToken);
+
+        // Every flagged candidate clears its flag here, searched or refused.
+        // The league window only tightens with age, so a refused event would
+        // keep the badge promising a search that will not run. Releases
+        // posted after a search arrive through RSS sync.
+        var preemptedCandidateIds = missingCandidates
+            .Where(c => c.PreemptedSearchPending)
+            .Select(c => c.Id)
+            .ToList();
+        if (preemptedCandidateIds.Count > 0)
+        {
+            await db.Events
+                .Where(e => preemptedCandidateIds.Contains(e.Id))
+                .ExecuteUpdateAsync(s => s.SetProperty(e => e.PreemptedSearchPending, false), cancellationToken);
+        }
 
         // The league windows filter the candidates here, mirroring the cutoff
         // path below, so a refused event never reaches an indexer query.

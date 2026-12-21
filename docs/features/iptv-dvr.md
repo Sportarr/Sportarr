@@ -10,6 +10,7 @@ Sportarr includes experimental support for recording live sports events directly
 - **IPTV source management** - add M3U playlists or Xtream Codes providers
 - **Channel-to-league mapping** - map IPTV channels to leagues for automatic recording
 - **Automatic DVR scheduling** - when you monitor an event, Sportarr can automatically schedule a recording if the league has a mapped channel (or a channel resolvable through EPG and broadcaster matching)
+- **Unrecorded event warning** - a monitored event that starts within **Unrecorded Warning (hours)** of now, default 6, with no recording scheduled raises a health warning, and with **On Event Unrecorded** set on a connection, a notification. See [Notifications](notifications.md#event-unrecorded)
 - **FFmpeg recording** - records streams in transport stream format
 - **Auto-import** - completed recordings are imported into your event library
 - **TV Guide** - EPG-style grid showing channels and programming with recordings highlighted
@@ -279,11 +280,15 @@ The TV Guide provides an EPG-style grid of your IPTV channels and their programm
 
 Access it from **IPTV > Guide** in the navigation.
 
-EPG downloads are limited to 256 MB by default. Change **EPG download limit
+EPG downloads are limited to 512 MB by default. Change **EPG download limit
 (MB)** under **IPTV > Options > Advanced > Refresh schedule and limits** when a
 provider supplies a larger XMLTV file. The allowed range is 1 through 512 MB.
 A separate 512 MB limit still applies after decompression to protect Sportarr
 from damaged or unexpectedly large compressed guides.
+
+A sync stores every channel row from the guide file, so the manual mapping
+picker can search all of them. Only programmes are trimmed: a sync keeps the
+programmes of the guide ids your enabled or manually mapped channels read.
 
 ## Filtered M3U/EPG export
 

@@ -383,6 +383,34 @@ public sealed class FileRenamePathSynchronizationTests : IDisposable
         (await rig.Db.EventFiles.SingleAsync()).Exists.Should().BeFalse();
     }
 
+    [Fact]
+    public async Task SeasonPastNinetyNineRepadsExistingFile()
+    {
+        // Issue #509: the season reaches E100, so the sync's numbering-only
+        // pass repads the existing E08 file to E008.
+        await using var rig = CreateRig();
+        var oldPath = WriteFile("Formula 1 - S2026E08 - Australian Grand Prix Practice 2.mkv");
+        var expectedPath = Path.Combine(_tempDir, "Formula 1 - S2026E008 - Australian Grand Prix Practice 2.mkv");
+        var league = NewLeague(1);
+        league.Name = "Formula 1";
+        league.Sport = "Motorsport";
+        var hundredth = NewEvent(1, league, 100, null);
+        hundredth.Title = "Mexico City Grand Prix - Qualifying";
+        hundredth.Sport = "Motorsport";
+        var eighth = NewEvent(2, league, 8, oldPath);
+        eighth.Title = "Australian Grand Prix Practice 2";
+        eighth.Sport = "Motorsport";
+        eighth.Files.Add(NewFile(1, eighth, oldPath));
+        rig.Db.AddRange(league, hundredth, eighth, NewSettings());
+        await rig.Db.SaveChangesAsync();
+
+        var renamed = await rig.Service.RenameAllFilesInSeasonAsync(league.Id, "2026", numberingOnly: true);
+
+        renamed.Should().Be(1);
+        File.Exists(expectedPath).Should().BeTrue();
+        File.Exists(oldPath).Should().BeFalse();
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -494,6 +522,12 @@ public sealed class FileRenamePathSynchronizationTests : IDisposable
         var provider = services.BuildServiceProvider();
         var httpClient = new HttpClient(new UnavailableMetadataHandler());
         var configService = provider.GetRequiredService<ConfigService>();
+        var apiClient = new SportarrApiClient(
+            httpClient,
+            Mock.Of<ILogger<SportarrApiClient>>(),
+            configuration,
+            configService,
+            new MemoryCache(new MemoryCacheOptions()));
         var notificationService = new NotificationService(
             provider,
             Mock.Of<ILogger<NotificationService>>(),
@@ -503,19 +537,15 @@ public sealed class FileRenamePathSynchronizationTests : IDisposable
         var service = new FileRenameService(
             db,
             new FileNamingService(Mock.Of<ILogger<FileNamingService>>()),
-            new SportarrApiClient(
-                httpClient,
-                Mock.Of<ILogger<SportarrApiClient>>(),
-                configuration,
-                configService,
-                new MemoryCache(new MemoryCacheOptions())),
+            apiClient,
             Mock.Of<ILogger<FileRenameService>>(),
             new DiskSpaceService(Mock.Of<ILogger<DiskSpaceService>>()),
             new CustomFormatService(parser),
             notificationService,
             new MetadataWriterService(db, Mock.Of<IHttpClientFactory>(),
                 Mock.Of<ILogger<MetadataWriterService>>()),
-            configService);
+            configService,
+            new EpisodeNumberResolver(db, apiClient, Mock.Of<ILogger<EpisodeNumberResolver>>()));
         return new TestRig(db, provider, httpClient, service);
     }
 

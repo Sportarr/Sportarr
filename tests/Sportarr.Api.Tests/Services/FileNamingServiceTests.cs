@@ -720,4 +720,65 @@ public class FileNamingServiceTests
 
         result.Should().Be("UFC 300 - 1080p.mkv");
     }
+
+    // Issue #509: a season whose highest episode reaches 100 names every
+    // episode with three digits, so file names sort in episode order.
+    [Fact]
+    public void BuildFileName_ThreeDigitSeason_PadsEveryEpisode()
+    {
+        var format = "{Series} - {Season}{Episode} - {Event Title}";
+
+        _service.BuildFileName(format, new FileNamingTokens
+        {
+            Series = "Formula 1",
+            Season = "2026",
+            Episode = "8",
+            EventTitle = "Australian Grand Prix Practice 2",
+            EpisodeDigits = 3
+        }, ".mkv").Should().Be("Formula 1 - S2026E008 - Australian Grand Prix Practice 2.mkv");
+
+        _service.BuildFileName(format, new FileNamingTokens
+        {
+            Series = "Formula 1",
+            Season = "2026",
+            Episode = "100",
+            EventTitle = "Mexico City Grand Prix - Qualifying",
+            EpisodeDigits = 3
+        }, ".mkv").Should().Be("Formula 1 - S2026E100 - Mexico City Grand Prix - Qualifying.mkv");
+
+        _service.BuildFileName(format, new FileNamingTokens
+        {
+            Series = "Formula 1",
+            Season = "2026",
+            Episode = "8",
+            EventTitle = "Australian Grand Prix Practice 2"
+        }, ".mkv").Should().Be("Formula 1 - S2026E08 - Australian Grand Prix Practice 2.mkv");
+    }
+
+    [Fact]
+    public void BuildFolderPath_ThreeDigitSeason_PadsFolderEpisode()
+    {
+        var evt = new Event
+        {
+            Title = "Australian Grand Prix Practice 2",
+            Sport = "Motorsport",
+            EventDate = new DateTime(2026, 3, 8, 9, 0, 0, DateTimeKind.Utc),
+            BroadcastDate = new DateTime(2026, 3, 8),
+            Season = "2026",
+            EpisodeNumber = 8,
+            EpisodeDigits = 3,
+            League = new League { Name = "Formula 1", Sport = "Motorsport" }
+        };
+
+        var path = _service.BuildFolderPath(FolderSettings(), evt);
+
+        path.Should().EndWith("Australian Grand Prix Practice 2 (2026-03-08) E008");
+    }
+
+    [Fact]
+    public void SeasonEpisodeTag_ThreeDigits()
+    {
+        FileNamingService.SeasonEpisodeTag("2026", "8", 3).Should().Be("S2026E008");
+        FileNamingService.SeasonEpisodeTag("2026", "8").Should().Be("S2026E08");
+    }
 }

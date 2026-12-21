@@ -131,6 +131,13 @@ public class SecuritySettings
     public string ApiKey { get; set; } = "";
     public string CertificateValidation { get; set; } = "enabled";
 
+    // IPs or CIDR ranges of the reverse proxy for External authentication.
+    // A save without this field keeps the stored list.
+    public string? TrustedProxies { get; set; }
+
+    // Read only. A save ignores it. See Config.ExternalAuthLegacyProxyTrust.
+    public bool LegacyProxyTrust { get; set; }
+
     // Stored credentials (hashed)
     public string Username { get; set; } = "";
     public string Password { get; set; } = ""; // Plaintext when setting, cleared after hashing
@@ -528,6 +535,7 @@ public class FileNamingTokens
     public string Series { get; set; } = string.Empty;  // League name
     public string Season { get; set; } = string.Empty;  // Season year (2024)
     public string Episode { get; set; } = string.Empty; // Episode number (01, 02, etc.)
+    public int EpisodeDigits { get; set; } = 2;         // Digit width for {Episode}; three once a season passes 99 events
     public string Part { get; set; } = string.Empty;    // Multi-part suffix (pt1, pt2, pt3) for fight card segments
     public string PartName { get; set; } = string.Empty; // Human part label suffix (" - Prelims", " - Main Card"); empty for single-part files. Separator embedded, same convention as Part.
     public string CustomFormats { get; set; } = string.Empty; // Space-joined names of matched formats flagged IncludeCustomFormatWhenRenaming

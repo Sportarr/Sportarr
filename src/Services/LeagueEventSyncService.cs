@@ -765,22 +765,19 @@ public class LeagueEventSyncService
             bool MatchesTeamFilter(Event e) =>
                 (e.HomeTeamExternalId != null && monitoredTeamIds.Contains(e.HomeTeamExternalId)) ||
                 (e.AwayTeamExternalId != null && monitoredTeamIds.Contains(e.AwayTeamExternalId));
-            bool IsDisabledSpecial(Event e)
-            {
-                var current = SpecialEventClassifier.ResolveSourceEvent(e, fullSeasonById);
-                return SpecialEventClassifier.IsDisabledSpecial(league, current, cupStageSizes);
-            }
+            // A category set to Off does not remove events. The sync keeps
+            // them and does not monitor them, so only the team filter
+            // decides which events the league holds.
             bool IsIncluded(Event e)
             {
-                if (IsDisabledSpecial(e)) return false;
                 if (monitoredTeamIds.Count == 0) return true;
                 var current = SpecialEventClassifier.ResolveSourceEvent(e, fullSeasonById);
                 return SpecialEventClassifier.IsIncludedByTeamSelection(league, current.Round,
                     current.Title, MatchesTeamFilter(e), cupStageSizes, current.HasLaterSeasonFinal);
             }
-            if (monitoredTeamIds.Any() || fullSeasonEvents.Any(IsDisabledSpecial))
+            if (monitoredTeamIds.Any())
             {
-                events = events.Where(e => !IsDisabledSpecial(e) && (IsIncluded(e) || league.KeepAllEvents)).ToList();
+                events = events.Where(e => IsIncluded(e) || league.KeepAllEvents).ToList();
                 result.FilteredOutCount += originalEventCount - events.Count;
 
                 _logger.LogInformation("[League Event Sync] Season {Season}: Filtered {Original} events to {Filtered} based on monitored teams{SpecialNote}",
@@ -1287,12 +1284,12 @@ public class LeagueEventSyncService
             // and get picked up here on the next sync). Rows holding files
             // are kept but unmonitored, so they stop upgrade-grabbing and
             // the user decides what to do with the media.
-            if (monitoredTeamIds.Any() || fullSeasonEvents.Any(IsDisabledSpecial))
+            if (monitoredTeamIds.Any() && !league.KeepAllEvents)
             {
                 var orphanedIds = orphanedEvents.Select(e => e.Id).ToHashSet();
                 var outOfFilter = allLocalSeasonEvents
                     .Where(e => !orphanedIds.Contains(e.Id))
-                    .Where(e => !IsIncluded(e) && (!league.KeepAllEvents || IsDisabledSpecial(e)))
+                    .Where(e => !IsIncluded(e))
                     .ToList();
 
                 // SAFETY GUARD: a broken team-id mapping (the pre-short-id
@@ -1305,11 +1302,7 @@ public class LeagueEventSyncService
                 {
                     _logger.LogWarning("[League Event Sync] Season {Season}: every local event fails the monitored-team filter ({Count} candidates). This looks like a team id mismatch, not a real selection - skipping out-of-filter cleanup.",
                         season, outOfFilter.Count);
-                    outOfFilter = outOfFilter.Where(e =>
-                        SpecialEventClassifier.Classify(e.Round, e.Title, cupStageSizes,
-                            e.HasLaterSeasonFinal) != SpecialEventClassifier.SpecialTier.None &&
-                        SpecialEventClassifier.TeamMode(league, SpecialEventClassifier.Classify(e.Round,
-                            e.Title, cupStageSizes, e.HasLaterSeasonFinal)) == SpecialEventTeamMode.Off).ToList();
+                    outOfFilter.Clear();
                 }
 
                 if (outOfFilter.Any())
@@ -2771,6 +2764,8 @@ public class LeagueEventSyncService
                 needsUpdate = true;
             }
 
+            var wasOffCategory = SpecialEventClassifier.IsDisabledSpecial(league, existingEvent, cupStageSizes);
+
             // Event Title (triggers file rename if changed)
             if (existingEvent.Title != apiEvent.Title)
             {
@@ -2812,6 +2807,19 @@ public class LeagueEventSyncService
             {
                 existingEvent.Round = apiEvent.Round;
                 needsUpdate = true;
+            }
+
+            // An event that moves into a category set to Off stops being
+            // monitored. Routine syncs leave the monitored state alone, so a
+            // choice the user made stays. A game that leaves an Off category
+            // keeps its state.
+            if (!wasOffCategory && existingEvent.Monitored && !existingEvent.ManuallyMonitored &&
+                SpecialEventClassifier.IsDisabledSpecial(league, existingEvent, cupStageSizes))
+            {
+                existingEvent.Monitored = false;
+                needsUpdate = true;
+                _logger.LogInformation("[League Event Sync] {Title} is now unmonitored, because its category is set to Off for the league",
+                    apiEvent.Title);
             }
 
             // Status (Scheduled, Live, Completed, etc.)

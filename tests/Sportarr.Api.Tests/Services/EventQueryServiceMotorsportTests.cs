@@ -171,4 +171,22 @@ public class EventQueryServiceMotorsportTests
         queries.Should().OnlyContain(q => !string.IsNullOrWhiteSpace(q));
         queries.Should().NotContain(q => q.EndsWith("2026 "));
     }
+
+    [Fact]
+    public void BuildEventQueries_GrandPrixTitleUnderGenericLeague_StillMotorsport()
+    {
+        // The title-only Grand Prix check runs after wrestling now, but it
+        // must still catch a race whose sport and league names say nothing.
+        var evt = new Event
+        {
+            Title = "Qatar Grand Prix",
+            Sport = "Sports",
+            EventDate = new DateTime(2026, 11, 29, 0, 0, 0, DateTimeKind.Utc),
+            League = new League { Name = "Winter Series", Sport = "Sports" },
+        };
+
+        var queries = CreateService().BuildEventQueries(evt);
+
+        queries.Should().Contain("WinterSeries 2026 Qatar");
+    }
 }

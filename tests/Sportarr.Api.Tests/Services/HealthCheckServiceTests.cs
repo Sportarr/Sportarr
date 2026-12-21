@@ -114,6 +114,37 @@ public class HealthCheckServiceTests : IDisposable
             new BackupService(db, Mock.Of<ILogger<BackupService>>(), configuration, configService));
     }
 
+    [Theory]
+    [InlineData(true, "devices on your network can open Sportarr without signing in")]
+    [InlineData(false, "ignores all sign-in headers")]
+    public async Task PerformAllChecksAsync_ExternalWithoutTrustedProxies_WarnsToSetThem(bool legacy, string expected)
+    {
+        await File.WriteAllTextAsync(Path.Combine(_tempDataPath, "config.xml"),
+            $"<Config><SettingsUpgradeLevel>999</SettingsUpgradeLevel><AuthenticationMethod>external</AuthenticationMethod><ExternalAuthLegacyProxyTrust>{legacy.ToString().ToLowerInvariant()}</ExternalAuthLegacyProxyTrust></Config>");
+        using var db = CreateDb();
+
+        var results = await CreateService(db).PerformAllChecksAsync();
+
+        results.Should().ContainSingle(r => r.Type == HealthCheckType.TrustedProxiesMissing
+            && r.Level == HealthCheckLevel.Warning
+            && r.Details.Contains(expected)
+            && r.Details.Contains("Trusted proxies"));
+    }
+
+    [Theory]
+    [InlineData("external", "172.18.0.2")]
+    [InlineData("forms", "")]
+    public async Task PerformAllChecksAsync_TrustedProxiesSetOrNotExternal_NoWarning(string method, string proxies)
+    {
+        await File.WriteAllTextAsync(Path.Combine(_tempDataPath, "config.xml"),
+            $"<Config><SettingsUpgradeLevel>999</SettingsUpgradeLevel><AuthenticationMethod>{method}</AuthenticationMethod><TrustedProxies>{proxies}</TrustedProxies></Config>");
+        using var db = CreateDb();
+
+        var results = await CreateService(db).PerformAllChecksAsync();
+
+        results.Should().NotContain(r => r.Type == HealthCheckType.TrustedProxiesMissing);
+    }
+
     [Fact]
     public async Task PerformAllChecksAsync_EnabledNotificationWithFailedLastSend_SurfacesNotificationTestFailed()
     {
@@ -353,5 +384,324 @@ public class HealthCheckServiceTests : IDisposable
         await Task.Delay(100);
 
         writes.Should().BeEmpty("recurring health checks must not wake an idle media disk");
+    }
+
+    // Issue #497. A file put back on disk raises no event this service sees,
+    // so the warning used to wait for the disk scan. A pass with the
+    // recheck flag checks every stamped path, and a Refresh clears the
+    // notice.
+    [Fact]
+    public async Task PerformAllChecksAsync_AFileRestoredToDisk_ClearsTheMissingFilesWarning()
+    {
+        using var db = CreateDb();
+        var returned = Path.Combine(_tempDataPath, "returned.mkv");
+        await File.WriteAllTextAsync(returned, "video");
+
+        var evt = new Event
+        {
+            Title = "Hull City vs Everton",
+            Sport = "Soccer",
+            HasFile = true,
+            FilePath = returned,
+            EventDate = DateTime.UtcNow.AddDays(-2),
+        };
+        db.Events.Add(evt);
+        await db.SaveChangesAsync();
+        db.EventFiles.Add(new EventFile
+        {
+            EventId = evt.Id,
+            FilePath = returned,
+            Exists = false,
+            MissingSince = DateTime.UtcNow.AddDays(-2),
+        });
+        await db.SaveChangesAsync();
+
+        var results = await CreateService(db).PerformAllChecksAsync(recheckMissingFiles: true);
+
+        results.Should().NotContain(r => r.Message.Contains("no longer on disk"),
+            "the file is back, so the pass clears the stamp");
+        var row = await db.EventFiles.AsNoTracking().SingleAsync();
+        row.Exists.Should().BeTrue();
+        row.MissingSince.Should().BeNull();
+        row.LastVerified.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task PerformAllChecksAsync_AFileInTheRecycleBin_StillCountsAsMissing()
+    {
+        using var db = CreateDb();
+        var recycleBin = Path.Combine(_tempDataPath, "recyclebin");
+        Directory.CreateDirectory(recycleBin);
+        var recycled = Path.Combine(recycleBin, "returned.mkv");
+        await File.WriteAllTextAsync(recycled, "video");
+        var restored = Path.Combine(_tempDataPath, "restored.mkv");
+        await File.WriteAllTextAsync(restored, "video");
+        await File.WriteAllTextAsync(Path.Combine(_tempDataPath, "config.xml"),
+            $"<Config><SettingsUpgradeLevel>999</SettingsUpgradeLevel><RecycleBin>{recycleBin}</RecycleBin></Config>");
+
+        var evt = new Event
+        {
+            Title = "Hull City vs Everton",
+            Sport = "Soccer",
+            HasFile = true,
+            FilePath = recycled,
+            EventDate = DateTime.UtcNow.AddDays(-2),
+        };
+        db.Events.Add(evt);
+        await db.SaveChangesAsync();
+        db.EventFiles.Add(new EventFile
+        {
+            EventId = evt.Id,
+            FilePath = recycled,
+            Exists = false,
+            MissingSince = DateTime.UtcNow.AddDays(-2),
+        });
+        db.EventFiles.Add(new EventFile
+        {
+            EventId = evt.Id,
+            FilePath = restored,
+            Exists = false,
+            MissingSince = DateTime.UtcNow.AddDays(-2),
+        });
+        await db.SaveChangesAsync();
+
+        var results = await CreateService(db).PerformAllChecksAsync(recheckMissingFiles: true);
+
+        var warning = results.Should()
+            .ContainSingle(r => r.Message.Contains("no longer on disk")).Subject;
+        warning.Message.Should().Be("1 imported file(s) are no longer on disk",
+            "the file back outside the bin leaves the count, the bin copy stays in it");
+        var rows = await db.EventFiles.AsNoTracking().ToListAsync();
+        var binRow = rows.Should().ContainSingle(r => r.FilePath == recycled).Subject;
+        binRow.Exists.Should().BeFalse("the recycle bin holds a moved copy, not the file");
+        binRow.MissingSince.Should().NotBeNull();
+        var returnedRow = rows.Should().ContainSingle(r => r.FilePath == restored).Subject;
+        returnedRow.Exists.Should().BeTrue("the file is back outside the bin");
+        returnedRow.MissingSince.Should().BeNull();
+        returnedRow.LastVerified.Should().NotBeNull();
+    }
+
+    // The banner polls the plain pass every 60 s per tab. Checking the disk
+    // on every poll would wake idle media disks, so the plain pass counts
+    // stamped rows only and leaves the reset to the Refresh recheck.
+    [Fact]
+    public async Task PerformAllChecksAsync_WithoutRecheck_DoesNotTouchTheDisk()
+    {
+        using var db = CreateDb();
+        var restored = Path.Combine(_tempDataPath, "restored.mkv");
+        await File.WriteAllTextAsync(restored, "video");
+
+        var evt = new Event
+        {
+            Title = "Hull City vs Everton",
+            Sport = "Soccer",
+            HasFile = true,
+            FilePath = restored,
+            EventDate = DateTime.UtcNow.AddDays(-2),
+        };
+        db.Events.Add(evt);
+        await db.SaveChangesAsync();
+        db.EventFiles.Add(new EventFile
+        {
+            EventId = evt.Id,
+            FilePath = restored,
+            Exists = false,
+            MissingSince = DateTime.UtcNow.AddDays(-2),
+        });
+        await db.SaveChangesAsync();
+
+        var results = await CreateService(db).PerformAllChecksAsync();
+
+        var warning = results.Should()
+            .ContainSingle(r => r.Message.Contains("no longer on disk")).Subject;
+        warning.Message.Should().Be("1 imported file(s) are no longer on disk",
+            "the ordinary poll counts the stamp, it does not look for the file");
+        var row = await db.EventFiles.AsNoTracking().SingleAsync();
+        row.Exists.Should().BeFalse("only a Refresh recheck may clear the stamp");
+        row.MissingSince.Should().NotBeNull();
+    }
+
+    // Issue #507. A monitored event about to start with no recording
+    // scheduled was silent until the file failed to appear. The health
+    // pass now warns about it.
+    [Fact]
+    public async Task PerformAllChecksAsync_ImminentUnrecordedEvent_Warns()
+    {
+        using var db = CreateDb();
+        db.IptvSources.Add(new IptvSource
+        {
+            Id = 1,
+            Name = "Provider",
+            Url = "http://m3u.test/playlist.m3u",
+            IsActive = true,
+        });
+        db.Leagues.Add(new League { Id = 5, Name = "English Premier League", Sport = "Soccer" });
+        db.Events.Add(new Event
+        {
+            Title = "Everton vs Liverpool",
+            Sport = "Soccer",
+            LeagueId = 5,
+            EventDate = DateTime.UtcNow.AddHours(2),
+        });
+        db.Events.Add(new Event
+        {
+            Title = "Arsenal vs Chelsea",
+            Sport = "Soccer",
+            LeagueId = 5,
+            EventDate = DateTime.UtcNow.AddHours(4),
+        });
+        await db.SaveChangesAsync();
+
+        var results = await CreateService(db).PerformAllChecksAsync();
+
+        var warning = results.Should().ContainSingle(r => r.Type == HealthCheckType.EventUnrecorded).Subject;
+        warning.Level.Should().Be(HealthCheckLevel.Warning);
+        // The monitor keys on Type and Message, so the Message must not
+        // carry the count, or every change in it would re-alert.
+        warning.Message.Should().Be("Monitored events are starting with no recording scheduled");
+        warning.Details.Should().Contain("2 event(s) starting within 6 hour(s)");
+        warning.Details.Should().Contain("Everton vs Liverpool");
+        warning.Details.Should().Contain("Arsenal vs Chelsea");
+        warning.Details.Should().Contain("No channel found");
+    }
+
+    // A hand-edited config.xml can hold a warning window outside the 1-72
+    // the settings page saves. The health check clamps it, so the number
+    // it shows is the window the scan used.
+    [Fact]
+    public async Task PerformAllChecksAsync_HandEditedWarningHours_ClampsTheShownWindow()
+    {
+        await File.WriteAllTextAsync(Path.Combine(_tempDataPath, "config.xml"),
+            "<Config><DvrUnrecordedWarningHours>0</DvrUnrecordedWarningHours></Config>");
+        using var db = CreateDb();
+        db.IptvSources.Add(new IptvSource
+        {
+            Id = 1,
+            Name = "Provider",
+            Url = "http://m3u.test/playlist.m3u",
+            IsActive = true,
+        });
+        db.Leagues.Add(new League { Id = 5, Name = "English Premier League", Sport = "Soccer" });
+        db.Events.Add(new Event
+        {
+            Title = "Everton vs Liverpool",
+            Sport = "Soccer",
+            LeagueId = 5,
+            EventDate = DateTime.UtcNow.AddMinutes(30),
+        });
+        await db.SaveChangesAsync();
+
+        var results = await CreateService(db).PerformAllChecksAsync();
+
+        var warning = results.Should().ContainSingle(r => r.Type == HealthCheckType.EventUnrecorded).Subject;
+        warning.Details.Should().Contain("1 event(s) starting within 1 hour(s)");
+        warning.Details.Should().Contain("Everton vs Liverpool");
+    }
+
+    [Fact]
+    public async Task PerformAllChecksAsync_AFileGoneFromDisk_WarnsUnderItsOwnType()
+    {
+        using var db = CreateDb();
+        var gone = Path.Combine(_tempDataPath, "deleted.mkv");
+
+        var evt = new Event
+        {
+            Title = "Hull City vs Everton",
+            Sport = "Soccer",
+            HasFile = true,
+            FilePath = gone,
+            EventDate = DateTime.UtcNow.AddDays(-2),
+        };
+        db.Events.Add(evt);
+        await db.SaveChangesAsync();
+        db.EventFiles.Add(new EventFile
+        {
+            EventId = evt.Id,
+            FilePath = gone,
+            Exists = false,
+            MissingSince = DateTime.UtcNow.AddDays(-2),
+        });
+        await db.SaveChangesAsync();
+
+        var results = await CreateService(db).PerformAllChecksAsync();
+
+        var warning = results.Should()
+            .ContainSingle(r => r.Message.Contains("no longer on disk")).Subject;
+        warning.Type.Should().Be(HealthCheckType.MissingFilesOnDisk,
+            "the page offers the orphaned-events list and Fix all only to the empty-path notice");
+    }
+
+    // Issue #506. A merged guide outgrew the download limit and every sync
+    // failed, but the failure only sat on EpgSource.LastError, which the
+    // IPTV settings page shows and nothing else reads. The stale listings
+    // looked normal until they ran out.
+
+    [Fact]
+    public async Task PerformAllChecksAsync_EpgSourceWithLastError_Warns()
+    {
+        using var db = CreateDb();
+        db.EpgSources.Add(new EpgSource
+        {
+            Name = "Merged Guide",
+            Url = "http://example.com/epg.xml",
+            IsActive = true,
+            LastError = "Failed to fetch EPG: The EPG guide is larger than the 512 MB download limit."
+        });
+        await db.SaveChangesAsync();
+
+        var results = await CreateService(db).PerformAllChecksAsync();
+
+        var warning = results.Should()
+            .ContainSingle(r => r.Type == HealthCheckType.EpgGuideNotSynced).Subject;
+        warning.Level.Should().Be(HealthCheckLevel.Warning);
+        warning.Message.Should().Contain("Merged Guide");
+        warning.Details.Should().Contain("512 MB download limit");
+        warning.Details.Should().Contain("raise EPG download limit under IPTV > Options > Advanced > Refresh schedule and limits");
+    }
+
+    [Fact]
+    public async Task PerformAllChecksAsync_EpgSourceWithDnsError_GetsNoLimitHint()
+    {
+        using var db = CreateDb();
+        db.EpgSources.Add(new EpgSource
+        {
+            Name = "Merged Guide",
+            Url = "http://epg.example.com/guide.xml",
+            IsActive = true,
+            LastError = "epg.example.com: Temporary failure in name resolution"
+        });
+        await db.SaveChangesAsync();
+
+        var results = await CreateService(db).PerformAllChecksAsync();
+
+        var warning = results.Should()
+            .ContainSingle(r => r.Type == HealthCheckType.EpgGuideNotSynced).Subject;
+        warning.Details.Should().Contain("Temporary failure in name resolution",
+            "the failure must stay visible whatever the cause");
+        warning.Details.Should().NotContain("EPG download limit",
+            "a name resolution failure is not helped by raising the download limit");
+        warning.Details.Should().Contain("Check the source under IPTV > Options.");
+    }
+
+    [Fact]
+    public async Task PerformAllChecksAsync_StaleSourceWarns_FreshAndInactiveSourcesQuiet()
+    {
+        await File.WriteAllTextAsync(Path.Combine(_tempDataPath, "config.xml"),
+            "<Config><SettingsUpgradeLevel>999</SettingsUpgradeLevel><EpgRefreshHours>48</EpgRefreshHours></Config>");
+        using var db = CreateDb();
+        db.EpgSources.AddRange(
+            new EpgSource { Name = "Old Guide", Url = "http://example.com/old.xml", LastUpdated = DateTime.UtcNow.AddDays(-5) },
+            new EpgSource { Name = "Fresh Guide", Url = "http://example.com/fresh.xml", LastUpdated = DateTime.UtcNow },
+            new EpgSource { Name = "Off Guide", Url = "http://example.com/off.xml", IsActive = false, LastError = "Failed to fetch EPG: something" });
+        await db.SaveChangesAsync();
+
+        var results = await CreateService(db).PerformAllChecksAsync();
+
+        var warning = results.Should()
+            .ContainSingle(r => r.Type == HealthCheckType.EpgGuideNotSynced).Subject;
+        warning.Level.Should().Be(HealthCheckLevel.Warning);
+        warning.Message.Should().Contain("Old Guide");
+        warning.Message.Should().Contain("has not synced since");
+        warning.Details.Should().Contain("Check the source under IPTV > Options.");
     }
 }

@@ -166,6 +166,7 @@ app.MapPost("/api/iptv/channels/{channelId:int}/map-epg", async (
     int channelId,
     string epgChannelId,
     SportarrDbContext db,
+    EpgService epgService,
     ILogger<Program> logger) =>
 {
     var channel = await db.IptvChannels.FindAsync(channelId);
@@ -185,6 +186,11 @@ app.MapPost("/api/iptv/channels/{channelId:int}/map-epg", async (
 
     logger.LogInformation("[EPG] Manually mapped IPTV channel '{Channel}' to EPG channel '{EpgChannel}'",
         channel.Name, epgChannel.DisplayName);
+
+    // A sync that ran before this mapping dropped the id's programmes.
+    // The guide sources listing it re-sync in the background, so the
+    // listings appear without waiting for the scheduled refresh.
+    _ = epgService.QueueSyncForGuideIdsAsync(new[] { epgChannelId });
 
     return Results.Ok(new
     {
@@ -219,7 +225,13 @@ app.MapDelete("/api/iptv/channels/{channelId:int}/map-epg", async (
 // Re-run auto-mapping for all channels
 app.MapPost("/api/epg/auto-map", async (EpgService epgService) =>
 {
-    var mappedCount = await epgService.AutoMapChannelsAsync();
+    var mappedGuideIds = new HashSet<string>(StringComparer.Ordinal);
+    var mappedCount = await epgService.AutoMapChannelsAsync(null, mappedGuideIds);
+
+    // A sync that ran before these mappings dropped the new ids' programmes.
+    // The sources listing them re-sync in the background.
+    _ = epgService.QueueSyncForGuideIdsAsync(mappedGuideIds);
+
     return Results.Ok(new { mappedCount });
 });
 
@@ -350,7 +362,7 @@ app.MapPost("/api/epg/programs/{id:int}/schedule-dvr", async (
 
     var channel = candidates
         .OrderByDescending(c => Sportarr.Api.Helpers.ChannelHealth.Rank(c.Status))
-        .ThenByDescending(c => c.QualityScore)
+        .ThenByDescending(c => Sportarr.Api.Helpers.ChannelQualityRank.Score(c, c.QualityScore))
         .ThenBy(c => c.Id)
         .FirstOrDefault();
 

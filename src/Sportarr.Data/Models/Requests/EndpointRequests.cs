@@ -9,6 +9,9 @@ public record PackImportRequest(string Path, int? LeagueId, bool? DeleteUnmatche
 // PUT /api/leagues/{id}/move
 public record MoveLeagueRequest(int RootFolderId, bool MoveFiles);
 
+// PUT /api/teams/{id}/priority
+public record UpdateTeamPriorityRequest(int Priority);
+
 // POST /api/leagues/move/bulk
 public record BulkMoveLeaguesRequest(List<int> LeagueIds, int RootFolderId, bool MoveFiles);
 

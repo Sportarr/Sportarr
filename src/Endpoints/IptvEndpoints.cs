@@ -113,16 +113,56 @@ public static class IptvEndpoints
         throw new InvalidOperationException("Stream redirect loop exceeded the configured limit.");
     }
 
+    /// <summary>
+    /// Ceiling on an HLS playlist. A real one is a few kilobytes.
+    /// </summary>
+    internal const long MaxHlsPlaylistBytes = 8L * 1024 * 1024;
+
+    /// <summary>
+    /// Reads and rewrites an upstream HLS playlist. A playlist over the
+    /// ceiling, or one that stalls, gives an HttpRequestException, so the
+    /// caller answers 502 as for other upstream failures.
+    /// </summary>
     internal static async Task<string> ReadAndRewriteHlsPlaylistAsync(
         HttpResponseMessage response,
         Uri fallbackUri,
         int? channelId,
+        HlsProxyTokenStore tokens,
         ILogger? logger,
         CancellationToken cancellationToken)
     {
-        var playlistContent = await response.Content.ReadAsStringAsync(cancellationToken);
+        string playlistContent;
+        try
+        {
+            playlistContent = await BoundedHttpContent.ReadAsStringAsync(
+                response.Content, "The HLS playlist", MaxHlsPlaylistBytes, cancellationToken);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new HttpRequestException(ex.Message, ex);
+        }
+
         var baseUri = response.RequestMessage?.RequestUri ?? fallbackUri;
-        return HlsRewriter.RewritePlaylist(playlistContent, baseUri, logger, channelId);
+        return HlsRewriter.RewritePlaylist(playlistContent, baseUri, tokens, logger, channelId);
+    }
+
+    /// <summary>
+    /// Finds the upstream URL for a proxy token. An unknown or expired token
+    /// gives 404. A retry with the same token also gives 404. The built-in
+    /// player loads the channel playlist again to get new tokens. An external
+    /// player must open the channel again.
+    /// </summary>
+    internal static IResult? ResolveProxyToken(HlsProxyTokenStore tokens, string? token, out string url)
+    {
+        if (string.IsNullOrEmpty(token))
+        {
+            url = string.Empty;
+            return Results.BadRequest(new { error = "Stream token is missing" });
+        }
+
+        return tokens.TryResolve(token, out url)
+            ? null
+            : Results.NotFound(new { error = "Stream token is unknown or expired" });
     }
 
     public static IEndpointRouteBuilder MapIptvEndpoints(this IEndpointRouteBuilder app)
@@ -287,7 +327,12 @@ app.MapPost("/api/iptv/sync-now", async (
         .ToList();
 
     var leagueMapping = await autoMappingService.AutoMapAllChannelsAsync();
-    var epgMappedCount = await epgService.AutoMapChannelsAsync();
+    var mappedGuideIds = new HashSet<string>(StringComparer.Ordinal);
+    var epgMappedCount = await epgService.AutoMapChannelsAsync(null, mappedGuideIds);
+
+    // A guide sync that ran before these mappings dropped the new ids'
+    // programmes. The sources listing them re-sync in the background.
+    _ = epgService.QueueSyncForGuideIdsAsync(mappedGuideIds);
 
     logger.LogInformation(
         "[IPTV] Sync Now complete: {Sources}/{Total} sources, {Channels} channels, {Programs} programs, {LeagueMappings} league mappings, {EpgMappings} EPG mappings",
@@ -418,6 +463,18 @@ app.MapPost("/api/iptv/channels/{channelId:int}/toggle", async (int channelId, I
 
     return Results.Ok(IptvChannelResponse.FromEntity(channel));
 });
+
+// Set or clear a channel's quality override. A hand-set value survives
+// playlist syncs; a null score clears it and restores name detection.
+app.MapPost("/api/iptv/channels/{channelId:int}/quality", async (
+    int channelId, SetChannelQualityRequest request, IptvSourceService iptvService) =>
+{
+    var channel = await iptvService.SetChannelQualityAsync(channelId, request.Score, request.Label);
+    if (channel == null)
+        return Results.NotFound();
+
+    return Results.Ok(IptvChannelResponse.FromEntity(channel));
+}).WithRequestValidation<SetChannelQualityRequest>();
 
 // Map channel to leagues
 app.MapPost("/api/iptv/channels/map", async (MapChannelToLeaguesRequest request, IptvSourceService iptvService, ILogger<Program> logger) =>
@@ -1376,6 +1433,7 @@ app.MapGet("/api/iptv/stream/{channelId:int}", async (
     IHttpClientFactory httpClientFactory,
     SportarrDbContext db,
     StreamSessionTracker sessionTracker,
+    HlsProxyTokenStore proxyTokens,
     ILogger<Program> logger,
     HttpContext context) =>
 {
@@ -1521,6 +1579,7 @@ app.MapGet("/api/iptv/stream/{channelId:int}", async (
                 response,
                 new Uri(channel.StreamUrl, UriKind.Absolute),
                 channelId,
+                proxyTokens,
                 logger,
                 context.RequestAborted);
             logger.LogDebug("[StreamProxy] HLS playlist rewritten, length: {Length}", rewrittenPlaylist.Length);
@@ -1549,19 +1608,22 @@ app.MapGet("/api/iptv/stream/{channelId:int}", async (
     }
 }).AllowAnonymous(); // Allow anonymous - media players (mpegts.js/hls.js) make their own HTTP requests without API key
 
-// Stream proxy for direct URL (for HLS segments)
+// Stream proxy for the entries of a rewritten HLS playlist. The caller sends
+// a token, never a URL, so the route cannot fetch an arbitrary address.
 app.MapGet("/api/iptv/stream/url", async (
-    string url,
     IHttpClientFactory httpClientFactory,
     ConfigService configService,
     StreamSessionTracker sessionTracker,
+    HlsProxyTokenStore proxyTokens,
     ILogger<Program> logger,
     HttpContext context,
+    string? t = null,
     int? channelId = null) =>
 {
-    if (string.IsNullOrEmpty(url))
+    var unresolved = ResolveProxyToken(proxyTokens, t, out var url);
+    if (unresolved != null)
     {
-        return Results.BadRequest(new { error = "URL parameter required" });
+        return unresolved;
     }
 
     // A master playlist sends the player here for the variant playlist and
@@ -1576,11 +1638,11 @@ app.MapGet("/api/iptv/stream/url", async (
         sessionTracker.RefreshHlsViewer(BuildViewerKey(context, channelId.Value));
     }
 
-    // SSRF guard: this endpoint is anonymous (HLS players send no API key), so a caller-
+    // SSRF guard: this endpoint is anonymous (HLS players send no API key), so a playlist-
     // supplied URL must never be allowed to target the server's own network. Only fetch
     // http/https URLs that resolve to public addresses; reject loopback/private/link-local
-    // (incl. cloud metadata 169.254.169.254) targets. The admin's trusted networks are the
-    // one deliberate exception, for LAN tuners.
+    // (incl. cloud metadata 169.254.169.254) targets. The trusted stream networks in
+    // settings are the one deliberate exception, for LAN tuners.
     var trustedNetworks = Sportarr.Api.Helpers.SsrfGuard.ParseTrustedNetworks((await configService.GetConfigAsync()).IptvTrustedNetworks);
     if (!await Sportarr.Api.Helpers.SsrfGuard.IsAllowedHttpUrlAsync(url, trustedNetworks, context.RequestAborted))
     {
@@ -1639,6 +1701,7 @@ app.MapGet("/api/iptv/stream/url", async (
                 response,
                 new Uri(url, UriKind.Absolute),
                 channelId,
+                proxyTokens,
                 logger,
                 context.RequestAborted);
             return Results.Content(rewrittenPlaylist, contentType);
@@ -1646,6 +1709,12 @@ app.MapGet("/api/iptv/stream/url", async (
 
         var stream = await response.Content.ReadAsStreamAsync(context.RequestAborted);
         return Results.Stream(stream, contentType);
+    }
+    catch (HttpRequestException ex)
+    {
+        logger.LogError("[StreamProxy] HTTP error proxying URL: {Url}. {Error}",
+            SecretRedactor.Url(url), SecretRedactor.Message(ex.Message));
+        return Results.StatusCode(502);
     }
     catch (Exception ex)
     {

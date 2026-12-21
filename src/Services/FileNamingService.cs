@@ -197,7 +197,7 @@ public class FileNamingService
             { "{Month}", brandingDate.Month.ToString("00") },
             { "{Day}", brandingDate.Day.ToString("00") },
             // Episode number for unique identification (handles double headers)
-            { "{Episode}", eventInfo.EpisodeNumber?.ToString("00") ?? "01" },
+            { "{Episode}", eventInfo.EpisodeNumber?.ToString(new string('0', Math.Max(2, eventInfo.EpisodeDigits))) ?? "01" },
             // Canonical id token (docs/RELEASE_NAMING.md); empty for legacy rows
             { "{Sportarr Id}", FormatSportarrIdToken(eventInfo.ExternalId) }
         };
@@ -242,7 +242,7 @@ public class FileNamingService
             // Plex TV show structure tokens (S## and E## format)
             { "{Series}", tokens.Series },
             { "{Season}", FormatSeasonNumber(tokens.Season) },  // S01, S02, S2025, etc
-            { "{Episode}", FormatEpisodeNumber(tokens.Episode) },  // E01, E02, etc
+            { "{Episode}", FormatEpisodeNumber(tokens.Episode, tokens.EpisodeDigits) },  // E01, E02, etc
             { "{Part}", tokens.Part },
             // Human part label with embedded separator (" - Prelims"), empty
             // for single-part files - lets fight cards name Prelims/Main Card
@@ -277,8 +277,8 @@ public class FileNamingService
     /// <summary>
     /// The {Season}{Episode} pair as a file name shows it, for example "S2026E12".
     /// </summary>
-    public static string SeasonEpisodeTag(string? season, string? episode) =>
-        FormatSeasonNumber(season) + FormatEpisodeNumber(episode);
+    public static string SeasonEpisodeTag(string? season, string? episode, int digits = 2) =>
+        FormatSeasonNumber(season) + FormatEpisodeNumber(episode, digits);
 
     /// <summary>
     /// Format season number with S## prefix (e.g., "2025" → "S2025", "01" → "S01")
@@ -303,19 +303,23 @@ public class FileNamingService
     }
 
     /// <summary>
-    /// Format episode number with E## prefix (e.g., "1" → "E01", "10" → "E10")
+    /// Format episode number with E## prefix (e.g., "1" → "E01", "10" → "E10").
+    /// A season past 99 events names every episode with three digits, and
+    /// "digits" carries that width so names sort in episode order.
     /// </summary>
-    private static string FormatEpisodeNumber(string? episode)
+    private static string FormatEpisodeNumber(string? episode, int digits = 2)
     {
+        var width = Math.Max(2, digits);
+
         if (string.IsNullOrEmpty(episode))
-            return "E01";
+            return "E" + 1.ToString(new string('0', width));
 
         // Remove any existing E prefix
         episode = episode.TrimStart('E', 'e');
 
-        // Pad to 2 digits
+        // Pad to the season's width
         if (int.TryParse(episode, out var episodeNum))
-            return $"E{episodeNum:00}";
+            return "E" + episodeNum.ToString(new string('0', width));
 
         return $"E{episode}";
     }

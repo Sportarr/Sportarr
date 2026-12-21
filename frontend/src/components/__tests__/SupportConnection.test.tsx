@@ -53,6 +53,43 @@ describe('SupportConnection', () => {
     expect(popup.close).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    'https://evil.example/support/connect/pair',
+    'https://sportarr.net.evil.example/connect',
+    'http://sportarr.net/support/connect/pair',
+    'javascript:alert(1)',
+    'not a url',
+  ])('refuses to open an approval address outside sportarr.net: %s', async (approveUrl) => {
+    const popup = { closed: false, close: vi.fn(), location: { href: '' } };
+    vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window);
+    mocks.start.mockResolvedValue({ pairing_id: 'pair', approve_url: approveUrl,
+      approval_secret: 'proof', expires_at: '2099-01-01T00:00:00Z' });
+    render(<SupportConnection />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Continue with GitHub' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not start connection.');
+    expect(popup.location.href).toBe('');
+    expect(popup.close).toHaveBeenCalledOnce();
+    expect(mocks.complete).not.toHaveBeenCalled();
+  });
+
+  it('opens an approval address on a sportarr.net subdomain', async () => {
+    const popup = { closed: false, close: vi.fn(), location: { href: '' }, postMessage: vi.fn() };
+    vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window);
+    mocks.start.mockResolvedValue({ pairing_id: 'pair', approve_url: 'https://hub.sportarr.net/support/connect/pair',
+      approval_secret: 'proof', expires_at: '2099-01-01T00:00:00Z' });
+    mocks.complete.mockResolvedValue({ status: 'pending' });
+    render(<SupportConnection />);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Continue with GitHub' }));
+      await Promise.resolve();
+    });
+
+    expect(popup.location.href).toBe('https://hub.sportarr.net/support/connect/pair');
+  });
+
   it('does not continue a pairing cancelled before the server responds', async () => {
     let finishStart!: (value: unknown) => void;
     mocks.start.mockImplementation(() => new Promise((resolve) => { finishStart = resolve; }));

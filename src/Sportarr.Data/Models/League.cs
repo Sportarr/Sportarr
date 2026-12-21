@@ -158,6 +158,14 @@ public class League
     public bool EnableDvr { get; set; } = true;
 
     /// <summary>
+    /// Recording priority rank for DVR stream-slot conflicts (issue #504).
+    /// The second level behind Team.Priority: an event's rank is the highest
+    /// of its home team, away team and this league. Higher wins under the
+    /// Preempt conflict policy. Local-only: metadata sync never writes it.
+    /// </summary>
+    public int Priority { get; set; }
+
+    /// <summary>
     /// How events should be monitored when syncing (All, Future, CurrentSeason, etc.)
     /// </summary>
     public MonitorType MonitorType { get; set; } = MonitorType.Future;
@@ -696,6 +704,14 @@ public class LeagueResponse
     public int AutomaticMissingMaxAgeDays { get; set; }
     public bool AutomaticUpgradeEnabled { get; set; } = true;
     public int AutomaticUpgradeMaxAgeDays { get; set; }
+
+    /// <summary>
+    /// Recording priority rank for DVR stream-slot conflicts (issue #504).
+    /// An event's rank is the highest of its home team, away team and this
+    /// league. Higher wins under the Preempt conflict policy.
+    /// </summary>
+    public int Priority { get; set; }
+
     public int? RootFolderId { get; set; }
 
     /// <summary>
@@ -896,6 +912,7 @@ public class LeagueResponse
             AutomaticMissingMaxAgeDays = league.AutomaticMissingMaxAgeDays,
             AutomaticUpgradeEnabled = league.AutomaticUpgradeEnabled,
             AutomaticUpgradeMaxAgeDays = league.AutomaticUpgradeMaxAgeDays,
+            Priority = league.Priority,
             SearchQueryTemplate = league.SearchQueryTemplate,
             LogoUrl = league.LogoUrl,
             BannerUrl = league.BannerUrl,

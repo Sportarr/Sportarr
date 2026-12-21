@@ -37,16 +37,22 @@ on:
         type: string
         default: ''
 
+permissions:
+  contents: read
+
 jobs:
   windows-installer:
     runs-on: windows-latest
     permissions:
       contents: write
+      # The artifact download from the source run needs this.
+      actions: read
     steps:
       - name: Checkout code at tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.tag }}
+          persist-credentials: false
 
       - name: Compute version_number from tag
         id: ver
@@ -58,7 +64,7 @@ jobs:
           "version_number=$version_number" >> $env:GITHUB_OUTPUT
 
       - name: Download Windows build artifact from original run
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: win-x64-build
           path: publish/win-x64
@@ -66,7 +72,7 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download installer assets from original run
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: installer-assets
           path: .
@@ -100,7 +106,7 @@ jobs:
           Get-ChildItem installer-output/
 
       - name: Upload installer to release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ inputs.tag }}
           files: |
@@ -112,9 +118,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code at tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.tag }}
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Resolve previous tag and compose Discord payload

@@ -45,3 +45,18 @@ export function createRequestUrl(path: string): string {
 export function getImageUrl(filename: string): string {
   return createRequestUrl(`/${filename}`);
 }
+
+/**
+ * Return the URL when it is an absolute http or https address, else null.
+ * An indexer supplies the info link, so a javascript: or data: link
+ * must not become a clickable href.
+ */
+export function safeExternalUrl(value: string | null | undefined): string | null {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : null;
+  } catch {
+    return null;
+  }
+}

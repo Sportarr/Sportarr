@@ -247,6 +247,15 @@ public class XmltvParserService
 
                         if (programs.Count >= StreamBatchSize)
                         {
+                            // Pending channels go in first: the caller
+                            // filters programmes by the channel ids the
+                            // playlist uses, and works those out from the
+                            // saved channel rows.
+                            if (channels.Count > 0)
+                            {
+                                await onChannels(channels);
+                                channels.Clear();
+                            }
                             await onPrograms(programs);
                             programs.Clear();
                         }

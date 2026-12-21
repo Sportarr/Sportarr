@@ -479,6 +479,24 @@ public class IptvChannel
     public int QualityScore { get; set; } = 200; // Default to HD
 
     /// <summary>
+    /// Whether the quality label and score above were set by the user
+    /// rather than read from the channel name. A playlist sync never
+    /// overwrites a manual value; clearing it restores name detection.
+    /// </summary>
+    public bool QualityScoreIsManual { get; set; }
+
+    /// <summary>
+    /// What ffprobe measured on the last finished recording from this
+    /// channel. Holds the resolution height, the frame rate and the
+    /// bitrate, and when the measurement was taken. Channel ranking
+    /// uses these instead of the name when no manual override is set.
+    /// </summary>
+    public int? MeasuredHeight { get; set; }
+    public double? MeasuredFrameRate { get; set; }
+    public long? MeasuredBitRate { get; set; }
+    public DateTime? MeasuredAt { get; set; }
+
+    /// <summary>
     /// Detected TV network/broadcaster (e.g., "ESPN", "Sky Sports")
     /// Used for auto-mapping to leagues
     /// </summary>
@@ -1160,6 +1178,11 @@ public class IptvChannelResponse
     public string? Language { get; set; }
     public string? DetectedQuality { get; set; }
     public int QualityScore { get; set; }
+    public bool QualityScoreIsManual { get; set; }
+    public int? MeasuredHeight { get; set; }
+    public double? MeasuredFrameRate { get; set; }
+    public long? MeasuredBitRate { get; set; }
+    public DateTime? MeasuredAt { get; set; }
     public string? DetectedNetwork { get; set; }
     public List<int> MappedLeagueIds { get; set; } = new();
     public bool IsFavorite { get; set; }
@@ -1185,6 +1208,11 @@ public class IptvChannelResponse
             Language = channel.Language,
             DetectedQuality = channel.DetectedQuality,
             QualityScore = channel.QualityScore,
+            QualityScoreIsManual = channel.QualityScoreIsManual,
+            MeasuredHeight = channel.MeasuredHeight,
+            MeasuredFrameRate = channel.MeasuredFrameRate,
+            MeasuredBitRate = channel.MeasuredBitRate,
+            MeasuredAt = channel.MeasuredAt,
             DetectedNetwork = channel.DetectedNetwork,
             MappedLeagueIds = channel.LeagueMappings?.Select(m => m.LeagueId).ToList() ?? new(),
             IsFavorite = channel.IsFavorite,
@@ -1208,6 +1236,16 @@ public class MapChannelToLeaguesRequest
     /// are. When the list is missing, unticked rows are deleted, as before.
     /// </summary>
     public List<int>? LoadedLeagueIds { get; set; }
+}
+
+/// <summary>
+/// Request to set a channel's quality by hand. A null Score clears the
+/// override and restores quality detection from the channel name.
+/// </summary>
+public class SetChannelQualityRequest
+{
+    public int? Score { get; set; }
+    public string? Label { get; set; }
 }
 
 /// <summary>

@@ -47,6 +47,11 @@ interface IptvChannel {
   language?: string;
   detectedQuality?: string;
   qualityScore: number;
+  qualityScoreIsManual?: boolean;
+  measuredHeight?: number;
+  measuredFrameRate?: number;
+  measuredBitRate?: number;
+  measuredAt?: string;
   detectedNetwork?: string;
   mappedLeagueIds: number[];
   sourceName?: string;
@@ -156,6 +161,12 @@ export default function IptvChannelsSettings() {
   const [channelMappings, setChannelMappings] = useState<LeagueMapping[]>([]);
   const [selectedLeagues, setSelectedLeagues] = useState<number[]>([]);
   const [preferredLeagueId, setPreferredLeagueId] = useState<number | null>(null);
+
+  // Quality override modal state
+  const [qualityChannel, setQualityChannel] = useState<IptvChannel | null>(null);
+  const [qualityScoreInput, setQualityScoreInput] = useState('');
+  const [qualityLabelInput, setQualityLabelInput] = useState('');
+  const [qualitySaving, setQualitySaving] = useState(false);
 
   // Testing state
   const [testingChannelIds, setTestingChannelIds] = useState<Set<number>>(new Set());
@@ -818,6 +829,90 @@ export default function IptvChannelsSettings() {
     }
   };
 
+  // "measured 1080p50, 9.3 Mbps" from the last finished recording.
+  const formatMeasurement = (channel: IptvChannel): string | null => {
+    if (!channel.measuredHeight) return null;
+    const fps = channel.measuredFrameRate ? `${Math.round(channel.measuredFrameRate)}fps` : '';
+    const mbps = channel.measuredBitRate
+      ? `, ${(channel.measuredBitRate / 1000000).toFixed(1)} Mbps`
+      : '';
+    return `measured ${channel.measuredHeight}p${fps}${mbps}`;
+  };
+
+  const openQualityModal = (channel: IptvChannel) => {
+    setQualityChannel(channel);
+    setQualityScoreInput(String(channel.qualityScore));
+    setQualityLabelInput(channel.detectedQuality ?? '');
+  };
+
+  const handleSaveQuality = async () => {
+    if (!qualityChannel) return;
+    const score = Number(qualityScoreInput);
+    if (!Number.isInteger(score) || score < 0 || score > 1000) {
+      toast.error('Invalid quality score', { description: 'Enter a whole number from 0 to 1000.' });
+      return;
+    }
+    try {
+      setQualitySaving(true);
+      const { data } = await apiClient.post<IptvChannel>(`/iptv/channels/${qualityChannel.id}/quality`, {
+        score,
+        label: qualityLabelInput.trim() || null,
+      });
+      setChannels((prev) => prev.map((c) => (c.id === data.id ? { ...c, ...data } : c)));
+      setQualityChannel(null);
+      toast.success('Quality saved', {
+        description: `${data.detectedQuality || 'HD'} (${data.qualityScore})`,
+      });
+    } catch (err) {
+      toast.error('Failed to set quality', {
+        description: err instanceof Error ? err.message : 'Could not set the quality.',
+      });
+    } finally {
+      setQualitySaving(false);
+    }
+  };
+
+  const handleClearQuality = async () => {
+    if (!qualityChannel) return;
+    try {
+      setQualitySaving(true);
+      const { data } = await apiClient.post<IptvChannel>(`/iptv/channels/${qualityChannel.id}/quality`, {
+        score: null,
+      });
+      setChannels((prev) => prev.map((c) => (c.id === data.id ? { ...c, ...data } : c)));
+      setQualityChannel(null);
+      toast.success('Quality override cleared', {
+        description: `Back to ${data.detectedQuality || 'HD'} from the channel name`,
+      });
+    } catch (err) {
+      toast.error('Failed to clear quality', {
+        description: err instanceof Error ? err.message : 'Could not clear the quality.',
+      });
+    } finally {
+      setQualitySaving(false);
+    }
+  };
+
+  // The badge opens the override editor. A hand-set value carries a
+  // marker; the tooltip carries the last measurement.
+  const renderQualityBadge = (channel: IptvChannel, className: string) => {
+    const measured = formatMeasurement(channel);
+    const title = [
+      channel.qualityScoreIsManual ? 'Set by hand. Playlist syncs keep it.' : 'Read from the channel name.',
+      measured ? `${measured}.` : null,
+    ].filter(Boolean).join(' ');
+    return (
+      <button
+        onClick={() => openQualityModal(channel)}
+        className={`${className} ${channel.qualityScoreIsManual ? 'ring-1 ring-yellow-500/60' : ''}`}
+        title={title}
+      >
+        {channel.detectedQuality || 'HD'}
+        {channel.qualityScoreIsManual && <span className="ml-1 text-yellow-400">*</span>}
+      </button>
+    );
+  };
+
   const renderChannelActions = (channel: IptvChannel) => (
     <div className="flex items-center justify-end gap-1">
       <button
@@ -1430,9 +1525,7 @@ export default function IptvChannelsSettings() {
                         {channel.detectedNetwork || channel.group || 'No network'}
                       </div>
                       <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                        <span className={`rounded px-2 py-1 text-xs ${getQualityColor(channel.detectedQuality)}`}>
-                          {channel.detectedQuality || 'HD'}
-                        </span>
+                        {renderQualityBadge(channel, `rounded px-2 py-1 text-xs ${getQualityColor(channel.detectedQuality)}`)}
                         <span className={`rounded px-2 py-1 text-xs ${getStatusColor(channel.status)}`}>
                           {channel.status}
                         </span>
@@ -1548,9 +1641,7 @@ export default function IptvChannelsSettings() {
                       <span className="text-sm text-gray-400">{channel.detectedNetwork || channel.group || '-'}</span>
                     </td>
                     <td className="px-4 py-3 text-center">
-                      <span className={`px-2 py-0.5 text-xs rounded ${getQualityColor(channel.detectedQuality)}`}>
-                        {channel.detectedQuality || 'HD'}
-                      </span>
+                      {renderQualityBadge(channel, `px-2 py-0.5 text-xs rounded ${getQualityColor(channel.detectedQuality)}`)}
                     </td>
                     <td className="px-4 py-3 text-center">
                       <span className={`px-2 py-0.5 text-xs rounded ${getStatusColor(channel.status)}`}>
@@ -1712,6 +1803,98 @@ export default function IptvChannelsSettings() {
                     </div>
                   </button>
                 ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Quality Override Modal */}
+        {qualityChannel && (
+          <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 overflow-y-auto">
+            <div className="bg-gradient-to-br from-gray-900 to-black border border-red-900/50 rounded-lg p-6 max-w-md w-full my-8">
+              <div className="flex items-center justify-between mb-4">
+                <div>
+                  <h3 className="text-2xl font-bold text-white">Set Quality</h3>
+                  <p className="text-gray-400 mt-1">{qualityChannel.name}</p>
+                </div>
+                <button
+                  onClick={() => setQualityChannel(null)}
+                  className="p-2 text-gray-400 hover:text-white hover:bg-gray-800 rounded transition-colors"
+                >
+                  <XMarkIcon className="w-6 h-6" />
+                </button>
+              </div>
+              <p className="text-sm text-gray-400 mb-4">
+                Channel ranking uses this quality when it picks a recording channel.
+                {formatMeasurement(qualityChannel)
+                  ? ` ${formatMeasurement(qualityChannel)} from the last finished recording.`
+                  : ' No finished recording from this channel has been measured yet.'}
+                {qualityChannel.qualityScoreIsManual
+                  ? ' The value is set by hand and survives playlist syncs.'
+                  : ''}
+              </p>
+              <div className="space-y-3 mb-6">
+                <div>
+                  <label className="block text-sm text-gray-400 mb-1" htmlFor="quality-score">
+                    Score (0-1000)
+                  </label>
+                  <input
+                    id="quality-score"
+                    type="number"
+                    min={0}
+                    max={1000}
+                    value={qualityScoreInput}
+                    onChange={(e) => setQualityScoreInput(e.target.value)}
+                    autoFocus
+                    className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-red-600"
+                  />
+                  <p className="text-xs text-gray-500 mt-1">
+                    100 = SD, 200 = HD, 300 = FHD, 400 = 4K. A higher score ranks the channel higher.
+                  </p>
+                </div>
+                <div>
+                  <label className="block text-sm text-gray-400 mb-1" htmlFor="quality-label">
+                    Label (optional)
+                  </label>
+                  <input
+                    id="quality-label"
+                    type="text"
+                    maxLength={16}
+                    value={qualityLabelInput}
+                    onChange={(e) => setQualityLabelInput(e.target.value)}
+                    placeholder="e.g. FHD"
+                    className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-red-600"
+                  />
+                </div>
+              </div>
+              <div className="flex items-center justify-between">
+                {qualityChannel.qualityScoreIsManual ? (
+                  <button
+                    onClick={handleClearQuality}
+                    disabled={qualitySaving}
+                    className="px-4 py-2 bg-gray-800 hover:bg-red-900/40 hover:text-red-400 text-white rounded-lg transition-colors disabled:opacity-50"
+                    title="Clear the override and read the quality from the channel name again"
+                  >
+                    Clear override
+                  </button>
+                ) : (
+                  <span className="text-xs text-gray-500">Read from the name</span>
+                )}
+                <div className="flex items-center space-x-3">
+                  <button
+                    onClick={() => setQualityChannel(null)}
+                    className="px-4 py-2 bg-gray-800 hover:bg-gray-700 text-white rounded-lg transition-colors"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    onClick={handleSaveQuality}
+                    disabled={qualitySaving}
+                    className="px-4 py-2 bg-red-600 hover:bg-red-700 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-lg transition-colors"
+                  >
+                    Save
+                  </button>
+                </div>
               </div>
             </div>
           </div>

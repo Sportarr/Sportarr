@@ -954,6 +954,7 @@ public class PackImportService
                 Series = eventInfo.League?.Name ?? eventInfo.Sport,
                 Season = eventInfo.SeasonNumber?.ToString("0000") ?? eventInfo.Season ?? brandingDate.Year.ToString(),
                 Episode = episodeNumber.ToString("00"),
+                EpisodeDigits = eventInfo.EpisodeDigits,
                 Part = string.Empty
             };
 

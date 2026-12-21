@@ -611,15 +611,15 @@ public class EventDvrService
             _logger.LogDebug("[EventDVR] Recording {RecordingId} is in use. The next sweep tries again", recordingId);
             return RecordingImportOutcome.InUse;
         }
-        return await ImportClaimedRecordingAsync(recordingId)
-            ? RecordingImportOutcome.Imported
-            : RecordingImportOutcome.NotImported;
+        return await ImportClaimedRecordingAsync(recordingId);
     }
 
     /// <summary>
-    /// The import itself. The caller holds the recording claim.
+    /// The import itself. The caller holds the recording claim. Returns what
+    /// became of the recording; only a longer piece of the same window
+    /// counts as <see cref="RecordingImportOutcome.Superseded"/>.
     /// </summary>
-    private async Task<bool> ImportClaimedRecordingAsync(int recordingId)
+    private async Task<RecordingImportOutcome> ImportClaimedRecordingAsync(int recordingId)
     {
         var recording = await _db.DvrRecordings
             .Include(r => r.Event)
@@ -630,21 +630,21 @@ public class EventDvrService
         if (recording == null)
         {
             _logger.LogWarning("[EventDVR] Recording {RecordingId} not found for import", recordingId);
-            return false;
+            return RecordingImportOutcome.NotImported;
         }
 
         if (recording.Status != DvrRecordingStatus.Completed)
         {
             _logger.LogWarning("[EventDVR] Recording {RecordingId} is not completed (status: {Status})",
                 recordingId, recording.Status);
-            return false;
+            return RecordingImportOutcome.NotImported;
         }
 
         if (recording.Event == null)
         {
             _logger.LogDebug("[EventDVR] Recording {RecordingId} has no associated event, skipping import",
                 recordingId);
-            return false;
+            return RecordingImportOutcome.NotImported;
         }
 
         if (string.IsNullOrEmpty(recording.OutputPath) || !File.Exists(recording.OutputPath))
@@ -654,7 +654,7 @@ public class EventDvrService
             recording.Status = DvrRecordingStatus.Failed;
             recording.ErrorMessage = "Output file not found";
             await _db.SaveChangesAsync();
-            return false;
+            return RecordingImportOutcome.NotImported;
         }
 
         var pathOwner = await _db.EventFiles
@@ -664,7 +664,7 @@ public class EventDvrService
             if (pathOwner.EventId != recording.EventId || pathOwner.PartName != recording.PartName)
             {
                 _logger.LogWarning("[EventDVR] Recording {RecordingId} output is linked to a different event part", recordingId);
-                return false;
+                return RecordingImportOutcome.NotImported;
             }
 
             pathOwner.Source = "IPTV";
@@ -693,14 +693,23 @@ public class EventDvrService
             recording.ErrorMessage = null;
             recording.LastUpdated = DateTime.UtcNow;
             await _db.SaveChangesAsync();
-            return true;
+            return RecordingImportOutcome.Imported;
         }
 
         var pendingDownloadId = $"dvr-{recording.Id}";
-        if (await _db.PendingImports.AnyAsync(pending => pending.DownloadId == pendingDownloadId))
+        // A settled choice must not hold the import: only an open choice or
+        // a running import still owns the recording. A resolved row stays.
+        if (await _db.PendingImports.AnyAsync(pending => pending.DownloadId == pendingDownloadId &&
+                (pending.Status == PendingImportStatus.Pending || pending.Status == PendingImportStatus.Importing)))
         {
-            return false;
+            return RecordingImportOutcome.NotImported;
         }
+
+        var promotion = await PromoteLongerPieceAsync(recording);
+        if (promotion == Promotion.Parked)
+            return RecordingImportOutcome.Superseded;
+        if (promotion != Promotion.None)
+            return RecordingImportOutcome.NotImported;
 
         var heldFiles = await _db.EventFiles
             .Where(file => file.EventId == recording.EventId)
@@ -751,7 +760,7 @@ public class EventDvrService
         {
             _logger.LogInformation("[EventDVR] Event {EventId} still tracks another file for part {Part}; recording {RecordingId} remains completed",
                 recording.EventId, recording.PartName ?? "Main", recordingId);
-            return false;
+            return RecordingImportOutcome.NotImported;
         }
 
         // Probe the file to detect quality
@@ -766,7 +775,7 @@ public class EventDvrService
             try
             {
                 if (!await RecordingStillUndecidedAsync(recording.Id, pendingDownloadId))
-                    return false;
+                    return RecordingImportOutcome.NotImported;
 
                 // Without the downloaded file on disk the recording is the only
                 // copy, so only the user decides.
@@ -780,12 +789,12 @@ public class EventDvrService
                     recording.LastUpdated = DateTime.UtcNow;
                     await _db.SaveChangesAsync();
                     _logger.LogInformation("[EventDVR] Recording {RecordingId} is ignored because a downloaded file holds its part and source precedence is on", recordingId);
-                    return false;
+                    return RecordingImportOutcome.NotImported;
                 }
                 if (!downloadedOnDisk || !DvrIndexerChoice.KeepsBetterFile(config))
                 {
                     await AddRecordingChoiceAsync(recording, indexerFile, pendingDownloadId);
-                    return false;
+                    return RecordingImportOutcome.NotImported;
                 }
                 // The import can take long, so it runs without the gate.
                 // The recording claim stays in place.
@@ -801,7 +810,7 @@ public class EventDvrService
                 string.IsNullOrWhiteSpace(recording.ImportMode) ? "move" : null,
                 settleRejection: true, rejectEqual: true, requireOccupant: true);
             if (kept != null)
-                return kept.Value;
+                return kept.Value ? RecordingImportOutcome.Imported : RecordingImportOutcome.NotImported;
 
             await DvrIndexerChoice.EnterGateAsync();
             try
@@ -813,7 +822,7 @@ public class EventDvrService
             {
                 DvrIndexerChoice.Gate.Release();
             }
-            return false;
+            return RecordingImportOutcome.NotImported;
         }
 
         // A recording with an import mode goes through the library import, so
@@ -827,7 +836,9 @@ public class EventDvrService
             // A rejection against a downloaded file on disk is final. Without
             // this the next sweep tries the same import again.
             return await ImportRecordingIntoLibraryAsync(recording, settleRejection: usableIndexerFile,
-                rejectEqual: laterIndexerFile) == true;
+                rejectEqual: laterIndexerFile) == true
+                ? RecordingImportOutcome.Imported
+                : RecordingImportOutcome.NotImported;
         }
 
         if (laterIndexerFile)
@@ -839,10 +850,12 @@ public class EventDvrService
                 recording.ErrorMessage = SourcePrecedence.IptvRecordingRejection;
                 recording.LastUpdated = DateTime.UtcNow;
                 await _db.SaveChangesAsync();
-                return false;
+                return RecordingImportOutcome.NotImported;
             }
             return await ImportRecordingIntoLibraryAsync(recording, "move", settleRejection: usableIndexerFile,
-                rejectEqual: true) == true;
+                rejectEqual: true) == true
+                ? RecordingImportOutcome.Imported
+                : RecordingImportOutcome.NotImported;
         }
 
         if (recording.Method == DvrRecordingMethod.Catchup)
@@ -952,15 +965,143 @@ public class EventDvrService
             }
         }
 
-        return true;
+        return RecordingImportOutcome.Imported;
+    }
+
+    // Two copies of one run finish seconds apart. Only a rotation split,
+    // where one piece ran much longer than the other, justifies a swap.
+    private const int PromotionMarginSeconds = 5 * 60;
+
+    /// <summary>
+    /// What the longer-piece check did with the recording it ran on.
+    /// </summary>
+    private enum Promotion
+    {
+        /// <summary>No longer piece of the window; the recording imports as it is.</summary>
+        None,
+        /// <summary>A longer piece owns the window now; the recording stays Completed.</summary>
+        Held,
+        /// <summary>A longer piece was imported instead and the recording parked.</summary>
+        Parked,
+    }
+
+    // A rotation can leave a short tail Completed while a longer capture of
+    // the same window waits Failed. Import the longer piece, park the tail.
+    private async Task<Promotion> PromoteLongerPieceAsync(DvrRecording recording)
+    {
+        var siblings = await _db.DvrRecordings
+            .Where(r => r.EventId == recording.EventId && r.Id != recording.Id)
+            .Where(r => r.Status == DvrRecordingStatus.Recording
+                || r.Status == DvrRecordingStatus.Failed
+                || (r.Status == DvrRecordingStatus.Completed && r.ImportedAt == null)
+                || r.Status == DvrRecordingStatus.Imported)
+            .Where(r => r.OutputPath != null && r.ActualStart != null)
+            .ToListAsync();
+
+        var part = SourcePrecedence.NormalizePart(recording.PartName);
+        var windowStart = recording.ScheduledStart.AddMinutes(-recording.PrePadding);
+        var windowEnd = recording.ScheduledEnd.AddMinutes(recording.PostPadding);
+
+        DvrRecording? longer = null;
+        var longerSeconds = 0;
+        DvrRecording? stillRecording = null;
+        foreach (var sibling in siblings)
+        {
+            if (!string.Equals(SourcePrecedence.NormalizePart(sibling.PartName), part,
+                    StringComparison.OrdinalIgnoreCase))
+                continue;
+            // The span decides, not the start alone: a manual start can begin
+            // a row before its padded window, and the capture still covers it.
+            var siblingWindowEnd = sibling.ScheduledEnd.AddMinutes(sibling.PostPadding);
+            var spanEnd = sibling.ActualEnd ?? siblingWindowEnd;
+            if (sibling.ActualStart!.Value > windowEnd || spanEnd < windowStart)
+                continue;
+            if (sibling.Status == DvrRecordingStatus.Recording)
+            {
+                stillRecording = sibling;
+                continue;
+            }
+            if (!File.Exists(sibling.OutputPath))
+                continue;
+            var seconds = DvrRecordingService.CapturedSeconds(sibling);
+            if (seconds == null)
+                continue;
+            if (longer == null || seconds.Value > longerSeconds)
+            {
+                longer = sibling;
+                longerSeconds = seconds.Value;
+            }
+        }
+
+        // A capture of this window is still running. A piece imported now
+        // would hold the event file and trap that capture: its own import
+        // would meet this file and stay completed. Wait for the run to end.
+        if (stillRecording != null)
+        {
+            _logger.LogInformation("[EventDVR] Recording {RecordingId} waits while recording {RunningId} still records the same window",
+                recording.Id, stillRecording.Id);
+            return Promotion.Held;
+        }
+
+        var captured = DvrRecordingService.CapturedSeconds(recording) ?? 0;
+        // Only a real margin swaps the pieces. The margin also blocks a tie
+        // from promoting in a circle, because the promoted piece runs this
+        // same check on import.
+        if (longer == null || longerSeconds - captured < PromotionMarginSeconds)
+            return Promotion.None;
+
+        // An already-Imported longer piece holds the event file: its import
+        // was deferred by a choice the user has since settled. The check runs
+        // before the choice wait below, because a resolved choice row stays.
+        if (longer.Status == DvrRecordingStatus.Imported)
+        {
+            _logger.LogInformation("[EventDVR] Recording {RecordingId} ({Short}) is superseded by recording {LongerId} ({Long}), which already holds the event file",
+                recording.Id, FormatCaptured(captured), longer.Id, FormatCaptured(longerSeconds));
+            await ParkSupersededTailAsync(recording, longer, longerSeconds, captured);
+            return Promotion.Parked;
+        }
+
+        if (await _db.PendingImports.AnyAsync(p => p.DownloadId == $"dvr-{longer.Id}" &&
+                p.Status == PendingImportStatus.Pending))
+        {
+            _logger.LogInformation("[EventDVR] Recording {RecordingId} waits while recording {LongerId} covers more of the window and awaits a manual choice",
+                recording.Id, longer.Id);
+            return Promotion.Held;
+        }
+
+        _logger.LogInformation("[EventDVR] Recording {RecordingId} ({Short}) covers less of the window than recording {LongerId} ({Long}); promoting the longer capture",
+            recording.Id, FormatCaptured(captured), longer.Id, FormatCaptured(longerSeconds));
+        await _dvrService.PromoteCaptureAsync(longer);
+        var outcome = await ImportCompletedRecordingWithOutcomeAsync(longer.Id);
+        if (outcome != RecordingImportOutcome.Imported)
+            return Promotion.Held;
+
+        await ParkSupersededTailAsync(recording, longer, longerSeconds, captured);
+        return Promotion.Parked;
+    }
+
+    private async Task ParkSupersededTailAsync(DvrRecording recording, DvrRecording longer, int longerSeconds, int captured)
+    {
+        recording.Status = DvrRecordingStatus.Ignored;
+        recording.ErrorMessage = $"Recording {longer.Id} ({FormatCaptured(longerSeconds)}) covers more of this window than recording {recording.Id} ({FormatCaptured(captured)}) and was imported instead";
+        recording.LastUpdated = DateTime.UtcNow;
+        await _db.SaveChangesAsync();
+        await _dvrService.MoveSupersededPieceToRecoveryAsync(recording);
+    }
+
+    private static string FormatCaptured(int seconds)
+    {
+        var minutes = (int)Math.Round(seconds / 60.0, MidpointRounding.AwayFromZero);
+        return minutes >= 60 ? $"{minutes / 60}h {minutes % 60}m" : $"{minutes}m";
     }
 
     /// <summary>
-    /// The recording has no choice row and is still Completed. The caller
-    /// holds <see cref="DvrIndexerChoice.Gate"/>.
+    /// The recording has no open choice row and is still Completed. A settled
+    /// row does not hold it. The caller holds <see cref="DvrIndexerChoice.Gate"/>.
     /// </summary>
     private async Task<bool> RecordingStillUndecidedAsync(int recordingId, string pendingDownloadId) =>
-        !await _db.PendingImports.AnyAsync(pending => pending.DownloadId == pendingDownloadId) &&
+        !await _db.PendingImports.AnyAsync(pending => pending.DownloadId == pendingDownloadId &&
+            (pending.Status == PendingImportStatus.Pending || pending.Status == PendingImportStatus.Importing)) &&
         await _db.DvrRecordings.AsNoTracking().AnyAsync(r =>
             r.Id == recordingId && r.Status == DvrRecordingStatus.Completed);
 
@@ -1319,4 +1460,6 @@ public enum RecordingImportOutcome
     NotImported,
     /// <summary>Another sweep, import or the retention prune works on the recording now.</summary>
     InUse,
+    /// <summary>A longer recording of the same window was imported instead.</summary>
+    Superseded,
 }

@@ -648,7 +648,11 @@ public static class SearchNormalizationService
             var eventName = WrestlingEventNames.FirstOrDefault(name => ContainsIdentityPhrase(evt, name));
             if (eventName == null)
             {
-                return CombatIdentityMatch.Unknown;
+                // Named cards outside the list match on their own words. A
+                // missing word stays Unknown because releases drop place words.
+                return HasNamedWrestlingCardIdentity(release, releaseTitle, evt, eventTitle, leagueName)
+                    ? CombatIdentityMatch.Match
+                    : CombatIdentityMatch.Unknown;
             }
 
             if (eventName == "wrestlemania" &&
@@ -954,6 +958,47 @@ public static class SearchNormalizationService
                 EventPartDetector.DetectAewEventType(eventTitle) == EventPartDetector.AewEventType.Weekly,
             _ => WeeklyWrestlingEventPattern.IsMatch(NormalizeCombatIdentity(eventTitle))
         };
+    }
+
+    private static bool HasNamedWrestlingCardIdentity(
+        string release,
+        string releaseTitle,
+        string evt,
+        string eventTitle,
+        string? leagueName)
+    {
+        var tokens = evt.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (tokens.Any(token =>
+                int.TryParse(token, out _) && !Regex.IsMatch(token, @"^(?:19|20)\d{2}$")))
+        {
+            return false;
+        }
+
+        var identity = evt;
+        foreach (var qualifier in WrestlingSidePackageQualifiers)
+        {
+            identity = identity.Replace(qualifier, " ");
+        }
+        // Roman-numeral editions stay in the word list. The phrase boundary in
+        // ContainsIdentityPhrase rejects a differing edition, XI against XII.
+        var words = identity.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Where(word => (word.Length >= 3 || Regex.IsMatch(word, @"^[ivxlc]+$")) &&
+                           word is not "aew" and not "wwe" and not "the" and not "and")
+            .ToArray();
+        if (words.Length == 0)
+        {
+            return false;
+        }
+        if (words.Any(word => !ContainsIdentityPhrase(release, word)))
+        {
+            return false;
+        }
+        if (GetWrestlingSidePackage(evt) != GetWrestlingSidePackage(release))
+        {
+            return false;
+        }
+        return !IsWeeklyWrestlingEvent(eventTitle, leagueName) ||
+               HasWeeklyWrestlingEpisodeIdentity(releaseTitle, eventTitle);
     }
 
     private static int GetWrestlingSidePackage(string value)

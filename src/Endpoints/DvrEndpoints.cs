@@ -395,11 +395,21 @@ app.MapGet("/api/events/{eventId:int}/channels/candidates", async (
 });
 
 // Import a completed DVR recording to the event library
-app.MapPost("/api/dvr/recordings/{recordingId:int}/import", async (int recordingId, EventDvrService eventDvrService) =>
+app.MapPost("/api/dvr/recordings/{recordingId:int}/import", async (int recordingId, EventDvrService eventDvrService, SportarrDbContext db) =>
 {
     var outcome = await eventDvrService.ImportCompletedRecordingWithOutcomeAsync(recordingId);
     if (outcome == RecordingImportOutcome.InUse)
         return Results.Conflict(new { error = "This recording is being imported." });
+    if (outcome == RecordingImportOutcome.Superseded)
+    {
+        // A longer piece of the same window was imported instead. The
+        // recording's stored message names it, so the reply can too.
+        var message = await db.DvrRecordings.AsNoTracking()
+            .Where(r => r.Id == recordingId)
+            .Select(r => r.ErrorMessage)
+            .FirstOrDefaultAsync();
+        return Results.Ok(new { success = true, superseded = true, message });
+    }
     if (outcome != RecordingImportOutcome.Imported)
         return Results.BadRequest(new { error = "Could not import recording. Check that the recording is completed and has an associated event." });
     return Results.Ok(new { success = true });
@@ -696,6 +706,7 @@ app.MapGet("/api/dvr/settings", async (ConfigService configService) =>
         overtimeMaxExtensionMinutes = config.DvrOvertimeMaxExtensionMinutes,
         earlyFinishGuardEnabled = config.DvrEarlyFinishGuardEnabled,
         earlyFinishBufferMinutes = Math.Clamp(config.DvrEarlyFinishBufferMinutes, 0, 60),
+        unrecordedWarningHours = Math.Clamp(config.DvrUnrecordedWarningHours, 1, 72),
         motorsportSeriesTimingEnabled = config.DvrMotorsportSeriesTimingEnabled,
         reresolveChannelsEnabled = config.DvrReresolveChannelsEnabled,
         reresolveLockMinutes = config.DvrReresolveLockMinutes,
@@ -750,6 +761,12 @@ app.MapPut("/api/dvr/settings", async (HttpRequest request, ConfigService config
     if (hasEarlyFinishBuffer && (earlyFinishBuffer.ValueKind != JsonValueKind.Number ||
         !earlyFinishBuffer.TryGetInt32(out earlyFinishBufferMinutes)))
         return Results.BadRequest(new { error = "earlyFinishBufferMinutes must be an integer." });
+
+    var hasUnrecordedHours = settings.TryGetProperty("unrecordedWarningHours", out var unrecordedHours);
+    var unrecordedWarningHours = 0;
+    if (hasUnrecordedHours && (unrecordedHours.ValueKind != JsonValueKind.Number ||
+        !unrecordedHours.TryGetInt32(out unrecordedWarningHours)))
+        return Results.BadRequest(new { error = "unrecordedWarningHours must be an integer." });
 
     var hasSeriesTiming = settings.TryGetProperty("motorsportSeriesTimingEnabled", out var seriesTiming);
     if (hasSeriesTiming && seriesTiming.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
@@ -818,6 +835,8 @@ app.MapPut("/api/dvr/settings", async (HttpRequest request, ConfigService config
         config.DvrEarlyFinishGuardEnabled = earlyFinishGuard.GetBoolean();
     if (hasEarlyFinishBuffer)
         config.DvrEarlyFinishBufferMinutes = Math.Clamp(earlyFinishBufferMinutes, 0, 60);
+    if (hasUnrecordedHours)
+        config.DvrUnrecordedWarningHours = Math.Clamp(unrecordedWarningHours, 1, 72);
     if (hasSeriesTiming)
         config.DvrMotorsportSeriesTimingEnabled = seriesTiming.GetBoolean();
 

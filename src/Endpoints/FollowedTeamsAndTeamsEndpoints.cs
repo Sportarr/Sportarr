@@ -5,8 +5,10 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Sportarr.Api.Data;
 using Sportarr.Api.Models;
+using Sportarr.Api.Models.Requests;
 using Sportarr.Api.Services;
 using Sportarr.Api.Services.Interfaces;
+using Sportarr.Api.Validators;
 using System.Text.Json;
 
 namespace Sportarr.Api.Endpoints;
@@ -603,6 +605,26 @@ app.MapPut("/api/teams/{id:int}/aliases", async (int id, System.Text.Json.JsonEl
 
     return Results.Ok(new { team.Id, userAliases = team.UserAliases });
 });
+
+// API: Update a team's recording priority rank (issue #504). Local-only
+// field the metadata sync never writes. Under the Preempt conflict policy
+// the lowest-ranked overlapping recording gives its stream slot to a
+// higher-ranked event.
+app.MapPut("/api/teams/{id:int}/priority", async (int id, UpdateTeamPriorityRequest request, SportarrDbContext db, ILogger<Program> logger) =>
+{
+    var team = await db.Teams.FindAsync(id);
+    if (team == null)
+    {
+        return Results.NotFound(new { error = "Team not found" });
+    }
+
+    team.Priority = request.Priority;
+    await db.SaveChangesAsync();
+
+    logger.LogInformation("[TEAMS] Updated recording priority for '{Team}': {Priority}", team.Name, team.Priority);
+
+    return Results.Ok(new { team.Id, team.Priority });
+}).WithRequestValidation<UpdateTeamPriorityRequest>();
 
 // API: Get team by ID
 app.MapGet("/api/teams/{id:int}", async (int id, SportarrDbContext db) =>

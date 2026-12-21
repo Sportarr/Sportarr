@@ -110,7 +110,8 @@ interface AddLeagueModalProps {
     automaticMissingEnabled: boolean,
     automaticMissingMaxAgeDays: number,
     automaticUpgradeEnabled: boolean,
-    automaticUpgradeMaxAgeDays: number
+    automaticUpgradeMaxAgeDays: number,
+    priority?: number
   ) => void;
   isAdding: boolean;
   editMode?: boolean;
@@ -144,6 +145,9 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
   const [enableDvr, setEnableDvr] = useState(true);
   const [qualityProfileId, setQualityProfileId] = useState<number | null>(null);
   const [retentionDays, setRetentionDays] = useState(0);
+  // Recording priority rank for DVR stream-slot conflicts (issue #504).
+  // Edit-only: a new league starts at the default 0 like every other rank.
+  const [leaguePriority, setLeaguePriority] = useState(0);
   // Per-league automatic acquisition windows (issue #281). Defaults keep
   // the pre-window behaviour: enabled, unlimited.
   const [acquisitionPolicy, setAcquisitionPolicy] = useState<AcquisitionPolicyValues>({
@@ -502,6 +506,7 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
         monitorType: existingLeague.monitorType,
         qualityProfileId: existingLeague.qualityProfileId,
         retentionDays: existingLeague.retentionDays,
+        priority: existingLeague.priority,
         automaticMissingEnabled: existingLeague.automaticMissingEnabled,
         automaticMissingMaxAgeDays: existingLeague.automaticMissingMaxAgeDays,
         automaticUpgradeEnabled: existingLeague.automaticUpgradeEnabled,
@@ -539,6 +544,7 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
       setMonitorType(existingLeague.monitorType || 'All');
       setQualityProfileId(existingLeague.qualityProfileId || null);
       setRetentionDays(existingLeague.retentionDays || 0);
+      setLeaguePriority(existingLeague.priority ?? 0);
       // A league saved before the windows existed reports the defaults,
       // which is what it was doing: enabled, unlimited.
       setAcquisitionPolicy({
@@ -686,6 +692,7 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
       setPreseasonTeamMode('Off');
       setQualityProfileId(qualityProfiles.length > 0 ? qualityProfiles[0].id : null);
       setRetentionDays(0);
+      setLeaguePriority(0);
       setAcquisitionPolicy({
         missingEnabled: true,
         missingMaxAgeDays: 0,
@@ -939,7 +946,8 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
       acquisitionPolicy.missingEnabled,
       acquisitionPolicy.missingMaxAgeDays,
       acquisitionPolicy.upgradeEnabled,
-      acquisitionPolicy.upgradeMaxAgeDays
+      acquisitionPolicy.upgradeMaxAgeDays,
+      leaguePriority
     );
   };
 
@@ -1199,7 +1207,7 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
                           <div>
                             <div className="text-sm font-semibold text-white">Special events</div>
                             <div className="text-xs text-gray-400 mt-1">
-                              Choose which teams to follow for each part of the season. Off removes events without files after the next sync. Events you chose yourself stay.
+                              Choose which teams to follow for each part of the season. Off keeps the games in the schedule but does not monitor them.
                             </div>
                           </div>
                           <label className="block text-sm font-medium text-white">
@@ -1254,7 +1262,7 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
                           <div>
                             <div className="text-sm font-semibold text-white">League event visibility</div>
                             <p id="league-event-visibility-description" className="mt-1 text-xs text-gray-400">
-                              Store and show events outside your selected teams. These extra events stay unmonitored and use database space. Finals, postseason, and preseason set to Off remain excluded.
+                              Store and show events outside your selected teams. These extra events stay unmonitored and use database space.
                             </p>
                           </div>
                           <label className="flex min-h-11 items-center gap-3 py-3 cursor-pointer text-sm font-medium text-white">
@@ -1772,6 +1780,31 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
                     upgradeMaxAgeDays={acquisitionPolicy.upgradeMaxAgeDays}
                     onValuesChange={setAcquisitionPolicy}
                   />
+
+                  {/* Recording Priority (issue #504), edit-only */}
+                  {editMode && (
+                    <div className="mb-4">
+                      <label className="block text-sm font-medium text-gray-300 mb-2">
+                        Recording Priority
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          value={leaguePriority}
+                          onChange={(e) => setLeaguePriority(Math.max(0, Math.min(100, Number(e.target.value) || 0)))}
+                          className="w-28 px-3 py-2 bg-black border border-red-900/30 rounded-lg text-white focus:outline-none focus:border-red-600 focus:ring-1 focus:ring-red-600"
+                        />
+                        <span className="text-sm text-gray-400">0-100, higher wins</span>
+                      </div>
+                      <p className="text-xs text-gray-400 mt-2">
+                        Used when the DVR conflict policy is Preempt. An event's rank is the
+                        highest of its home team, away team and this league, and the
+                        lowest-ranked overlapping recording gives up its stream slot.
+                      </p>
+                    </div>
+                  )}
 
                   {/* Search Options */}
                   <div className="space-y-3">

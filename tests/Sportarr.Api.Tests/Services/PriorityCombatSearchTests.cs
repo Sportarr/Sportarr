@@ -116,6 +116,29 @@ public class PriorityCombatReleaseMatchingTests
     }
 
     [Theory]
+    [InlineData("AEW.Worlds.End.2026.12.19.MyAEW.1080p.WEB.H264-XWT")]
+    [InlineData("AEW.Worlds.End.2026.MyAEW.1080p.WEB.H264-XWT")]
+    [InlineData("AEW.Worlds.End.2026.720p.WEB.MYAEW.H264-SATHACK")]
+    public void NamedPpvReleaseMatchesTheNamedEvent(string releaseTitle)
+    {
+        var result = _service.ValidateRelease(
+            Release(releaseTitle),
+            CombatEvent("AEW", "Worlds End", new DateTime(2026, 12, 19)));
+
+        result.IsMatch.Should().BeTrue(string.Join("; ", result.Rejections));
+    }
+
+    [Fact]
+    public void AnotherNamedPpvDoesNotMatchTheMonitoredNamedEvent()
+    {
+        var result = _service.ValidateRelease(
+            Release("AEW.All.Out.2026.MyAEW.1080p.WEB.H264-XWT"),
+            CombatEvent("AEW", "Worlds End", new DateTime(2026, 12, 19)));
+
+        result.IsMatch.Should().BeFalse();
+    }
+
+    [Theory]
     [InlineData("PFL Austin Johnny Eblen vs Kasanganay 2", "PFL.Austin.2026.1080p.WEB.H264")]
     [InlineData("PFL San Diego Eblen vs Josh Kasanganay", "PFL.San.Diego.2026.1080p.WEB.H264")]
     public void PflCardNamedReleaseMatchesAsymmetricFighterMetadata(
@@ -456,6 +479,41 @@ public class PriorityCombatScoringTests
         DownloadUrl = "http://fixture.invalid/" + title,
         Indexer = "Fixture"
     };
+
+    [Theory]
+    [InlineData("AEW.Worlds.End.2026.12.19.MyAEW.1080p.WEB.H264-XWT", "Worlds End", true)]
+    [InlineData("AEW.Worlds.End.2026.MyAEW.1080p.WEB.H264-XWT", "Worlds End", true)]
+    [InlineData("AEW.Battle.Of.The.Belts.XI.2026.1080p.WEB.H264-XWT", "Battle Of The Belts XI", true)]
+    [InlineData("AEW.All.Out.2026.MyAEW.1080p.WEB.H264-XWT", "Worlds End", false)]
+    [InlineData("AEW.Grand.Slam.2026.1080p.WEB.H264-XWT", "Grand Slam Australia", false)]
+    public void NamedCardIdentityComesFromTheEventTitleWords(
+        string releaseTitle,
+        string eventTitle,
+        bool expectedMatch)
+    {
+        var identity = SearchNormalizationService.EvaluateCombatIdentity(
+            releaseTitle, eventTitle, "AEW", "Combat");
+
+        if (expectedMatch)
+        {
+            identity.Should().Be(CombatIdentityMatch.Match);
+        }
+        else
+        {
+            identity.Should().Be(CombatIdentityMatch.Unknown);
+        }
+    }
+
+    [Theory]
+    [InlineData("AEW.Battle.Of.The.Belts.XII.2026.1080p.WEB.H264-XWT", "Battle Of The Belts XI")]
+    [InlineData("AEW.Worlds.End.Zero.Hour.2026.1080p.WEB.H264-XWT", "Worlds End")]
+    public void EditionOrSidePackageReleaseDoesNotGainTheNamedCardIdentity(
+        string releaseTitle,
+        string eventTitle)
+    {
+        SearchNormalizationService.EvaluateCombatIdentity(releaseTitle, eventTitle, "AEW", "Combat")
+            .Should().NotBe(CombatIdentityMatch.Match);
+    }
 
     [Theory]
     [InlineData("Boxing.Fury.vs.Usyk.1080p.WEB.DDP5.1.H264")]

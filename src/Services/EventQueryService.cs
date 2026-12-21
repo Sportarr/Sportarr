@@ -282,8 +282,11 @@ public class EventQueryService
             }
             queryType = "LeagueReleaseName";
         }
-        // Check if this is a motorsport event (checks sport, league, AND event title)
-        else if (IsMotorsport(sport, leagueName, evt.Title))
+        // Motorsport by sport and league name first, then wrestling, then
+        // the title-only Grand Prix fallback. A wrestling promotion can
+        // title an event "5STAR Grand Prix Day 15", and the title fallback
+        // must not send it to the motorsport builder before wrestling sees it.
+        else if (IsMotorsport(sport, leagueName))
         {
             BuildMotorsportQueries(evt, leagueName, queries);
             queryType = "Motorsport";
@@ -292,6 +295,11 @@ public class EventQueryService
         {
             BuildWrestlingQueries(evt, leagueName, queries);
             queryType = "Wrestling";
+        }
+        else if (IsMotorsportByTitle(evt.Title))
+        {
+            BuildMotorsportQueries(evt, leagueName, queries);
+            queryType = "Motorsport";
         }
         else if (IsFightingSport(sport, leagueName))
         {
@@ -400,7 +408,8 @@ public class EventQueryService
         SearchTemplateList.Parse(customTemplate).Count == 0;
 
     /// <summary>
-    /// Check if this is a wrestling show (WWE, AEW) — needs date-based queries, not event-number queries.
+    /// Check if this is a wrestling show (WWE, AEW, or a league named for a
+    /// promotion). It needs date-based queries, not event-number queries.
     /// Must be checked BEFORE IsFightingSport since wrestling was previously grouped with fighting.
     /// </summary>
     private bool IsWrestling(string sport, string? leagueName)
@@ -409,7 +418,15 @@ public class EventQueryService
         var sportLower = sport.ToLowerInvariant();
         var leagueLower = leagueName?.ToLowerInvariant() ?? "";
 
-        return wrestlingKeywords.Any(k => sportLower.Contains(k) || leagueLower.Contains(k));
+        if (wrestlingKeywords.Any(k => sportLower.Contains(k) || leagueLower.Contains(k)))
+        {
+            return true;
+        }
+
+        // Whole words only. Substring matching would read "roh" inside
+        // "EuroHockey" and "tna" inside "Vietnam" as a promotion, and this
+        // check runs before the team-sport check.
+        return MatchesWrestlingPromotion(leagueName);
     }
 
     /// <summary>
@@ -801,11 +818,24 @@ public class EventQueryService
         ("CMLL", new[] { "CMLL" }),
         ("AAA", new[] { "AAA", "Lucha Libre AAA" }),
         ("wXw", new[] { "wXw", "Westside Xtreme" }),
+        ("RevPro", new[] { "RevPro", "RPW" }),
         ("PROGRESS", new[] { "PROGRESS Wrestling" }),
     };
 
     private static readonly string WrestlingOrgPrefixPattern =
         "^(?:" + string.Join("|", WrestlingPromotions.SelectMany(p => p.Aliases).Select(Regex.Escape)) + @")\s+";
+
+    private static readonly Regex WrestlingPromotionAliasPattern = new(
+        @"\b(?:" + string.Join("|", WrestlingPromotions.SelectMany(p => p.Aliases).Select(Regex.Escape)) + @")\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>
+    /// True when the league name carries a wrestling promotion alias as a
+    /// whole word. Leagues named for a promotion, like "ROH" or "RevPro",
+    /// run the show under a sport the keywords never see, such as Combat.
+    /// </summary>
+    internal static bool MatchesWrestlingPromotion(string? leagueName) =>
+        !string.IsNullOrWhiteSpace(leagueName) && WrestlingPromotionAliasPattern.IsMatch(leagueName);
 
     /// <summary>
     /// Specials whose names carry a weekly show's word. "Strong Style Evolved"
@@ -874,7 +904,8 @@ public class EventQueryService
             { "AEW", new[] { "Dynamite", "Rampage", "Collision", "Dark", "Elevation" } },
             { "TNA", new[] { "Impact", "Xplosion" } },
             { "NJPW", new[] { "Strong" } },
-            { "ROH", new[] { "Honor Club", "ROH TV" } },
+            // Hub titles say "HonorClub", one word. Releases say "Honor Club".
+            { "ROH", new[] { "Honor Club", "HonorClub", "ROH TV" } },
             { "MLW", new[] { "Fusion", "Underground" } },
             { "NWA", new[] { "Powerrr" } },
         };
@@ -892,6 +923,7 @@ public class EventQueryService
                     {
                         "Monday Night Raw" => "RAW",
                         "Friday Night SmackDown" => "SmackDown",
+                        "HonorClub" => "Honor Club",
                         _ => show
                     };
                     break;
@@ -1627,30 +1659,29 @@ public class EventQueryService
     }
 
     /// <summary>
-    /// Check if this is a motorsport event.
-    /// Checks sport, league name, and event title for motorsport indicators.
+    /// Check if this is a motorsport event by sport or league name.
     /// </summary>
-    private bool IsMotorsport(string sport, string? leagueName, string? eventTitle = null)
+    private bool IsMotorsport(string sport, string? leagueName)
     {
         var motorsportKeywords = new[] { "motorsport", "racing", "formula", "nascar", "indycar", "motogp", "f1", "grand prix", "gp" };
         var sportLower = sport.ToLowerInvariant();
         var leagueLower = leagueName?.ToLowerInvariant() ?? "";
+
+        return motorsportKeywords.Any(k => sportLower.Contains(k) || leagueLower.Contains(k));
+    }
+
+    /// <summary>
+    /// Grand Prix in the event title is a strong motorsport indicator, even
+    /// when the sport and league names say nothing. Checked after wrestling,
+    /// because a promotion titles its events the same way ("5STAR Grand Prix
+    /// Day 15").
+    /// </summary>
+    private static bool IsMotorsportByTitle(string? eventTitle)
+    {
         var titleLower = eventTitle?.ToLowerInvariant() ?? "";
 
-        // Check sport and league first
-        if (motorsportKeywords.Any(k => sportLower.Contains(k) || leagueLower.Contains(k)))
-            return true;
-
-        // Also check event title as fallback - catches "Qatar Grand Prix" even if sport/league is generic
-        if (!string.IsNullOrEmpty(titleLower))
-        {
-            // Grand Prix is a strong indicator of motorsport
-            if (titleLower.Contains("grand prix") || titleLower.Contains("gp sprint") ||
-                titleLower.Contains("gp qualifying") || titleLower.Contains("gp race"))
-                return true;
-        }
-
-        return false;
+        return titleLower.Contains("grand prix") || titleLower.Contains("gp sprint") ||
+            titleLower.Contains("gp qualifying") || titleLower.Contains("gp race");
     }
 
     private static bool IsNflLeague(string? leagueName, string? leagueExternalId)
