@@ -582,10 +582,10 @@ public class HealthCheckService
                     Level = HealthCheckLevel.Warning,
                     Message = "Trusted proxies are not set",
                     Details = (config.ExternalAuthLegacyProxyTrust
-                                  ? "External authentication accepts sign-in headers from any local network address. " +
-                                    "Until you set Trusted proxies, devices on your network can open Sportarr without signing in. "
-                                  : "External authentication ignores all sign-in headers. ") +
-                              "Enter the address of your reverse proxy in Settings > General > Security > Trusted proxies."
+                                  ? "Sportarr no longer accepts sign-in headers from any local network address. "
+                                  : "") +
+                              "External sign-in headers are refused until Trusted proxies is set. " +
+                              "Stop Sportarr, add the address of your reverse proxy to TrustedProxies in config.xml, then start Sportarr."
                 });
             }
 
@@ -677,17 +677,22 @@ public class HealthCheckService
             // that is gone or empty keeps its stamp, like the disk scan leaves
             // it: the share is down, and checking its files one by one would
             // stall the pass on a dead mount.
+            bool SeenOnDisk(string? path)
+            {
+                if (RootFolderReachability.RootOf(path, rootPaths) is string root
+                    && unreachableRoots.Contains(root))
+                    return false;
+                return (!LibraryPathFilter.IsExcluded(path, config.RecycleBin)
+                     || FileParking.IsParkedPath(path))
+                    && File.Exists(path);
+            }
+
             var reset = 0;
             try
             {
                 foreach (var file in stamped)
                 {
-                    if (RootFolderReachability.RootOf(file.FilePath, rootPaths) is string root
-                        && unreachableRoots.Contains(root))
-                        continue;
-                    if ((!LibraryPathFilter.IsExcluded(file.FilePath, config.RecycleBin)
-                         || FileParking.IsParkedPath(file.FilePath))
-                        && File.Exists(file.FilePath))
+                    if (SeenOnDisk(file.FilePath))
                     {
                         file.MarkPresent();
                         file.LastVerified = DateTime.UtcNow;
@@ -697,14 +702,39 @@ public class HealthCheckService
                 }
                 if (reset > 0)
                     await _db.SaveChangesAsync();
+
+                // A present file of the same part replaces the missing record,
+                // so Refresh drops that record like the disk scan does.
+                var rows = await DiskScanService.LoadEventFileRowsAsync(_db, CancellationToken.None);
+                var pruneHeld = config.EventFileMissingDeleteAfterDays > 0
+                    ? DiskScanService.MassPruneRoots(rows.Select(r => ((string?)r.FilePath, !r.Exists)), rootPaths)
+                    : new Dictionary<string, (int Missing, int Total)>();
+                bool IsHeld(string? path) =>
+                    RootFolderReachability.RootOf(path, rootPaths) is string root
+                    && (unreachableRoots.Contains(root) || pruneHeld.ContainsKey(root));
+
+                // The reset rechecked only the stamped rows, so a present row's
+                // stored Exists can be stale. This pass re-reads the disk for
+                // the present rows of the events a missing record could match,
+                // and only those rows hold a part.
+                var missingEventIds = rows.Where(r => !r.Exists).Select(r => r.EventId).ToHashSet();
+                var vouched = rows
+                    .Where(r => r.Exists && missingEventIds.Contains(r.EventId) && SeenOnDisk(r.FilePath))
+                    .Select(r => r.Id)
+                    .ToHashSet();
+                var removed = await DiskScanService.PruneRedundantMissingRowsAsync(
+                    _db, rows.Where(r => !r.Exists || vouched.Contains(r.Id)).ToList(), IsHeld, CancellationToken.None);
+                if (removed > 0)
+                    _logger.LogDebug("[Health] Removed {Count} missing file record(s) whose part another file on disk now holds", removed);
             }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "[Health] Could not clear restored files");
-                reset = 0;
             }
 
-            vanishedCount = stamped.Count - reset;
+            vanishedCount = await _db.EventFiles
+                .Where(f => !f.Exists && f.MissingSince != null)
+                .CountAsync();
         }
         else
         {

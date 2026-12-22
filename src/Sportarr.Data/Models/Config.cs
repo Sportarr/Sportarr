@@ -31,10 +31,10 @@ public class Config
     public string TrustedProxies { get; set; } = "";
 
     /// <summary>
-    /// External authentication was on before Trusted proxies existed. While
-    /// the list is empty, these installs keep trusting any private-network
-    /// peer, so an upgrade does not lock them out. A health warning asks
-    /// for the list. Set once by the settings upgrade, cleared by a save.
+    /// External authentication was on before Trusted proxies existed. This
+    /// marker grants no trust. It only selects the health warning text that
+    /// tells the user that sign-in headers are now refused. Set once by the
+    /// settings upgrade, cleared by a save.
     /// </summary>
     public bool ExternalAuthLegacyProxyTrust { get; set; } = false;
 

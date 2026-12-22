@@ -5,9 +5,9 @@ Generates a self-hosted star history SVG chart from real stargazer data.
 GitHub restricts the stargazers-with-timestamps endpoint to a repo's own
 admins/collaborators, so the live badges third-party sites used to embed
 (e.g. api.star-history.com/svg) render blank for outside viewers now. This
-script runs inside the repo's own GitHub Actions workflow, where the
-default GITHUB_TOKEN already has that access, fetches the real stargazer
-timeline, and renders a static SVG that gets committed to the repo - no
+script runs inside the repo's own GitHub Actions workflow with the repo
+PAT, which has that access, fetches the real stargazer timeline, and
+renders a static SVG that gets committed to the repo - no
 external service, no write access handed to a third party.
 
 Stdlib only, no pip install needed.

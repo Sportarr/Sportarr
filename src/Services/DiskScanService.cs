@@ -638,7 +638,12 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
 
         try
         {
-            await PruneRedundantMissingRowsAsync(db, IsHeld, cancellationToken);
+            var rows = await LoadEventFileRowsAsync(db, cancellationToken);
+            var pruned = await PruneRedundantMissingRowsAsync(db, rows, IsHeld, cancellationToken);
+            if (pruned > 0)
+                _logger.LogInformation(
+                    "[Disk Scan] Removed {Count} missing file record(s) whose part another file on disk now holds",
+                    pruned);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -707,18 +712,33 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
     }
 
     /// <summary>
+    /// One EventFiles row as the prune step sees it.
+    /// </summary>
+    internal sealed record EventFileRow(int Id, int EventId, string FilePath, bool Exists, int? PartNumber, string? PartName);
+
+    /// <summary>
+    /// Loads the rows the prune step decides with, one per EventFiles record.
+    /// </summary>
+    internal static async Task<List<EventFileRow>> LoadEventFileRowsAsync(
+        SportarrDbContext db, CancellationToken cancellationToken) =>
+        (await db.EventFiles.AsNoTracking()
+            .Select(ef => new { ef.Id, ef.EventId, ef.FilePath, ef.Exists, ef.PartNumber, ef.PartName })
+            .ToListAsync(cancellationToken))
+        .Select(r => new EventFileRow(r.Id, r.EventId, r.FilePath, r.Exists, r.PartNumber, r.PartName))
+        .ToList();
+
+    /// <summary>
     /// Remove missing file records whose part a present record already holds.
     /// A file on disk fills the part, so the missing record only records a
     /// replaced file. A record under a held root stays, because its share can
-    /// come back with the file.
+    /// come back with the file. The caller passes the rows it vouches for:
+    /// a present row whose file the disk has not confirmed stays out, because
+    /// a stored Exists flag can be stale between scans.
     /// </summary>
-    private async Task<int> PruneRedundantMissingRowsAsync(
-        SportarrDbContext db, Func<string?, bool> isHeld, CancellationToken cancellationToken)
+    internal static async Task<int> PruneRedundantMissingRowsAsync(
+        SportarrDbContext db, IReadOnlyList<EventFileRow> rows,
+        Func<string?, bool> isHeld, CancellationToken cancellationToken)
     {
-        var rows = await db.EventFiles
-            .Select(ef => new { ef.Id, ef.EventId, ef.FilePath, ef.Exists, ef.PartNumber, ef.PartName })
-            .ToListAsync(cancellationToken);
-
         var presentParts = new HashSet<(int EventId, string Key)>();
         foreach (var row in rows.Where(r => r.Exists))
             presentParts.Add((row.EventId, PartKeyOf(row.PartNumber, row.PartName)));
@@ -735,13 +755,7 @@ public class DiskScanService : BackgroundService, IAsyncDisposable
             .Where(ef => redundantIds.Contains(ef.Id))
             .ToListAsync(cancellationToken);
         db.EventFiles.RemoveRange(doomed);
-        var removed = await db.SaveChangesAsync(cancellationToken);
-
-        if (removed > 0)
-            _logger.LogInformation(
-                "[Disk Scan] Removed {Count} missing file record(s) whose part another file on disk now holds",
-                removed);
-        return removed;
+        return await db.SaveChangesAsync(cancellationToken);
     }
 
     private static string PartKeyOf(int? partNumber, string? partName) =>

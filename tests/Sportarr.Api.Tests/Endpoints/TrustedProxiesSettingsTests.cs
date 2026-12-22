@@ -271,20 +271,37 @@ public class TrustedProxiesSettingsTests
         (await server.ConfigAsync()).TrustedProxies.Should().Be("172.18.0.2");
     }
 
-    [Fact]
-    public async Task An_existing_external_install_can_still_save_with_an_empty_list()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task An_existing_external_install_can_still_save_with_an_empty_list(bool legacy)
     {
-        await using var server = await SettingsServer.StartAsync(LegacyExternalConfig);
+        await using var server = await SettingsServer.StartAsync(
+            $"<AuthenticationMethod>external</AuthenticationMethod><ExternalAuthLegacyProxyTrust>{legacy.ToString().ToLowerInvariant()}</ExternalAuthLegacyProxyTrust>");
 
         using var response = await server.SaveSecurityAsync(_ => { });
 
         response.IsSuccessStatusCode.Should().BeTrue(await response.Content.ReadAsStringAsync());
-        (await server.ConfigAsync()).ExternalAuthLegacyProxyTrust.Should().BeTrue();
-        (await server.SecurityAsync())["legacyProxyTrust"]!.GetValue<bool>().Should().BeTrue();
+        (await server.ConfigAsync()).ExternalAuthLegacyProxyTrust.Should().Be(legacy);
+        (await server.SecurityAsync())["legacyProxyTrust"]!.GetValue<bool>().Should().Be(legacy);
     }
 
     [Fact]
-    public async Task Setting_a_list_ends_the_legacy_trust()
+    public async Task An_upgraded_install_cannot_save_a_list_from_a_direct_browser()
+    {
+        await using var server = await SettingsServer.StartAsync(LegacyExternalConfig);
+
+        // This browser is not behind the listed proxy, so the save would
+        // lock it out.
+        using var response = await server.SaveFromBrowserAsync(s => s["trustedProxies"] = "172.18.0.2", "192.168.1.9");
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await response.Content.ReadAsStringAsync()).Should().Contain("Saving would lock you out");
+        (await server.ConfigAsync()).TrustedProxies.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Setting_a_list_clears_the_legacy_marker()
     {
         await using var server = await SettingsServer.StartAsync(LegacyExternalConfig);
 
@@ -296,7 +313,7 @@ public class TrustedProxiesSettingsTests
     }
 
     [Fact]
-    public async Task Turning_external_off_ends_the_legacy_trust()
+    public async Task Turning_external_off_clears_the_legacy_marker()
     {
         await using var server = await SettingsServer.StartAsync(LegacyExternalConfig);
 

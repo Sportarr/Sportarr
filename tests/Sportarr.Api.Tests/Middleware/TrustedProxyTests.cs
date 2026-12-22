@@ -10,10 +10,14 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Sportarr.Api.Authentication;
+using FluentValidation;
 using Sportarr.Api.Data;
+using Sportarr.Api.Endpoints;
 using Sportarr.Api.Middleware;
 using Sportarr.Api.Models;
 using Sportarr.Api.Services;
+using Sportarr.Api.Tests.Endpoints;
+using Sportarr.Api.Validators;
 using Xunit;
 
 namespace Sportarr.Api.Tests.Middleware;
@@ -111,25 +115,9 @@ public class TrustedProxyTests
     [InlineData("192.168.1.9")]
     [InlineData("::ffff:172.18.0.2")]
     [InlineData("10.0.0.5")]
-    public async Task An_empty_list_with_the_legacy_marker_keeps_trusting_private_peers(string peer)
-    {
-        await using var server = await AuthServer.StartAsync(new SecuritySettings
-        {
-            AuthenticationMethod = "external",
-            AuthenticationRequired = "enabled",
-            TrustedProxies = "",
-            LegacyProxyTrust = true
-        });
-
-        var response = await server.SendAsync(peer, ("Remote-User", "me"));
-
-        response.StatusCode.Should().Be(HttpStatusCode.OK);
-    }
-
-    [Theory]
+    [InlineData("127.0.0.1")]
     [InlineData("8.8.8.8")]
-    [InlineData("::ffff:8.8.8.8")]
-    public async Task The_legacy_marker_never_trusts_a_public_peer(string peer)
+    public async Task An_empty_list_with_the_legacy_marker_trusts_no_peer(string peer)
     {
         await using var server = await AuthServer.StartAsync(new SecuritySettings
         {
@@ -142,6 +130,33 @@ public class TrustedProxyTests
         var response = await server.SendAsync(peer, ("Remote-User", "me"));
 
         response.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await response.Content.ReadAsStringAsync()).Should().Contain("config.xml", "a locked-out user must learn how to recover");
+    }
+
+    // An upgraded install keeps the marker and has no list. A LAN device or
+    // a container must not sign in with a forged header.
+    [Theory]
+    [InlineData("enabled")]
+    [InlineData("disabledforlocaladdresses")]
+    public async Task An_upgraded_install_refuses_a_forged_header_on_the_settings_route(string authRequired)
+    {
+        await using var server = await AuthServer.StartAsync(new SecuritySettings
+        {
+            AuthenticationMethod = "external",
+            AuthenticationRequired = authRequired,
+            TrustedProxies = "",
+            LegacyProxyTrust = true
+        }, "<AuthenticationMethod>external</AuthenticationMethod><ExternalAuthLegacyProxyTrust>true</ExternalAuthLegacyProxyTrust>");
+
+        var forged = await server.SendAsync("10.0.0.5", "/api/settings", ("X-authentik-username", "akadmin"));
+
+        forged.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await forged.Content.ReadAsStringAsync()).Should().NotContain("securitySettings");
+
+        // The route is real. The API key opens it.
+        var withKey = await server.SendAsync("10.0.0.5", "/api/settings", ("X-Api-Key", "testkey"));
+        withKey.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await withKey.Content.ReadAsStringAsync()).Should().Contain("securitySettings");
     }
 
     [Fact]
@@ -192,43 +207,58 @@ public class TrustedProxyTests
         (await server.SendAsync("172.18.0.2", path, ("Remote-User", "me"))).StatusCode.Should().Be(HttpStatusCode.OK);
     }
 
-    [Fact]
-    public async Task With_the_legacy_marker_a_direct_local_caller_keeps_the_exemption()
+    // Any device or container on the network is a local caller.
+    [Theory]
+    [InlineData(true, "192.168.1.9")]
+    [InlineData(false, "192.168.1.9")]
+    [InlineData(true, "127.0.0.1")]
+    [InlineData(false, "::ffff:172.18.0.9")]
+    public async Task Without_a_list_a_direct_local_caller_must_use_the_api_key(bool legacy, string peer)
     {
         await using var server = await AuthServer.StartAsync(new SecuritySettings
         {
             AuthenticationMethod = "external",
             AuthenticationRequired = "disabledforlocaladdresses",
             TrustedProxies = "",
-            LegacyProxyTrust = true
+            LegacyProxyTrust = legacy
         });
 
-        (await server.SendAsync("192.168.1.9", "/page")).StatusCode.Should().Be(HttpStatusCode.OK);
-        // The API itself still needs the key, as before.
-        (await server.SendAsync("192.168.1.9", "/api/probe")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        foreach (var path in new[] { "/page", "/api/probe" })
+        {
+            (await server.SendAsync(peer, path)).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+            (await server.SendAsync(peer, path, ("Remote-User", "me"))).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+            (await server.SendAsync(peer, path, ("X-Api-Key", "testkey"))).StatusCode.Should().Be(HttpStatusCode.OK);
+        }
     }
 
-    // The /initialize.json and page key gate uses this decision.
+    // The page and /initialize.json are public. Only this check protects
+    // the master API key there.
     [Theory]
-    [InlineData("172.18.0.2", false, "192.168.1.9", "disabledforlocaladdresses", false)]
-    [InlineData("172.18.0.2", false, "127.0.0.1", "disabledforlocaladdresses", false)]
-    [InlineData("", true, "192.168.1.9", "disabledforlocaladdresses", true)]
-    [InlineData("", true, "::ffff:127.0.0.1", "disabledforlocaladdresses", true)]
-    [InlineData("", true, "8.8.8.8", "disabledforlocaladdresses", false)]
-    [InlineData("", true, "192.168.1.9", "enabled", false)]
-    public void The_api_key_goes_to_a_direct_local_caller_only_without_a_list(
-        string trustedProxies, bool legacy, string peer, string authRequired, bool expected)
+    [InlineData("", true, "192.168.1.9", false)]
+    [InlineData("", false, "192.168.1.9", false)]
+    [InlineData("", true, "127.0.0.1", false)]
+    [InlineData("10.0.0.5", false, "192.168.1.9", false)]
+    [InlineData("10.0.0.5", false, "10.0.0.5", true)]
+    public async Task Only_a_listed_proxy_with_a_header_or_an_api_key_gets_the_master_key(
+        string trustedProxies, bool legacy, string peer, bool allowedWithHeader)
     {
-        var context = new DefaultHttpContext();
-        context.Connection.RemoteIpAddress = IPAddress.Parse(peer);
-        var security = new SecuritySettings
+        foreach (var required in new[] { "enabled", "disabledforlocaladdresses" })
         {
-            AuthenticationMethod = "external",
-            TrustedProxies = trustedProxies,
-            LegacyProxyTrust = legacy
-        };
+            await using var server = await AuthServer.StartAsync(new SecuritySettings
+            {
+                AuthenticationMethod = "external",
+                AuthenticationRequired = required,
+                TrustedProxies = trustedProxies,
+                LegacyProxyTrust = legacy
+            });
 
-        DynamicAuthenticationMiddleware.ExternalLocalExemptionApplies(context, security, authRequired).Should().Be(expected);
+            async Task<string> Ask(params (string Name, string Value)[] headers)
+                => await (await server.SendAsync(peer, "/initialize.json", headers)).Content.ReadAsStringAsync();
+
+            (await Ask()).Should().Be("false");
+            (await Ask(("Remote-User", "me"))).Should().Be(allowedWithHeader ? "true" : "false");
+            (await Ask(("X-Api-Key", "testkey"))).Should().Be("true");
+        }
     }
 
     [Fact]
@@ -250,12 +280,12 @@ public class TrustedProxyTests
             _client = app.GetTestClient();
         }
 
-        public static async Task<AuthServer> StartAsync(SecuritySettings security)
+        public static async Task<AuthServer> StartAsync(SecuritySettings security, string extraConfig = "")
         {
             var dataPath = Path.Combine(Path.GetTempPath(), $"trusted-proxy-{Guid.NewGuid():N}");
             Directory.CreateDirectory(dataPath);
             await File.WriteAllTextAsync(Path.Combine(dataPath, "config.xml"),
-                "<Config><SettingsUpgradeLevel>999</SettingsUpgradeLevel><ApiKey>testkey</ApiKey></Config>");
+                $"<Config><SettingsUpgradeLevel>999</SettingsUpgradeLevel><ApiKey>testkey</ApiKey>{extraConfig}</Config>");
 
             var builder = WebApplication.CreateBuilder();
             builder.WebHost.UseTestServer();
@@ -269,6 +299,9 @@ public class TrustedProxyTests
             builder.Services.AddSingleton<ConfigService>();
             builder.Services.AddDbContext<SportarrDbContext>(options => options.UseInMemoryDatabase(databaseName));
             builder.Services.AddScoped<SimpleAuthService>();
+            builder.Services.AddScoped<FileFormatManager>();
+            builder.Services.AddValidatorsFromAssemblyContaining<ScheduleDvrRecordingRequestValidator>();
+            builder.Services.AddSingleton<IUpdateMethodSource>(new FakeUpdateMethodSource());
             builder.Services.AddAppAuthentication();
 
             var app = builder.Build();
@@ -299,6 +332,9 @@ public class TrustedProxyTests
             app.UseDynamicAuthentication();
             app.MapGet("/api/probe", () => Results.Ok());
             app.MapGet("/page", () => Results.Ok());
+            app.MapGet("/initialize.json", async (HttpContext context, SportarrDbContext db) =>
+                Results.Json(await ApiKeyExposure.IsAllowedAsync(context, db)));
+            app.MapSettingsEndpoints();
             await app.StartAsync();
             return new AuthServer(app, dataPath);
         }

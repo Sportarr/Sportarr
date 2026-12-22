@@ -91,6 +91,42 @@ Because the whole domain belongs to Sportarr here, one `location /` block that p
 
 **Still see errors after that?** Check that `proxy_pass` points at the container's actual network name and port (`1867`), not `localhost`, and that both containers share a Docker network - the same requirement as reaching a download client.
 
+## External sign-in
+
+**Locked out after an update to 4.1.17 or later?**
+With Authentication Method on External, Sportarr accepts a sign-in only from an address in **Trusted proxies**. An empty list trusts nobody. A connection that skips the proxy is refused, even on your own network. The home page may still open without any data, and other pages say "External authentication required". API keys keep working.
+
+1. Open Sportarr through your reverse proxy once, then stop Sportarr.
+2. Open the newest `sportarr` file in the `logs` folder of the data directory (in Docker, the folder you mapped to `/config`). Find the line with `no trusted auth headers found from` for that moment. The address after it is the one your proxy used. Do not copy the period at the end. The address can start with `::ffff:`, and it works with or without that part. If it is a Docker gateway, read the next question before you use it.
+3. Open `config.xml` in the data directory. Find the `TrustedProxies` line and replace it with this line and your address.
+
+    ```xml
+    <TrustedProxies>172.18.0.2</TrustedProxies>
+    ```
+
+4. Start Sportarr and open it through your reverse proxy.
+
+To avoid the lockout, set **Trusted proxies** on 4.1.16 before you update. It is under **Settings > General > Security**. Open that page through your proxy and choose **Use this connection's address**. If it is a Docker gateway, read the next question before you save. Then choose **Save Changes**.
+
+**What goes in Trusted proxies?**
+The address that Sportarr sees when your proxy connects. Put a comma between several addresses. A range such as `10.0.0.0/24` works too, but it trusts every device and container in the range. List single addresses when you can.
+
+Avoid the address of a Docker gateway. It usually ends in `.1`, such as `172.17.0.1`. Other containers that connect through a published port arrive with that address too, so they could open Sportarr without signing in. Put the proxy and Sportarr on a Docker network that you created with your own subnet. Container names do not work on Docker's default bridge network. Point the proxy at the Sportarr container name and port `1867`. Then use the address that the proxy container has on that network. Docker picks that address unless you set one, so give the container a fixed address.
+
+If your proxy runs on the Docker host itself, the gateway can be the only address Sportarr sees. List it only if you trust everything that can reach the published port.
+
+**Which headers does the proxy send?**
+After the sign-in, your proxy must send the user name in one of these headers: `X-Forwarded-User`, `X-Auth-Request-User`, `Remote-User`, `X-Authentik-Username`, `X-Remote-User` or `X-WebAuth-User`. Without one, Sportarr refuses the connection even from a listed proxy.
+
+Your proxy must also remove all of these headers from client requests. If it lets one through, a client can skip the sign-in.
+
+## Startup
+
+**Sportarr stops at startup and says config.xml could not be loaded?**
+From 4.1.17, Sportarr does not start when it cannot load its settings. Older versions started with the default settings, which have no sign-in. The message gives the reason. For broken XML, it also gives the line and column, for example `(5, 3)`. Correct the file, or check that Sportarr can read it.
+
+If `config.xml.backup` is in the same folder, you can restore that copy. It is the file from before the last save, so check `AuthenticationMethod` in it first. Do not delete `config.xml`. If there is no copy either, Sportarr starts with the default settings.
+
 ## IPTV DVR
 
 **Recordings not scheduling?**

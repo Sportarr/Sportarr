@@ -11,7 +11,6 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
-using Moq;
 
 namespace Sportarr.Api.Tests.Services;
 
@@ -43,13 +42,10 @@ public class DiskScanRedundantMissingRowTests : IDisposable
         return new SportarrDbContext(options);
     }
 
-    private static DiskScanService CreateService() =>
-        new(Mock.Of<IServiceProvider>(), Mock.Of<ILogger<DiskScanService>>());
-
-    private static Task<int> InvokePruneAsync(DiskScanService svc, SportarrDbContext db, Func<string?, bool> isHeld)
+    private static async Task<int> InvokePruneAsync(SportarrDbContext db, Func<string?, bool> isHeld)
     {
-        var method = typeof(DiskScanService).GetMethod("PruneRedundantMissingRowsAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
-        return (Task<int>)method.Invoke(svc, new object[] { db, isHeld, CancellationToken.None })!;
+        var rows = await DiskScanService.LoadEventFileRowsAsync(db, CancellationToken.None);
+        return await DiskScanService.PruneRedundantMissingRowsAsync(db, rows, isHeld, CancellationToken.None);
     }
 
     private static Event MakeEvent(string title, string externalId, int episodeNumber, DateTime eventDate) => new()
@@ -95,7 +91,7 @@ public class DiskScanRedundantMissingRowTests : IDisposable
         db.EventFiles.AddRange(staleDarwin, currentDarwin, melbourneRow);
         await db.SaveChangesAsync();
 
-        var removed = await InvokePruneAsync(CreateService(), db, _ => false);
+        var removed = await InvokePruneAsync(db, _ => false);
 
         removed.Should().Be(1);
         (await db.EventFiles.FindAsync(staleDarwin.Id)).Should().BeNull(
@@ -150,7 +146,7 @@ public class DiskScanRedundantMissingRowTests : IDisposable
         db.EventFiles.AddRange(missingPrelims, presentPrelims, missingMainCard);
         await db.SaveChangesAsync();
 
-        var removed = await InvokePruneAsync(CreateService(), db, _ => false);
+        var removed = await InvokePruneAsync(db, _ => false);
 
         removed.Should().Be(1);
         (await db.EventFiles.FindAsync(missingPrelims.Id)).Should().BeNull(
@@ -158,6 +154,45 @@ public class DiskScanRedundantMissingRowTests : IDisposable
         (await db.EventFiles.FindAsync(presentPrelims.Id)).Should().NotBeNull();
         (await db.EventFiles.FindAsync(missingMainCard.Id)).Should().NotBeNull(
             because: "no present row holds Main Card, so its missing row still reports");
+    }
+
+    [Fact]
+    public async Task RemovesTheRecycleBinRowOfAPartAnotherRowHolds()
+    {
+        using var db = CreateDb();
+        var evt = new Event
+        {
+            Title = "Hull City vs Everton",
+            Sport = "Soccer",
+            EventDate = new DateTime(2026, 12, 13, 15, 0, 0, DateTimeKind.Utc),
+        };
+        db.Events.Add(evt);
+        await db.SaveChangesAsync();
+
+        var recycleBin = Path.Combine(_tempDir, ".Recycle.Bin");
+        Directory.CreateDirectory(recycleBin);
+        var recycledPath = Path.Combine(recycleBin, "returned.mkv");
+        await File.WriteAllTextAsync(recycledPath, "video");
+        var presentPath = Path.Combine(_tempDir, "returned.mkv");
+        await File.WriteAllTextAsync(presentPath, "video");
+
+        var binRow = new EventFile
+        {
+            EventId = evt.Id,
+            FilePath = recycledPath,
+            Exists = false,
+            MissingSince = DateTime.UtcNow.AddDays(-2),
+        };
+        var presentRow = new EventFile { EventId = evt.Id, FilePath = presentPath, Exists = true };
+        db.EventFiles.AddRange(binRow, presentRow);
+        await db.SaveChangesAsync();
+
+        var removed = await InvokePruneAsync(db, _ => false);
+
+        removed.Should().Be(1);
+        (await db.EventFiles.FindAsync(binRow.Id)).Should().BeNull(
+            because: "the present row holds the part, so the bin row only records a replaced file");
+        (await db.EventFiles.FindAsync(presentRow.Id)).Should().NotBeNull();
     }
 
     [Fact]

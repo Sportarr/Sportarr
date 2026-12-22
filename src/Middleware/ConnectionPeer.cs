@@ -67,11 +67,9 @@ public static class ConnectionPeer
 
     /// <summary>
     /// True when the TCP peer is one of the trusted proxies. With an empty
-    /// list no peer is trusted, except on an install that used External
-    /// authentication before the list existed. That install keeps trusting
-    /// private peers until the user sets the list.
+    /// list no peer is trusted.
     /// </summary>
-    public static bool IsTrustedProxy(HttpContext context, string? trustedProxies, bool legacyPrivateTrust)
+    public static bool IsTrustedProxy(HttpContext context, string? trustedProxies)
     {
         var peer = GetPeerAddress(context);
         if (peer == null)
@@ -80,11 +78,6 @@ public static class ConnectionPeer
         }
 
         var networks = SsrfGuard.ParseTrustedProxies(trustedProxies);
-        if (networks.Count > 0)
-        {
-            return SsrfGuard.IsTrustedAddress(peer, networks);
-        }
-
-        return legacyPrivateTrust && !SsrfGuard.IsPublicAddress(peer);
+        return networks.Count > 0 && SsrfGuard.IsTrustedAddress(peer, networks);
     }
 }

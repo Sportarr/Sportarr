@@ -5,15 +5,14 @@ name: Star History
 # GitHub restricts the stargazers-with-timestamps endpoint to a repo's own
 # admins/collaborators now, so the third-party live badge that used to be
 # embedded here (api.star-history.com/svg) renders blank for outside
-# viewers. This workflow runs inside the repo's own Actions run, where the
-# automatic GITHUB_TOKEN already has that access, fetches the real
-# stargazer timeline itself (.github/scripts/generate_star_history.py, no
-# external service), and commits the rendered chart. Deliberately not using
-# a third-party marketplace action for this - the generation step only
-# needs read access to run, and the commit is done with our own script and
-# the same PAT the contributors workflow already uses to push to a
-# protected branch, so no outside action ever holds write access to the
-# repo.
+# viewers. This workflow runs inside the repo's own Actions run, fetches
+# the real stargazer timeline itself with the repo PAT
+# (.github/scripts/generate_star_history.py, no external service), and
+# commits the rendered chart. Deliberately not using
+# a third-party marketplace action for this - both the fetch and the
+# commit use our own script and the same PAT the contributors workflow
+# already uses to push to a protected branch, so no outside action ever
+# holds the token or write access to the repo.
 #
 # Refreshes weekly, and on demand. It used to also run on every `watch`
 # event, so a single new star produced a commit. At two to seven stars a
@@ -42,7 +41,10 @@ jobs:
 
       - name: Generate star history chart
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The stargazer list needs admin or collaborator access.
+          # The read-only GITHUB_TOKEN gets a 403, so use the PAT.
+          # The script sends it only to api.github.com.
+          GITHUB_TOKEN: ${{ secrets.PAT_TOKEN }}
         run: python3 .github/scripts/generate_star_history.py
 
       - name: Commit if changed

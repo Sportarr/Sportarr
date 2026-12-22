@@ -18,6 +18,12 @@ public class ConfigService : IConfigService
 
     // True when config.xml failed to load and the cache holds defaults.
     private bool _usingLoadFailureDefaults;
+
+    /// <summary>
+    /// Why config.xml failed to load, or null when it loaded.
+    /// </summary>
+    public string? LoadError { get; private set; }
+
     private readonly XmlSerializer _serializer;
 
     public ConfigService(IConfiguration configuration, ILogger<ConfigService> logger)
@@ -57,7 +63,7 @@ public class ConfigService : IConfigService
                 var upgraded = ApplyOneTimeUpgrades(_cachedConfig);
                 if (ClearStaleLegacyProxyTrust(_cachedConfig) || upgraded)
                 {
-                    await SaveConfigInternalAsync(_cachedConfig);
+                    await TrySaveUpgradeAsync(_cachedConfig);
                 }
             }
             else if (File.Exists(_configPath + ".backup"))
@@ -80,7 +86,7 @@ public class ConfigService : IConfigService
                 var upgraded = ApplyOneTimeUpgrades(_cachedConfig);
                 if (ClearStaleLegacyProxyTrust(_cachedConfig) || upgraded)
                 {
-                    await SaveConfigInternalAsync(_cachedConfig);
+                    await TrySaveUpgradeAsync(_cachedConfig);
                 }
             }
             else
@@ -95,14 +101,33 @@ public class ConfigService : IConfigService
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "[CONFIG] Error loading config.xml, using defaults");
+            _logger.LogError(ex, "[CONFIG] Error loading config.xml");
             _cachedConfig = new Config();
             _usingLoadFailureDefaults = true;
+            // This message gives the line. The inner message can quote the
+            // file, and the file holds passwords.
+            LoadError = ex.Message;
             return _cachedConfig;
         }
         finally
         {
             _lock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Save the upgraded settings. The loaded settings are good, so a file
+    /// that cannot be written must not replace them with defaults.
+    /// </summary>
+    private async Task TrySaveUpgradeAsync(Config config)
+    {
+        try
+        {
+            await SaveConfigInternalAsync(config);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "[CONFIG] Could not save the upgraded settings to config.xml. The next start tries again");
         }
     }
 
@@ -210,13 +235,14 @@ public class ConfigService : IConfigService
         if (config.SettingsUpgradeLevel < 2)
         {
             // Trusted proxies is new. An install that already uses External
-            // authentication has no list yet, so it keeps the old trust of
-            // private-network peers until the user sets one.
+            // authentication has no list yet. Sign-in headers are refused
+            // until the user sets one. The marker only selects the health
+            // warning text. It grants no trust.
             if (string.Equals(config.AuthenticationMethod, "external", StringComparison.OrdinalIgnoreCase) &&
                 string.IsNullOrWhiteSpace(config.TrustedProxies))
             {
                 _logger.LogWarning(
-                    "[CONFIG] External authentication has no trusted proxies. Sign-in headers stay accepted from any private network address until you set Trusted proxies under Settings > General > Security");
+                    "[CONFIG] External authentication has no trusted proxies. Sportarr refuses External sign-in headers until Trusted proxies is set. Stop Sportarr, add the address of your reverse proxy to TrustedProxies in config.xml, then start Sportarr");
                 config.ExternalAuthLegacyProxyTrust = true;
             }
         }
@@ -240,9 +266,9 @@ public class ConfigService : IConfigService
     }
 
     /// <summary>
-    /// The legacy proxy trust belongs only to External authentication. A
-    /// config edited by hand can leave it set for another method, and it
-    /// would then come back if External is turned on again.
+    /// The upgrade marker belongs only to External authentication. A config
+    /// edited by hand can leave it set for another method, and the upgrade
+    /// warning would then come back if External is turned on again.
     /// </summary>
     private bool ClearStaleLegacyProxyTrust(Config config)
     {

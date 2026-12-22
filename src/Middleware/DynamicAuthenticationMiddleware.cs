@@ -132,41 +132,20 @@ public class DynamicAuthenticationMiddleware
             // Check for common proxy auth headers
             var externalUser = GetExternalAuthUser(context, securitySettings);
 
-            // Determine if we should enforce external auth headers
-            bool shouldEnforceExternalAuth = authRequired == "enabled" ||
-                                             !ExternalLocalExemptionApplies(context, securitySettings, authRequired);
-
-            if (shouldEnforceExternalAuth && string.IsNullOrEmpty(externalUser))
+            if (string.IsNullOrEmpty(externalUser))
             {
-                // External auth is required and no trusted user header is present.
                 // GetExternalAuthUser reads the header only from a trusted proxy,
-                // so another caller cannot send the header itself.
-                logger.LogWarning("[AUTH] External authentication required but no trusted auth headers found from {IP}",
+                // so another caller cannot send the header itself. A local address
+                // gets no exemption, whatever AuthenticationRequired says. Any
+                // device or container on the network could use it.
+                logger.LogWarning("[AUTH] External authentication required but no trusted auth headers found from {IP}. If this is the address of your reverse proxy, add it to Trusted proxies",
                     ConnectionPeer.GetPeerAddress(context));
                 context.Response.StatusCode = 401;
                 await context.Response.WriteAsJsonAsync(new { error = "Unauthorized", message = "External authentication required. Access through your authentication proxy. If you are locked out, stop Sportarr, then edit TrustedProxies or AuthenticationMethod in config.xml." });
                 return;
             }
 
-            if (!string.IsNullOrEmpty(externalUser))
-            {
-                logger.LogDebug("[AUTH] External authentication: user={User}", externalUser);
-            }
-            else
-            {
-                // No proxy header, so the local-address exemption is what let
-                // this request through. Hold it to the same API key rule the
-                // other methods apply below. Without it, external auth was the
-                // one method that served settings and download client
-                // credentials to any local caller with no key at all.
-                var externalApiKey = configuration[Sportarr.Api.Constants.ConfigurationKeys.ApiKey];
-                if (context.Request.Path.StartsWithSegments("/api") && !string.IsNullOrWhiteSpace(externalApiKey))
-                {
-                    context.Response.StatusCode = 401;
-                    await context.Response.WriteAsJsonAsync(new { error = "Unauthorized", message = "API key required" });
-                    return;
-                }
-            }
+            logger.LogDebug("[AUTH] External authentication: user={User}", externalUser);
 
             // External auth - trust that the proxy handled authentication
             // Use None scheme to create an anonymous principal
@@ -547,8 +526,8 @@ public class DynamicAuthenticationMiddleware
                path.EndsWith(".ico");
     }
 
-    // Static so the /initialize.json and index.html key-exposure gate in Program.cs
-    // can reuse the exact same local-address decision as the auth middleware.
+    // Forms and Basic use this for "disabled for local addresses". External
+    // never uses it.
     public static bool IsLocalAddress(HttpContext context)
     {
         // Fail closed when the request arrived through a reverse proxy.
@@ -556,7 +535,7 @@ public class DynamicAuthenticationMiddleware
         // (context.Connection.RemoteIpAddress). Behind nginx/Traefik/Caddy/SWAG the
         // peer is the proxy itself, whose address is loopback or a private/docker IP,
         // so EVERY internet visitor would otherwise be classified as "local" and skip
-        // authentication. We do not have a trusted-proxy allowlist configured, and the
+        // authentication. The Trusted proxies list applies only to External, and the
         // forwarded client IP is attacker-spoofable, so any request carrying a
         // forwarding header is treated as remote (auth enforced) rather than local.
         // Direct LAN/loopback connections (no proxy, no forwarding header) keep the
@@ -632,35 +611,15 @@ public class DynamicAuthenticationMiddleware
     }
 
     /// <summary>
-    /// True when External authentication lets a local caller in without a
-    /// sign-in header. Once Trusted proxies is set, it does not. Only an
-    /// install on the legacy private-network trust keeps the exemption.
-    /// </summary>
-    public static bool ExternalLocalExemptionApplies(HttpContext context, SecuritySettings? securitySettings, string authRequired)
-    {
-        if (!string.Equals(authRequired, "disabledforlocaladdresses", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        if (Sportarr.Api.Helpers.SsrfGuard.ParseTrustedProxies(securitySettings?.TrustedProxies).Count > 0)
-        {
-            return false;
-        }
-
-        return IsLocalAddress(context);
-    }
-
-    /// <summary>
     /// Get username from external auth proxy headers
     /// Supports common headers used by oauth-proxy, Authelia, Authentik, Traefik Forward Auth, etc.
     /// </summary>
     public static string? GetExternalAuthUser(HttpContext context, SecuritySettings? securitySettings)
     {
-        // Any caller can send these headers. Only a trusted proxy can be the
-        // one that set them.
+        // Any caller can send these headers. Only a listed proxy can be the
+        // one that set them. With an empty list, no peer is trusted.
         if (securitySettings == null ||
-            !ConnectionPeer.IsTrustedProxy(context, securitySettings.TrustedProxies, securitySettings.LegacyProxyTrust))
+            !ConnectionPeer.IsTrustedProxy(context, securitySettings.TrustedProxies))
         {
             return null;
         }

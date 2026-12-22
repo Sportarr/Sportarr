@@ -18,6 +18,7 @@ namespace Sportarr.Api.Tests.Endpoints;
 /// a database restore, heard nothing. The live loop skipped every id at or
 /// below that cursor. The stream now asks it to resync from the newest id.
 /// </summary>
+[Collection(WallClockFixtureCollection.Name)]
 public class StreamEndpointsTests : IAsyncLifetime
 {
     // Shorter than the 15 second keepalive, so a wait for it fails the test.

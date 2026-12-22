@@ -115,8 +115,8 @@ public class HealthCheckServiceTests : IDisposable
     }
 
     [Theory]
-    [InlineData(true, "devices on your network can open Sportarr without signing in")]
-    [InlineData(false, "ignores all sign-in headers")]
+    [InlineData(true, "no longer accepts sign-in headers from any local network address")]
+    [InlineData(false, "External sign-in headers are refused until Trusted proxies is set")]
     public async Task PerformAllChecksAsync_ExternalWithoutTrustedProxies_WarnsToSetThem(bool legacy, string expected)
     {
         await File.WriteAllTextAsync(Path.Combine(_tempDataPath, "config.xml"),
@@ -128,7 +128,8 @@ public class HealthCheckServiceTests : IDisposable
         results.Should().ContainSingle(r => r.Type == HealthCheckType.TrustedProxiesMissing
             && r.Level == HealthCheckLevel.Warning
             && r.Details.Contains(expected)
-            && r.Details.Contains("Trusted proxies"));
+            && r.Details.Contains("refused until Trusted proxies is set")
+            && r.Details.Contains("TrustedProxies in config.xml"));
     }
 
     [Theory]
@@ -426,8 +427,10 @@ public class HealthCheckServiceTests : IDisposable
         row.LastVerified.Should().NotBeNull();
     }
 
+    // The restored file fills the part, so Refresh drops the bin record
+    // like any other replaced file instead of counting it forever.
     [Fact]
-    public async Task PerformAllChecksAsync_AFileInTheRecycleBin_StillCountsAsMissing()
+    public async Task PerformAllChecksAsync_AFileInTheRecycleBin_DropsWhenTheRestoredFileHoldsThePart()
     {
         using var db = CreateDb();
         var recycleBin = Path.Combine(_tempDataPath, "recyclebin");
@@ -467,14 +470,11 @@ public class HealthCheckServiceTests : IDisposable
 
         var results = await CreateService(db).PerformAllChecksAsync(recheckMissingFiles: true);
 
-        var warning = results.Should()
-            .ContainSingle(r => r.Message.Contains("no longer on disk")).Subject;
-        warning.Message.Should().Be("1 imported file(s) are no longer on disk",
-            "the file back outside the bin leaves the count, the bin copy stays in it");
+        results.Should().NotContain(r => r.Message.Contains("no longer on disk"),
+            "the file back outside the bin holds the part, so the bin record is redundant");
         var rows = await db.EventFiles.AsNoTracking().ToListAsync();
-        var binRow = rows.Should().ContainSingle(r => r.FilePath == recycled).Subject;
-        binRow.Exists.Should().BeFalse("the recycle bin holds a moved copy, not the file");
-        binRow.MissingSince.Should().NotBeNull();
+        rows.Should().NotContain(r => r.FilePath == recycled,
+            because: "the restored row covers the part, so the bin record only records a replaced file");
         var returnedRow = rows.Should().ContainSingle(r => r.FilePath == restored).Subject;
         returnedRow.Exists.Should().BeTrue("the file is back outside the bin");
         returnedRow.MissingSince.Should().BeNull();
@@ -519,6 +519,273 @@ public class HealthCheckServiceTests : IDisposable
         var row = await db.EventFiles.AsNoTracking().SingleAsync();
         row.Exists.Should().BeFalse("only a Refresh recheck may clear the stamp");
         row.MissingSince.Should().NotBeNull();
+    }
+
+    private static Event MakeSupercarsEvent(string title, string externalId, int episodeNumber, DateTime eventDate) => new()
+    {
+        Title = title,
+        Sport = "Motorsport",
+        League = new League { Name = "Supercars", Sport = "Motorsport" },
+        ExternalId = externalId,
+        Season = "2026",
+        EpisodeNumber = episodeNumber,
+        EventDate = eventDate,
+    };
+
+    // Issue #508. The episode numbers changed, so the event file sits on
+    // disk under another name and a fresh row tracks it. The stamped old row
+    // only records the replaced file, so a Refresh drops it the way the disk
+    // scan does and stops counting it.
+    [Fact]
+    public async Task Refresh_DropsAMissingRecordWhosePartAnotherFileOnDiskHolds()
+    {
+        var media = Path.Combine(_tempDataPath, "media");
+        Directory.CreateDirectory(media);
+        using var db = CreateDb();
+
+        var darwin = MakeSupercarsEvent("betr Darwin Triple Crown - Race 18", "ev-700028", 50,
+            new DateTime(2026, 6, 20, 5, 50, 0, DateTimeKind.Utc));
+        var melbourne = MakeSupercarsEvent("Melbourne SuperSprint - Race 6", "ev-700016", 18,
+            new DateTime(2026, 3, 7, 6, 55, 0, DateTimeKind.Utc));
+        db.Events.AddRange(darwin, melbourne);
+        db.RootFolders.Add(new RootFolder { Path = media });
+        await db.SaveChangesAsync();
+
+        var stalePath = Path.Combine(media,
+            "Supercars - S2026E18 - betr Darwin Triple Crown - Race 18 - 1080P HDTV x264 AAC - sportarr-ev-700028.mkv");
+        var currentPath = Path.Combine(media,
+            "Supercars - S2026E50 - betr Darwin Triple Crown - Race 18 - 1080P HDTV x264 AAC - sportarr-ev-700028.mkv");
+        var melbournePath = Path.Combine(media,
+            "Supercars - S2026E18 - Melbourne SuperSprint - Race 6 - 1080P x264 - sportarr-ev-700016.mkv");
+        await File.WriteAllTextAsync(currentPath, "race");
+        await File.WriteAllTextAsync(melbournePath, "race");
+
+        var staleDarwin = new EventFile
+        {
+            EventId = darwin.Id,
+            FilePath = stalePath,
+            Exists = false,
+            MissingSince = DateTime.UtcNow.AddDays(-5),
+        };
+        var currentDarwin = new EventFile { EventId = darwin.Id, FilePath = currentPath, Exists = true };
+        var melbourneRow = new EventFile { EventId = melbourne.Id, FilePath = melbournePath, Exists = true };
+        db.EventFiles.AddRange(staleDarwin, currentDarwin, melbourneRow);
+        await db.SaveChangesAsync();
+
+        var results = await CreateService(db).PerformAllChecksAsync(recheckMissingFiles: true);
+
+        results.Should().NotContain(r => r.Type == HealthCheckType.MissingFilesOnDisk,
+            "the E50 row holds the Darwin file, so the E18 row only records a replaced file");
+        (await db.EventFiles.AsNoTracking().SingleOrDefaultAsync(f => f.Id == staleDarwin.Id)).Should().BeNull(
+            "Refresh deletes the stale row instead of only re-stamping it");
+        (await db.EventFiles.AsNoTracking().SingleOrDefaultAsync(f => f.Id == currentDarwin.Id)).Should().NotBeNull();
+        (await db.EventFiles.AsNoTracking().SingleOrDefaultAsync(f => f.Id == melbourneRow.Id)).Should().NotBeNull(
+            because: "the Melbourne file is its own event's record, whatever its E18 name");
+    }
+
+    // A missing record whose part no present record of its event holds still
+    // reports after a Refresh: the reporter's Tottenham v Everton file was
+    // genuinely gone, not replaced by a renumbered one.
+    [Fact]
+    public async Task Refresh_KeepsAMissingRecordNoOtherFileReplaces()
+    {
+        var media = Path.Combine(_tempDataPath, "media");
+        Directory.CreateDirectory(media);
+        using var db = CreateDb();
+
+        var darwin = MakeSupercarsEvent("betr Darwin Triple Crown - Race 18", "ev-700028", 50,
+            new DateTime(2026, 6, 20, 5, 50, 0, DateTimeKind.Utc));
+        var melbourne = MakeSupercarsEvent("Melbourne SuperSprint - Race 6", "ev-700016", 18,
+            new DateTime(2026, 3, 7, 6, 55, 0, DateTimeKind.Utc));
+        var spurs = new Event
+        {
+            Title = "Tottenham Hotspur v Everton",
+            Sport = "Soccer",
+            EventDate = new DateTime(2026, 12, 13, 15, 0, 0, DateTimeKind.Utc),
+        };
+        db.Events.AddRange(darwin, melbourne, spurs);
+        db.RootFolders.Add(new RootFolder { Path = media });
+        await db.SaveChangesAsync();
+
+        var stalePath = Path.Combine(media,
+            "Supercars - S2026E18 - betr Darwin Triple Crown - Race 18 - 1080P HDTV x264 AAC - sportarr-ev-700028.mkv");
+        var currentPath = Path.Combine(media,
+            "Supercars - S2026E50 - betr Darwin Triple Crown - Race 18 - 1080P HDTV x264 AAC - sportarr-ev-700028.mkv");
+        var melbournePath = Path.Combine(media,
+            "Supercars - S2026E18 - Melbourne SuperSprint - Race 6 - 1080P x264 - sportarr-ev-700016.mkv");
+        await File.WriteAllTextAsync(currentPath, "race");
+        await File.WriteAllTextAsync(melbournePath, "race");
+
+        var staleDarwin = new EventFile
+        {
+            EventId = darwin.Id,
+            FilePath = stalePath,
+            Exists = false,
+            MissingSince = DateTime.UtcNow.AddDays(-5),
+        };
+        var currentDarwin = new EventFile { EventId = darwin.Id, FilePath = currentPath, Exists = true };
+        var melbourneRow = new EventFile { EventId = melbourne.Id, FilePath = melbournePath, Exists = true };
+        var totenhamRow = new EventFile
+        {
+            EventId = spurs.Id,
+            FilePath = Path.Combine(media,
+                "Premier League - S2026E17 - Tottenham Hotspur v Everton - 1080P.mkv"),
+            Exists = false,
+            MissingSince = DateTime.UtcNow.AddDays(-19),
+        };
+        db.EventFiles.AddRange(staleDarwin, currentDarwin, melbourneRow, totenhamRow);
+        await db.SaveChangesAsync();
+
+        var results = await CreateService(db).PerformAllChecksAsync(recheckMissingFiles: true);
+
+        var warning = results.Should()
+            .ContainSingle(r => r.Type == HealthCheckType.MissingFilesOnDisk).Subject;
+        warning.Message.Should().Be("1 imported file(s) are no longer on disk",
+            "no present row holds the Tottenham part, so only its stamp counts");
+        var row = await db.EventFiles.AsNoTracking().SingleAsync(f => f.Id == totenhamRow.Id);
+        row.Exists.Should().BeFalse();
+        row.MissingSince.Should().NotBeNull();
+    }
+
+    // A stale record under a root folder that is gone stays, as in the disk
+    // scan: the share can come back with the file.
+    [Fact]
+    public async Task Refresh_KeepsTheStaleRecordUnderAnUnreachableRoot()
+    {
+        var media = Path.Combine(_tempDataPath, "media"); // never created: a share that is down
+        using var db = CreateDb();
+
+        var darwin = MakeSupercarsEvent("betr Darwin Triple Crown - Race 18", "ev-700028", 50,
+            new DateTime(2026, 6, 20, 5, 50, 0, DateTimeKind.Utc));
+        var melbourne = MakeSupercarsEvent("Melbourne SuperSprint - Race 6", "ev-700016", 18,
+            new DateTime(2026, 3, 7, 6, 55, 0, DateTimeKind.Utc));
+        db.Events.AddRange(darwin, melbourne);
+        db.RootFolders.Add(new RootFolder { Path = media });
+        await db.SaveChangesAsync();
+
+        var staleDarwin = new EventFile
+        {
+            EventId = darwin.Id,
+            FilePath = Path.Combine(media,
+                "Supercars - S2026E18 - betr Darwin Triple Crown - Race 18 - 1080P HDTV x264 AAC - sportarr-ev-700028.mkv"),
+            Exists = false,
+            MissingSince = DateTime.UtcNow.AddDays(-5),
+        };
+        var currentDarwin = new EventFile
+        {
+            EventId = darwin.Id,
+            FilePath = Path.Combine(media,
+                "Supercars - S2026E50 - betr Darwin Triple Crown - Race 18 - 1080P HDTV x264 AAC - sportarr-ev-700028.mkv"),
+            Exists = true,
+        };
+        var melbourneRow = new EventFile
+        {
+            EventId = melbourne.Id,
+            FilePath = Path.Combine(media,
+                "Supercars - S2026E18 - Melbourne SuperSprint - Race 6 - 1080P x264 - sportarr-ev-700016.mkv"),
+            Exists = true,
+        };
+        db.EventFiles.AddRange(staleDarwin, currentDarwin, melbourneRow);
+        await db.SaveChangesAsync();
+
+        var results = await CreateService(db).PerformAllChecksAsync(recheckMissingFiles: true);
+
+        var warning = results.Should()
+            .ContainSingle(r => r.Type == HealthCheckType.MissingFilesOnDisk).Subject;
+        warning.Message.Should().Be("1 imported file(s) are no longer on disk");
+        (await db.EventFiles.AsNoTracking().SingleOrDefaultAsync(f => f.Id == staleDarwin.Id)).Should().NotBeNull(
+            "a held root can come back with the file");
+    }
+
+    // The holder's file was deleted after the last scan, so its stored
+    // Exists flag is stale. Refresh re-reads the disk before it lets a
+    // present row hold a part, so the missing record still reports.
+    [Fact]
+    public async Task Refresh_KeepsAMissingRecordWhenTheHoldingFileIsGone()
+    {
+        var media = Path.Combine(_tempDataPath, "media");
+        Directory.CreateDirectory(media);
+        await File.WriteAllTextAsync(Path.Combine(media, "untouched.mkv"), "race"); // keeps the root reachable
+        using var db = CreateDb();
+
+        var darwin = MakeSupercarsEvent("betr Darwin Triple Crown - Race 18", "ev-700028", 50,
+            new DateTime(2026, 6, 20, 5, 50, 0, DateTimeKind.Utc));
+        db.Events.Add(darwin);
+        db.RootFolders.Add(new RootFolder { Path = media });
+        await db.SaveChangesAsync();
+
+        var holderRow = new EventFile
+        {
+            EventId = darwin.Id,
+            FilePath = Path.Combine(media,
+                "Supercars - S2026E50 - betr Darwin Triple Crown - Race 18 - 1080P.mkv"), // deleted, never created
+            Exists = true,
+        };
+        var missingRow = new EventFile
+        {
+            EventId = darwin.Id,
+            FilePath = Path.Combine(media,
+                "Supercars - S2026E18 - betr Darwin Triple Crown - Race 18 - 1080P.mkv"),
+            Exists = false,
+            MissingSince = DateTime.UtcNow.AddDays(-5),
+        };
+        db.EventFiles.AddRange(holderRow, missingRow);
+        await db.SaveChangesAsync();
+
+        var results = await CreateService(db).PerformAllChecksAsync(recheckMissingFiles: true);
+
+        var warning = results.Should()
+            .ContainSingle(r => r.Type == HealthCheckType.MissingFilesOnDisk).Subject;
+        warning.Message.Should().Be("1 imported file(s) are no longer on disk",
+            "the holder's file is gone, so its stale Exists flag must not hold the missing part");
+        (await db.EventFiles.AsNoTracking().SingleOrDefaultAsync(f => f.Id == missingRow.Id)).Should().NotBeNull(
+            "the missing record is the one the user can act on");
+        (await db.EventFiles.AsNoTracking().SingleOrDefaultAsync(f => f.Id == holderRow.Id)).Should().NotBeNull(
+            "the stale present row waits for the disk scan to stamp it");
+    }
+
+    // The holder's file sits in the recycle bin. The reset loop treats the
+    // bin as not present. Refresh must not let the bin hold a part, so the
+    // missing record still reports.
+    [Fact]
+    public async Task Refresh_KeepsAMissingRecordWhenTheHoldingFileIsInTheRecycleBin()
+    {
+        var recycleBin = Path.Combine(_tempDataPath, "recyclebin");
+        Directory.CreateDirectory(recycleBin);
+        var binned = Path.Combine(recycleBin, "race.mkv");
+        await File.WriteAllTextAsync(binned, "video");
+        await File.WriteAllTextAsync(Path.Combine(_tempDataPath, "config.xml"),
+            $"<Config><SettingsUpgradeLevel>999</SettingsUpgradeLevel><RecycleBin>{recycleBin}</RecycleBin></Config>");
+        using var db = CreateDb();
+
+        var evt = new Event
+        {
+            Title = "Hull City vs Everton",
+            Sport = "Soccer",
+            EventDate = new DateTime(2026, 12, 13, 15, 0, 0, DateTimeKind.Utc),
+        };
+        db.Events.Add(evt);
+        await db.SaveChangesAsync();
+
+        var holderRow = new EventFile { EventId = evt.Id, FilePath = binned, Exists = true };
+        var missingRow = new EventFile
+        {
+            EventId = evt.Id,
+            FilePath = Path.Combine(_tempDataPath, "race-restored.mkv"),
+            Exists = false,
+            MissingSince = DateTime.UtcNow.AddDays(-2),
+        };
+        db.EventFiles.AddRange(holderRow, missingRow);
+        await db.SaveChangesAsync();
+
+        var results = await CreateService(db).PerformAllChecksAsync(recheckMissingFiles: true);
+
+        var warning = results.Should()
+            .ContainSingle(r => r.Type == HealthCheckType.MissingFilesOnDisk).Subject;
+        warning.Message.Should().Be("1 imported file(s) are no longer on disk",
+            "the recycle bin is not a present file, so it must not hold the missing part");
+        (await db.EventFiles.AsNoTracking().SingleOrDefaultAsync(f => f.Id == missingRow.Id)).Should().NotBeNull(
+            "the missing record is the one the user can act on");
     }
 
     // Issue #507. A monitored event about to start with no recording

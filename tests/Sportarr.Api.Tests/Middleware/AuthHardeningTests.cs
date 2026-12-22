@@ -83,9 +83,20 @@ public class AuthHardeningTests
     [InlineData("fd12:3456::1")]
     [InlineData("fe80::1")]
     [InlineData("::ffff:192.168.1.20")]
-    public void WithTheLegacyMarkerProxyUserHeadersAreReadFromAPrivatePeer(string peer)
+    public void WithTheLegacyMarkerAndNoListProxyUserHeadersAreIgnoredFromAPrivatePeer(string peer)
     {
         DynamicAuthenticationMiddleware.GetExternalAuthUser(Request(peer, ("Remote-User", "me")), LegacyTrust)
+            .Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("10.0.0.5")]
+    [InlineData("::ffff:10.0.0.5")]
+    public void ProxyUserHeadersAreReadFromAListedPeer(string peer)
+    {
+        DynamicAuthenticationMiddleware.GetExternalAuthUser(
+                Request(peer, ("Remote-User", "me")),
+                new SecuritySettings { AuthenticationMethod = "external", TrustedProxies = "10.0.0.5" })
             .Should().Be("me");
     }
 

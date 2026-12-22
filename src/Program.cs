@@ -650,6 +650,24 @@ app.Lifetime.ApplicationStarted.Register(() => UpdateStartupMarkers.ClearStartin
 // systemd with KillMode=process nothing else stops it.
 app.Lifetime.ApplicationStopped.Register(() => app.Services.GetRequiredService<FFmpegRecorderService>().KillRemainingProcesses());
 
+{
+    var configService = app.Services.GetRequiredService<Sportarr.Api.Services.ConfigService>();
+    await configService.GetConfigAsync();
+
+    // The defaults have no authentication. Startup copies the settings to
+    // the database, so a run on defaults would open the app to everyone.
+    if (configService.LoadError is { } loadError)
+    {
+        var friendly =
+            $"config.xml could not be loaded, so Sportarr will not start. {loadError} " +
+            $"Correct {configPath}, or check that Sportarr can read it. If config.xml.backup is in the same folder, you can restore that copy. Then start Sportarr.";
+        Console.WriteLine($"[Sportarr] ERROR: {friendly}");
+        Log.Fatal("[Sportarr] {Message}", friendly);
+        Log.CloseAndFlush();
+        Environment.Exit(1);
+    }
+}
+
 await DatabaseInitializer.InitializeAsync(app.Services);
 
 using (var scoreScope = app.Services.CreateScope())
@@ -890,7 +908,7 @@ async Task<bool> ServeIndexHtmlAsync(HttpContext context)
     // Same rule as /initialize.json: never embed the master API key in the
     // page for an unauthenticated caller when UI auth is enabled.
     var db = context.RequestServices.GetRequiredService<SportarrDbContext>();
-    var exposeApiKey = await ShouldExposeApiKeyAsync(context, db);
+    var exposeApiKey = await Sportarr.Api.Authentication.ApiKeyExposure.IsAllowedAsync(context, db);
     var initialState = new
     {
         apiRoot = "",
@@ -989,7 +1007,7 @@ app.MapGet("/initialize.json", async (HttpContext httpContext, Sportarr.Api.Serv
     // is enabled (forms/basic/external), an unauthenticated client must NOT be able to read
     // the key here, or it would defeat the auth the user turned on. The web UI receives the
     // key after a successful login (the session cookie authenticates this same request).
-    var exposeApiKey = await ShouldExposeApiKeyAsync(httpContext, db);
+    var exposeApiKey = await Sportarr.Api.Authentication.ApiKeyExposure.IsAllowedAsync(httpContext, db);
     return Results.Json(new
     {
         apiRoot = "", // Empty since all API routes already start with /api
@@ -1005,107 +1023,6 @@ app.MapGet("/initialize.json", async (HttpContext httpContext, Sportarr.Api.Serv
         isProduction = !app.Environment.IsDevelopment()
     });
 });
-
-// Decide whether the master API key may be returned to the current caller.
-// Safe to expose when UI auth is disabled ("none" – there is no auth boundary to defeat),
-// when a reverse proxy has already authenticated the request ("external"), or when the
-// request itself is already authenticated via the API key or a Forms session.
-static async Task<bool> ShouldExposeApiKeyAsync(HttpContext context, SportarrDbContext db)
-{
-    var authMethod = "none";
-    var authRequired = "disabledForLocalAddresses";
-    SecuritySettings? securitySettings = null;
-    var appSettings = await db.AppSettings.FirstOrDefaultAsync();
-    if (appSettings != null)
-    {
-        try
-        {
-            // Normalized like the auth middleware: config.xml carries
-            // PascalCase and the startup sync stores lowercase, so the
-            // comparisons below only work on lowercased values.
-            securitySettings = JsonSerializer.Deserialize<SecuritySettings>(appSettings.SecuritySettings);
-            authMethod = (securitySettings?.AuthenticationMethod ?? "none").ToLowerInvariant();
-            authRequired = (securitySettings?.AuthenticationRequired ?? "disabledForLocalAddresses").ToLowerInvariant();
-        }
-        catch
-        {
-            // Treat malformed settings as auth-enabled (fail closed) below.
-            authMethod = "unknown";
-        }
-    }
-
-    if (authMethod == "none")
-    {
-        return true;
-    }
-
-    var apiResult = await context.AuthenticateAsync("API");
-    if (apiResult.Succeeded)
-    {
-        return true;
-    }
-
-    // External mode delegates authentication to a reverse proxy (oauth2-proxy,
-    // Authelia, Authentik, ...). A browser behind the proxy has no forms session
-    // and no key to send, so without this branch the UI can never obtain the key
-    // and every write action fails. Mirror the middleware's trust decision: the
-    // proxy's auth headers mean the request was already authenticated upstream
-    // (GetExternalAuthUser reads them only from a trusted proxy peer),
-    // and a direct connection without them keeps the middleware's local-address
-    // allowance only while Trusted proxies is empty. /initialize.json is a public path, so this gate, not the
-    // middleware, is what stands between an anonymous caller and the key.
-    if (authMethod == "external")
-    {
-        if (!string.IsNullOrEmpty(Sportarr.Api.Middleware.DynamicAuthenticationMiddleware.GetExternalAuthUser(context, securitySettings)))
-        {
-            return true;
-        }
-
-        return Sportarr.Api.Middleware.DynamicAuthenticationMiddleware.ExternalLocalExemptionApplies(context, securitySettings, authRequired);
-    }
-
-    var formsResult = await context.AuthenticateAsync("Forms");
-    if (formsResult.Succeeded)
-    {
-        return true;
-    }
-
-    // Basic auth carries its credentials on every request, so a page load
-    // that got this far under Basic IS the authenticated user. This scheme
-    // was never consulted here, so installs using Basic served the UI but
-    // withheld the API key from it - every page rendered and every API call
-    // the frontend made then failed ("API key not found in initialize data").
-    // Only in Basic mode, and with the same failure limit as the middleware.
-    // This path is public, so it must not become an unlimited password check.
-    if (authMethod == "basic")
-    {
-        var (basicOutcome, _) = await Sportarr.Api.Middleware.DynamicAuthenticationMiddleware.TryBasicAsync(context);
-        if (basicOutcome == Sportarr.Api.Middleware.DynamicAuthenticationMiddleware.BasicOutcome.Succeeded)
-        {
-            return true;
-        }
-    }
-
-    // The app's forms login stores a DB-backed session id in the
-    // SportarrAuth cookie rather than an ASP.NET cookie ticket, so the
-    // "Forms" scheme above never succeeds for real browser sessions.
-    // Validate the DB session the same way /api/auth/check does; without
-    // this, a logged-in forms user never receives the API key and the UI
-    // cannot make a single authenticated request.
-    var sessionCookie = context.Request.Cookies["SportarrAuth"];
-    if (!string.IsNullOrEmpty(sessionCookie))
-    {
-        var sessionService = context.RequestServices.GetRequiredService<Sportarr.Api.Services.SessionService>();
-        var sessionIp = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
-        var sessionUserAgent = context.Request.Headers["User-Agent"].ToString();
-        var (sessionValid, _) = await sessionService.ValidateSessionAsync(
-            sessionCookie, sessionIp, sessionUserAgent,
-            strictIpCheck: true, strictUserAgentCheck: true);
-        return sessionValid;
-    }
-
-    return false;
-}
 
 // True when the request carries a valid API key or a valid session cookie.
 static async Task<bool> IsAuthenticatedCallerAsync(HttpContext context)

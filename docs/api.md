@@ -16,7 +16,7 @@ The documentation includes:
 
 ### Authentication
 
-All API endpoints require authentication via the `X-Api-Key` header:
+Most API endpoints require authentication via the `X-Api-Key` header:
 
 ```
 X-Api-Key: your-api-key-here
@@ -141,7 +141,7 @@ See [IPTV DVR Recording](features/iptv-dvr.md) for the full feature walkthrough.
 
 #### HDHomeRun tuner emulation
 
-Sportarr emulates a [SiliconDust HDHomeRun](https://www.silicondust.com/) network tuner so Plex/Jellyfin/Emby Live TV can add it directly - see [Use Sportarr as a network tuner](features/iptv-dvr.md#use-sportarr-as-a-network-tuner-plexjellyfinemby-live-tv). Unlike every other endpoint in this reference, these are served unauthenticated at the **server root**, not under `/api`, to match the real HDHomeRun HTTP API:
+Sportarr emulates a [SiliconDust HDHomeRun](https://www.silicondust.com/) network tuner so Plex/Jellyfin/Emby Live TV can add it directly - see [Use Sportarr as a network tuner](features/iptv-dvr.md#use-sportarr-as-a-network-tuner-plexjellyfinemby-live-tv). Unlike most endpoints in this reference, these are served at the **server root**, not under `/api`, to match the real HDHomeRun HTTP API. They need no API key when authentication is off or set to Forms. Basic asks for a password, except from a local address when **Authentication Required** is **Disabled for Local Addresses**. External needs a sign-in header from a trusted proxy, or an API key.
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|

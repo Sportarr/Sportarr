@@ -83,7 +83,7 @@ public class ConfigUpgradeTests
     [Theory]
     [InlineData("External", 0)]
     [InlineData("external", 1)]
-    public async Task An_existing_external_install_keeps_private_network_trust(string method, int level)
+    public async Task An_existing_external_install_gets_the_upgrade_marker(string method, int level)
     {
         var dir = WriteConfig(new Config { AuthenticationMethod = method, SettingsUpgradeLevel = level });
         try
@@ -100,7 +100,7 @@ public class ConfigUpgradeTests
     [InlineData("Forms", "")]
     [InlineData("None", "")]
     [InlineData("External", "172.18.0.2")]
-    public async Task Other_installs_get_no_legacy_trust(string method, string trustedProxies)
+    public async Task Other_installs_get_no_legacy_marker(string method, string trustedProxies)
     {
         var dir = WriteConfig(new Config { AuthenticationMethod = method, TrustedProxies = trustedProxies, SettingsUpgradeLevel = 1 });
         try
@@ -136,7 +136,7 @@ public class ConfigUpgradeTests
     }
 
     [Fact]
-    public async Task An_install_already_on_this_level_is_not_given_legacy_trust()
+    public async Task An_install_already_on_this_level_is_not_given_the_legacy_marker()
     {
         // External turned on after the upgrade ran is a new setup.
         var dir = WriteConfig(new Config { AuthenticationMethod = "external", SettingsUpgradeLevel = 2 });
@@ -190,6 +190,60 @@ public class ConfigUpgradeTests
         {
             (await NewService(dir).GetConfigAsync())
                 .EpgMaxDownloadSizeMb.Should().Be(300, "a value the user set on purpose stays");
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    // Startup stops on this error. Without it, a typing error in config.xml
+    // would replace the stored sign-in settings with no authentication.
+    [Fact]
+    public async Task A_broken_config_reports_the_error_and_keeps_the_file()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"sportarr-cfg-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, "config.xml");
+        const string broken = "<Config><AuthenticationMethod>external</AuthenticationMethod><TrustedProxies>10.0.0.5</TrustedProxie></Config>";
+        await File.WriteAllTextAsync(path, broken);
+        try
+        {
+            var service = NewService(dir);
+            await service.GetConfigAsync();
+
+            service.LoadError.Should().Contain("XML document (1,", "the user needs the line");
+            service.LoadError.Should().NotContain("TrustedProxie", "the error must not quote the file");
+            (await File.ReadAllTextAsync(path)).Should().Be(broken);
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
+    public async Task An_upgrade_that_cannot_be_saved_keeps_the_loaded_settings()
+    {
+        var dir = WriteConfig(new Config { AuthenticationMethod = "External", ApiKey = "kept", SettingsUpgradeLevel = 0 });
+        // A folder with the name of the temporary file makes the save fail.
+        Directory.CreateDirectory(Path.Combine(dir, "config.xml.tmp"));
+        try
+        {
+            var service = NewService(dir);
+            var config = await service.GetConfigAsync();
+
+            config.AuthenticationMethod.Should().Be("External");
+            config.ApiKey.Should().Be("kept");
+            service.LoadError.Should().BeNull();
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
+    public async Task A_good_config_reports_no_error()
+    {
+        var dir = WriteConfig(new Config());
+        try
+        {
+            var service = NewService(dir);
+            await service.GetConfigAsync();
+
+            service.LoadError.Should().BeNull();
         }
         finally { Directory.Delete(dir, recursive: true); }
     }

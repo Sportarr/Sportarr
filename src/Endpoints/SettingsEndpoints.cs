@@ -49,7 +49,7 @@ public static class SettingsEndpoints
                 return ExternalSaveReach.Reaches;
         }
 
-        if (!Sportarr.Api.Middleware.ConnectionPeer.IsTrustedProxy(context, trustedProxies, legacyPrivateTrust: false))
+        if (!Sportarr.Api.Middleware.ConnectionPeer.IsTrustedProxy(context, trustedProxies))
             return ExternalSaveReach.UnlistedPeer;
 
         return string.IsNullOrEmpty(Sportarr.Api.Middleware.DynamicAuthenticationMiddleware.ReadProxyUserHeader(context))
@@ -458,10 +458,12 @@ app.MapPut("/api/settings", async (AppSettings updatedSettings, ConfigService co
 
         var wasExternal = string.Equals(config.AuthenticationMethod, "external", StringComparison.OrdinalIgnoreCase);
         var savesExternal = string.Equals(securitySettings.AuthenticationMethod ?? config.AuthenticationMethod, "external", StringComparison.OrdinalIgnoreCase);
-        // An install that used External before this setting existed may
-        // keep saving with an empty list. It has a health warning instead.
-        var keepsLegacyTrust = config.ExternalAuthLegacyProxyTrust && wasExternal;
-        if (savesExternal && proxyNetworks.Count == 0 && !keepsLegacyTrust)
+        // An install that is already External with an empty list may save
+        // other settings. The empty list trusts no peer, so the save adds no
+        // trust. A health warning asks for the list.
+        var keepsEmptyList = wasExternal &&
+                             Sportarr.Api.Helpers.SsrfGuard.ParseTrustedProxies(config.TrustedProxies).Count == 0;
+        if (savesExternal && proxyNetworks.Count == 0 && !keepsEmptyList)
         {
             logger.LogWarning("[CONFIG] Rejected: Cannot enable external authentication without trusted proxies");
             return Results.BadRequest(new { error = "Trusted proxies is required for External authentication. Enter the address of your reverse proxy." });
@@ -561,9 +563,9 @@ app.MapPut("/api/settings", async (AppSettings updatedSettings, ConfigService co
                 config.TrustedProxies = securitySettings.TrustedProxies.Trim();
             }
 
-            // The private-network fallback ends once a list is set, or once
-            // External is turned off. LegacyProxyTrust from the client is
-            // never read.
+            // The upgrade marker only selects the health warning text. It ends
+            // once a list is set, or once External is turned off.
+            // LegacyProxyTrust from the client is never read.
             if (!string.Equals(config.AuthenticationMethod, "external", StringComparison.OrdinalIgnoreCase) ||
                 Sportarr.Api.Helpers.SsrfGuard.ParseTrustedProxies(config.TrustedProxies).Count > 0)
             {

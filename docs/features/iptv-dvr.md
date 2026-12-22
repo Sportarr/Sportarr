@@ -309,7 +309,7 @@ The exports respect your channel options. Hidden channels are excluded and only 
 
 ## Use Sportarr as a network tuner (Plex/Jellyfin/Emby Live TV)
 
-Sportarr can also emulate a [SiliconDust HDHomeRun](https://www.silicondust.com/) network tuner. Instead of exporting a playlist for a third-party IPTV app, this lets Plex, Jellyfin, or Emby add Sportarr directly as a Live TV tuner and pull your enabled, sports-tagged IPTV channels as its channel lineup. This is always on. It requires no additional configuration beyond having IPTV channels enabled under **IPTV > Channels**.
+Sportarr can also emulate a [SiliconDust HDHomeRun](https://www.silicondust.com/) network tuner. Instead of exporting a playlist for a third-party IPTV app, this lets Plex, Jellyfin, or Emby add Sportarr directly as a Live TV tuner and pull your enabled, sports-tagged IPTV channels as its channel lineup. It needs no configuration beyond having IPTV channels enabled under **IPTV > Channels**, but some sign-in settings block it. See [How it works](#how-it-works).
 
 Downstream players tune channels through Sportarr's own stream proxy, so the same channel enable/disable and favorites settings that control the M3U/EPG export above also control what shows up as a tuner channel.
 
@@ -335,7 +335,9 @@ Plex's tuner setup screen relies on network discovery (SSDP), which Sportarr doe
 
 ### How it works
 
-Sportarr implements the three endpoints the HDHomeRun HTTP API requires (`/discover.json`, `/lineup.json`, `/lineup_status.json`) plus `/device.xml` for Plex's manual-add fallback, all served unauthenticated on the main Sportarr port like a real tuner. No separate service or port is involved.
+Sportarr implements the three endpoints the HDHomeRun HTTP API requires (`/discover.json`, `/lineup.json`, `/lineup_status.json`) plus `/device.xml` for Plex's manual-add fallback, all served on the main Sportarr port. No separate service or port is involved.
+
+Your sign-in setting applies to these endpoints. With External, Sportarr refuses a media server that connects directly, even on the local network. With Basic, Sportarr asks the media server for a password, except from a local address when **Authentication Required** is **Disabled for Local Addresses**. Forms does not block them.
 
 ## Known limitations
 

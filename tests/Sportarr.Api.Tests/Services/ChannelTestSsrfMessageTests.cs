@@ -18,6 +18,7 @@ namespace Sportarr.Api.Tests.Services;
 /// channel was offline. The refusal
 /// now names the host and the setting that allows it.
 /// </summary>
+[Collection(WallClockFixtureCollection.Name)]
 public class ChannelTestSsrfMessageTests
 {
     private sealed class ThrowingHandler : HttpMessageHandler
