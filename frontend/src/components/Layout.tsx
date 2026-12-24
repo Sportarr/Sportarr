@@ -65,7 +65,10 @@ export default function Layout() {
   const navigate = useNavigate();
   const { data: systemStatus } = useSystemStatus();
   const { data: activityCounts } = useActivityCounts();
-  const { isAuthDisabled, logout } = useAuth();
+  const { isAuthDisabled, isExternalAuth, logout } = useAuth();
+  // With External sign-in the reverse proxy holds the session, so Sportarr
+  // cannot sign the user out.
+  const canSignOut = !isAuthDisabled && !isExternalAuth;
   const [expandedMenus, setExpandedMenus] = useState<string[]>(['Library']);
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
 
@@ -313,7 +316,12 @@ export default function Layout() {
         {/* Settings pill */}
         {settingsMenuOpen && (
           <div className="absolute right-3 top-full z-50 mt-2 w-64 animate-pill-down">
-            <div className="max-h-[75dvh] overflow-y-auto rounded-2xl border border-red-900/40 bg-gradient-to-b from-gray-900 to-black shadow-2xl shadow-black/70">
+            {/* The menu must end above the tab bar. On a short screen the
+                menu scrolls instead. */}
+            <div
+              className="overflow-y-auto rounded-2xl border border-red-900/40 bg-gradient-to-b from-gray-900 to-black shadow-2xl shadow-black/70"
+              style={{ maxHeight: 'calc(100dvh - 10rem - env(safe-area-inset-top) - env(safe-area-inset-bottom))' }}
+            >
               {SETTINGS_PAGES.map(({ to, title }) => {
                 const current = navPath === to;
                 return (
@@ -334,6 +342,19 @@ export default function Layout() {
                   </button>
                 );
               })}
+              {/* Phones and tablets do not show the sidebar. This row is their only Sign Out. */}
+              {canSignOut && (
+                <button
+                  onClick={() => {
+                    setSettingsMenuOpen(false);
+                    logout();
+                  }}
+                  className="flex w-full items-center justify-between px-5 py-2.5 text-left text-sm font-medium text-gray-400"
+                >
+                  Sign Out
+                  <ArrowRightOnRectangleIcon className="h-5 w-5" />
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -448,8 +469,8 @@ export default function Layout() {
         {/* Status bar (inside sidebar) */}
         {wideScreen && <FooterStatusBar />}
 
-        {/* Logout button - only show when auth is enabled */}
-        {!isAuthDisabled && (
+        {/* Sign Out. It shows when Sportarr holds the session. */}
+        {canSignOut && (
           <div className="px-4 py-2 border-t border-red-900/30">
             <button
               onClick={logout}
