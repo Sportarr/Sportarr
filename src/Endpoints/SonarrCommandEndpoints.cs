@@ -340,7 +340,7 @@ public static class SonarrCommandEndpoints
 
                     return Results.Ok(new
                     {
-                        id = new Random().Next(1, 10000),
+                        id = SonarrCommandActions.NextMadeUpId(),
                         name = "ManualImport",
                         commandName = "ManualImport",
                         message = commandMessage,
@@ -359,13 +359,8 @@ public static class SonarrCommandEndpoints
                 }
                 else
                 {
-                    logger.LogInformation("[DECYPHARR] Unknown command: {Command}", commandName);
-                    return Results.Ok(new
-                    {
-                        id = new Random().Next(1, 10000),
-                        name = commandName,
-                        status = "completed"
-                    });
+                    return Results.Ok(await SonarrCommandActions.RunAsync(
+                        commandName, root, db, context.RequestServices, logger));
                 }
             }
             catch (Exception ex)
@@ -375,19 +370,29 @@ public static class SonarrCommandEndpoints
             }
         });
 
-        // GET /api/v3/command/{id} - Command status poll. POST /command
-        // executes synchronously and answers status=completed, so any
-        // follow-up poll (Maintainerr fetches the command right after
-        // queueing it) can simply confirm completion.
-        app.MapGet("/api/v3/command/{id:int}", (int id, ILogger<Program> logger) =>
+        // GET /api/v3/command - Waiting, running and recent commands.
+        app.MapGet("/api/v3/command", async (SportarrDbContext db, ILogger<Program> logger) =>
+        {
+            logger.LogDebug("[V3-COMPAT] GET /api/v3/command");
+            return Results.Ok(await SonarrCommandActions.ListAsync(db));
+        });
+
+        // GET /api/v3/command/{id} - Command status poll. Some clients read
+        // the command right after they queue it.
+        app.MapGet("/api/v3/command/{id:int}", async (int id, SportarrDbContext db, ILogger<Program> logger) =>
         {
             logger.LogDebug("[V3-COMPAT] GET /api/v3/command/{Id}", id);
-            return Results.Ok(new
-            {
-                id,
-                name = "",
-                status = "completed"
-            });
+            return Results.Ok(await SonarrCommandActions.GetAsync(id, db));
+        });
+
+        // DELETE /api/v3/command/{id} - Cancel a command. A search that has
+        // started cannot stop.
+        app.MapDelete("/api/v3/command/{id:int}", async (int id, HttpContext context, SportarrDbContext db, ILogger<Program> logger) =>
+        {
+            logger.LogDebug("[V3-COMPAT] DELETE /api/v3/command/{Id}", id);
+            return await SonarrCommandActions.CancelAsync(id, db, context.RequestServices)
+                ? Results.Ok(new { })
+                : Results.NotFound(new { message = "Command not found, finished, or too late to cancel" });
         });
 
         return app;

@@ -37,19 +37,31 @@ public static class SonarrConfigEndpoints
 
             // Items is a JSON-converted column, not a navigation - Include on
             // it throws, which broke this shim for every v3 consumer.
-            var profiles = await db.QualityProfiles.ToListAsync();
-            return Results.Ok(profiles.Select(p => new
-            {
-                id = p.Id,
-                name = p.Name,
-                upgradeAllowed = p.UpgradesAllowed,
-                cutoff = p.CutoffQuality ?? 0,
-                items = p.Items.Select(i => new
-                {
-                    quality = new { id = i.Quality, name = i.Name },
-                    allowed = i.Allowed
-                })
-            }));
+            var profiles = await db.QualityProfiles.AsNoTracking().OrderBy(p => p.Id).ToListAsync();
+            var definitions = await db.QualityDefinitions.AsNoTracking().ToListAsync();
+            var formats = await db.CustomFormats.AsNoTracking().ToListAsync();
+            return Results.Ok(profiles.Select(p => V3QualityProfileMapper.ToV3(p, definitions, formats)));
+        });
+
+        // GET /api/v3/qualityprofile/schema - Blank profile that lists every
+        // quality and custom format. Sync tools build new profiles from it.
+        app.MapGet("/api/v3/qualityprofile/schema", async (SportarrDbContext db, ILogger<Program> logger) =>
+        {
+            logger.LogDebug("[V3-COMPAT] GET /api/v3/qualityprofile/schema");
+
+            var definitions = await db.QualityDefinitions.AsNoTracking().ToListAsync();
+            return Results.Ok(await ToV3QualityProfileAsync(db, V3QualityProfileMapper.CreateBlank(definitions)));
+        });
+
+        // GET /api/v3/qualityprofile/{id} - A single quality profile.
+        app.MapGet("/api/v3/qualityprofile/{id:int}", async (int id, SportarrDbContext db, ILogger<Program> logger) =>
+        {
+            logger.LogDebug("[V3-COMPAT] GET /api/v3/qualityprofile/{Id}", id);
+
+            var profile = await db.QualityProfiles.AsNoTracking().FirstOrDefaultAsync(p => p.Id == id);
+            return profile == null
+                ? Results.NotFound()
+                : Results.Ok(await ToV3QualityProfileAsync(db, profile));
         });
 
         // GET /api/v3/config/ui - UI configuration (v3 shape). Queue
@@ -165,7 +177,7 @@ public static class SonarrConfigEndpoints
             }
 
             var normalized = label.Trim();
-            var existing = await db.Tags.FirstOrDefaultAsync(t => t.Label.ToLower() == normalized.ToLower());
+            var existing = await TagsManagementEndpoints.FindByLabelAsync(db, normalized);
             if (existing != null)
             {
                 return Results.Ok(new { id = existing.Id, label = existing.Label });
@@ -210,8 +222,16 @@ public static class SonarrConfigEndpoints
                 return Results.NotFound();
             }
 
-            tag.Label = label.Trim();
-            await db.SaveChangesAsync();
+            if (label != tag.Label)
+            {
+                if (await TagsManagementEndpoints.FindByLabelAsync(db, label, id) != null)
+                {
+                    return Results.BadRequest(new { error = "A tag with this label already exists" });
+                }
+
+                tag.Label = label.Trim();
+                await db.SaveChangesAsync();
+            }
 
             return Results.Ok(new { id = tag.Id, label = tag.Label });
         });
@@ -331,19 +351,11 @@ public static class SonarrConfigEndpoints
             var json = await reader.ReadToEndAsync();
             logger.LogInformation("[V3-COMPAT] POST /api/v3/qualityprofile - {Json}", json);
 
-            QualityProfile profile;
-            try
+            var profile = new QualityProfile { Name = string.Empty };
+            var error = await ApplyV3QualityProfileAsync(db, json, profile, isNew: true, logger);
+            if (error != null)
             {
-                profile = ParseV3QualityProfile(json);
-            }
-            catch (System.Text.Json.JsonException)
-            {
-                return Results.BadRequest(new { error = "Invalid JSON body" });
-            }
-
-            if (string.IsNullOrWhiteSpace(profile.Name))
-            {
-                return Results.BadRequest(new { error = "Quality profile name is required" });
+                return Results.BadRequest(new { error });
             }
 
             var duplicate = await db.QualityProfiles.FirstOrDefaultAsync(p => p.Name == profile.Name);
@@ -356,7 +368,7 @@ public static class SonarrConfigEndpoints
             db.QualityProfiles.Add(profile);
             await db.SaveChangesAsync();
 
-            return Results.Ok(ToV3QualityProfile(profile));
+            return Results.Ok(await ToV3QualityProfileAsync(db, profile));
         });
 
         // PUT /api/v3/qualityprofile/{id} - Update a quality profile.
@@ -372,19 +384,17 @@ public static class SonarrConfigEndpoints
                 return Results.NotFound();
             }
 
-            QualityProfile incoming;
-            try
+            // Apply reads the stored item order, which depends on IsCustomized,
+            // so it must run before the profile is marked as customized.
+            var error = await ApplyV3QualityProfileAsync(db, json, existing, isNew: false, logger);
+            if (error != null)
             {
-                incoming = ParseV3QualityProfile(json);
-            }
-            catch (System.Text.Json.JsonException)
-            {
-                return Results.BadRequest(new { error = "Invalid JSON body" });
+                return Results.BadRequest(new { error });
             }
 
             var duplicateName = await db.QualityProfiles
-                .FirstOrDefaultAsync(p => p.Name == incoming.Name && p.Id != id);
-            if (duplicateName != null)
+                .AnyAsync(p => p.Name == existing.Name && p.Id != id);
+            if (duplicateName)
             {
                 return Results.BadRequest(new { error = "A quality profile with this name already exists" });
             }
@@ -395,16 +405,9 @@ public static class SonarrConfigEndpoints
                 logger.LogInformation("[V3-COMPAT] Marked quality profile '{Name}' as customized via v3 write - TRaSH auto-sync paused", existing.Name);
             }
 
-            existing.Name = incoming.Name;
-            existing.UpgradesAllowed = incoming.UpgradesAllowed;
-            existing.CutoffQuality = incoming.CutoffQuality;
-            existing.Items = incoming.Items;
-            existing.MinFormatScore = incoming.MinFormatScore;
-            existing.CutoffFormatScore = incoming.CutoffFormatScore;
-
             await db.SaveChangesAsync();
 
-            return Results.Ok(ToV3QualityProfile(existing));
+            return Results.Ok(await ToV3QualityProfileAsync(db, existing));
         });
 
         // DELETE /api/v3/qualityprofile/{id} - Remove a single quality profile.
@@ -984,7 +987,7 @@ public static class SonarrConfigEndpoints
             Notification incoming;
             try
             {
-                incoming = ParseV3Notification(json, existing.Enabled);
+                incoming = ParseV3Notification(json, existing);
             }
             catch (JsonException)
             {
@@ -1138,11 +1141,16 @@ public static class SonarrConfigEndpoints
         return list;
     }
 
+    // The v3 trigger names that Sportarr stores under the same key.
+    private static readonly string[] V3NotificationTriggers =
+    {
+        "onGrab", "onDownload", "onUpgrade", "onRename", "onHealthIssue", "onApplicationUpdate"
+    };
+
     private static object ToV3Notification(Notification n)
     {
         var configFields = new List<object>();
-        var onDownload = false;
-        var onUpgrade = false;
+        var enabledTriggers = new HashSet<string>();
         try
         {
             using var configDoc = JsonDocument.Parse(string.IsNullOrWhiteSpace(n.ConfigJson) ? "{}" : n.ConfigJson);
@@ -1150,10 +1158,13 @@ public static class SonarrConfigEndpoints
             {
                 configFields.Add(new { name = prop.Name, value = JsonElementToObject(prop.Value) });
             }
-            onDownload = configDoc.RootElement.TryGetProperty("onDownload", out var download)
-                && download.ValueKind == JsonValueKind.True;
-            onUpgrade = configDoc.RootElement.TryGetProperty("onUpgrade", out var upgrade)
-                && upgrade.ValueKind == JsonValueKind.True;
+            foreach (var trigger in V3NotificationTriggers)
+            {
+                if (configDoc.RootElement.TryGetProperty(trigger, out var value) && value.ValueKind == JsonValueKind.True)
+                {
+                    enabledTriggers.Add(trigger);
+                }
+            }
         }
         catch (JsonException)
         {
@@ -1168,45 +1179,61 @@ public static class SonarrConfigEndpoints
             implementation = n.Implementation,
             implementationName = n.Implementation,
             configContract = n.Implementation + "Settings",
-            onGrab = false,
-            onDownload,
-            onUpgrade,
-            onRename = false,
+            onGrab = enabledTriggers.Contains("onGrab"),
+            onDownload = enabledTriggers.Contains("onDownload"),
+            onUpgrade = enabledTriggers.Contains("onUpgrade"),
+            onRename = enabledTriggers.Contains("onRename"),
             onSeriesDelete = false,
             onEpisodeFileDelete = false,
             onEpisodeFileDeleteForUpgrade = false,
-            onHealthIssue = false,
-            onApplicationUpdate = false,
-            supportsOnGrab = false,
+            onHealthIssue = enabledTriggers.Contains("onHealthIssue"),
+            onApplicationUpdate = enabledTriggers.Contains("onApplicationUpdate"),
+            supportsOnGrab = true,
             supportsOnDownload = true,
             supportsOnUpgrade = true,
+            supportsOnRename = true,
+            supportsOnHealthIssue = true,
+            supportsOnApplicationUpdate = true,
             tags = n.Tags,
             fields = configFields,
         };
     }
 
-    private static Notification ParseV3Notification(string json) => ParseV3Notification(json, true);
+    private static Notification ParseV3Notification(string json) => ParseV3Notification(json, null);
 
-    private static Notification ParseV3Notification(string json, bool enabledFallback)
+    private static Notification ParseV3Notification(string json, Notification? stored)
     {
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
 
         var notification = new Notification
         {
-            Name = root.TryGetProperty("name", out var n) ? n.GetString() ?? string.Empty : string.Empty,
-            Implementation = root.TryGetProperty("implementation", out var impl) ? impl.GetString() ?? string.Empty : string.Empty,
+            Name = ReadTextOr(root, "name", stored?.Name),
+            Implementation = NotificationService.CanonicalImplementation(ReadTextOr(root, "implementation", stored?.Implementation)),
             // Hard-coding this to true switched a deliberately disabled
             // connection back on the moment anything edited it, and the user
             // started getting notifications they had turned off.
+            Tags = stored?.Tags ?? new List<int>(),
             Enabled = root.TryGetProperty("enabled", out var enabledProp)
                 && enabledProp.ValueKind is JsonValueKind.True or JsonValueKind.False
                 ? enabledProp.GetBoolean()
-                : enabledFallback,
+                : stored?.Enabled ?? true,
         };
 
-        var config = new Dictionary<string, object>();
-        if (root.TryGetProperty("fields", out var fields) && fields.ValueKind == JsonValueKind.Array)
+        var hasFields = root.TryGetProperty("fields", out var fields) && fields.ValueKind == JsonValueKind.Array && fields.GetArrayLength() > 0;
+        var sameImplementation = stored != null && string.Equals(
+            NotificationService.CanonicalImplementation(stored.Implementation), notification.Implementation, StringComparison.OrdinalIgnoreCase);
+
+        // A body without fields must not erase the stored address or credentials.
+        var config = ReadStoredConfig(stored?.ConfigJson);
+        if (hasFields || !sameImplementation)
+        {
+            // Sent fields replace the stored ones. The same setting can have more than
+            // one name, and an old address left behind would win over the new one.
+            config = config.Where(c => IsTriggerName(c.Key)).ToDictionary(c => c.Key, c => c.Value);
+        }
+
+        if (hasFields)
         {
             foreach (var field in fields.EnumerateArray())
             {
@@ -1220,7 +1247,7 @@ public static class SonarrConfigEndpoints
             }
         }
 
-        foreach (var trigger in new[] { "onDownload", "onUpgrade" })
+        foreach (var trigger in V3NotificationTriggers)
         {
             if (root.TryGetProperty(trigger, out var value) &&
                 value.ValueKind is JsonValueKind.True or JsonValueKind.False)
@@ -1237,6 +1264,30 @@ public static class SonarrConfigEndpoints
         }
 
         return notification;
+    }
+
+    private static bool IsTriggerName(string key) =>
+        key.Length > 2 && key.StartsWith("on", StringComparison.Ordinal) && char.IsUpper(key[2]);
+
+    private static string ReadTextOr(JsonElement root, string property, string? fallback)
+    {
+        var text = root.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+        return string.IsNullOrWhiteSpace(text) ? fallback ?? string.Empty : text;
+    }
+
+    private static Dictionary<string, object> ReadStoredConfig(string? json)
+    {
+        try
+        {
+            return string.IsNullOrWhiteSpace(json)
+                ? new Dictionary<string, object>()
+                : JsonSerializer.Deserialize<Dictionary<string, object>>(json) ?? new Dictionary<string, object>();
+        }
+        catch (JsonException)
+        {
+            // A write must be able to repair a damaged row.
+            return new Dictionary<string, object>();
+        }
     }
 
     private static object JsonElementToObject(JsonElement el) => el.ValueKind switch
@@ -1398,65 +1449,41 @@ public static class SonarrConfigEndpoints
     }
 
     // --- v3 quality profile / quality definition write-path helpers ---
-    // The v3 wire shape nests quality under items[].quality.{id,name} and
-    // keeps v4-only scoring fields flat; the native model is the reverse
-    // (flat quality id, no v4 marker needed since Sportarr is single-version).
-    // These centralize that translation so POST/PUT/GET all agree on shape.
+    // V3QualityProfileMapper owns the profile translation. These helpers load
+    // the qualities and custom formats that it needs.
 
-    private static QualityProfile ParseV3QualityProfile(string json)
+    private static async Task<string?> ApplyV3QualityProfileAsync(
+        SportarrDbContext db, string json, QualityProfile profile, bool isNew, ILogger logger)
     {
-        using var doc = System.Text.Json.JsonDocument.Parse(json);
-        var root = doc.RootElement;
+        var definitions = await db.QualityDefinitions.AsNoTracking().ToListAsync();
+        var formatIds = (await db.CustomFormats.Select(f => f.Id).ToListAsync()).ToHashSet();
 
-        var profile = new QualityProfile
+        try
         {
-            Name = root.TryGetProperty("name", out var n) ? n.GetString() ?? string.Empty : string.Empty,
-            UpgradesAllowed = root.TryGetProperty("upgradeAllowed", out var ua) && ua.GetBoolean(),
-            CutoffQuality = root.TryGetProperty("cutoff", out var c) && c.ValueKind == System.Text.Json.JsonValueKind.Number
-                ? c.GetInt32()
-                : null,
-            MinFormatScore = root.TryGetProperty("minFormatScore", out var mfs) && mfs.ValueKind == System.Text.Json.JsonValueKind.Number
-                ? mfs.GetInt32()
-                : null,
-            CutoffFormatScore = root.TryGetProperty("cutoffFormatScore", out var cfs) && cfs.ValueKind == System.Text.Json.JsonValueKind.Number
-                ? cfs.GetInt32()
-                : null,
-        };
-
-        if (root.TryGetProperty("items", out var items) && items.ValueKind == System.Text.Json.JsonValueKind.Array)
-        {
-            foreach (var item in items.EnumerateArray())
+            using var doc = JsonDocument.Parse(json);
+            var error = V3QualityProfileMapper.Apply(
+                doc.RootElement, profile, isNew, definitions, formatIds, out var unknownFormatIds);
+            if (unknownFormatIds.Count > 0)
             {
-                if (!item.TryGetProperty("quality", out var quality))
-                {
-                    continue;
-                }
-
-                var qualityId = quality.TryGetProperty("id", out var qid) ? qid.GetInt32() : 0;
-                var qualityName = quality.TryGetProperty("name", out var qname) ? qname.GetString() ?? string.Empty : string.Empty;
-                var allowed = item.TryGetProperty("allowed", out var al) && al.GetBoolean();
-
-                profile.Items.Add(new QualityItem { Quality = qualityId, Name = qualityName, Allowed = allowed });
+                logger.LogWarning("[V3-COMPAT] Quality profile '{Name}' lists custom formats that do not exist, skipped: {Ids}",
+                    profile.Name, string.Join(", ", unknownFormatIds));
             }
-        }
 
-        return profile;
+            return error;
+        }
+        catch (JsonException ex)
+        {
+            logger.LogDebug(ex, "[V3-COMPAT] Rejected quality profile body");
+            return "Invalid JSON body";
+        }
     }
 
-    private static object ToV3QualityProfile(QualityProfile p) => new
+    private static async Task<object> ToV3QualityProfileAsync(SportarrDbContext db, QualityProfile profile)
     {
-        id = p.Id,
-        name = p.Name,
-        upgradeAllowed = p.UpgradesAllowed,
-        cutoff = p.CutoffQuality ?? 0,
-        minFormatScore = p.MinFormatScore ?? 0,
-        cutoffFormatScore = p.CutoffFormatScore ?? 0,
-        items = p.Items.Select(i => new
-        {
-            quality = new { id = i.Quality, name = i.Name },
-            allowed = i.Allowed
-        })
-    };
+        var definitions = await db.QualityDefinitions.AsNoTracking().ToListAsync();
+        var formats = await db.CustomFormats.AsNoTracking().ToListAsync();
+        return V3QualityProfileMapper.ToV3(profile, definitions, formats);
+    }
 
     private static void ApplyV3QualityDefinition(System.Text.Json.JsonElement element, QualityDefinition definition)
     {

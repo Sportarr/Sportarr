@@ -18,6 +18,16 @@ namespace Sportarr.Api.Services;
 /// </summary>
 public class NotificationService : INotificationService
 {
+    // Keep in step with the send switch below. That switch compares with case.
+    private static readonly string[] KnownImplementations =
+    {
+        "Discord", "Telegram", "Pushover", "Slack", "Webhook", "Notifiarr", "Email", "Apprise", "Ntfy", "Gotify", "Join",
+        "Mattermost", "Pushbullet", "SimplePush", "CustomScript", "Plex", "Jellyfin", "Emby", "Kodi"
+    };
+
+    internal static string CanonicalImplementation(string name) =>
+        KnownImplementations.FirstOrDefault(k => string.Equals(k, name.Trim(), StringComparison.OrdinalIgnoreCase)) ?? name;
+
     private readonly IServiceProvider _serviceProvider;
     private readonly ILogger<NotificationService> _logger;
     private readonly HttpClient _httpClient;

@@ -40,4 +40,21 @@ public class LanguageDetectorTests
         LanguageDetector.DetectLanguage("Some.Event.2026.1080p.WEB.h264-GRP")
             .Should().Be("English");
     }
+
+    [Theory]
+    [InlineData(10, "Some.Event.2026.CHINESE.1080p.WEB.h264-GRP", true)]
+    [InlineData(10, "Some.Event.2026.RUSSIAN.1080p.WEB.h264-GRP", false)]
+    [InlineData(21, "Some.Event.2026.KOREAN.1080p.WEB.h264-GRP", true)]
+    [InlineData(21, "Some.Event.2026.HEBREW.1080p.WEB.h264-GRP", false)]
+    [InlineData(4, "Some.Event.2026.GERMAN.1080p.WEB.h264-GRP", true)]
+    [InlineData(-2, "Some.Event.2026.1080p.WEB.h264-GRP", true)]
+    [InlineData(19, "Some.Event.2026.FLEMISH.1080p.WEB.h264-GRP", true)]
+    [InlineData(33, "Some.Event.2026.PTBR.1080p.WEB.h264-GRP", true)]
+    [InlineData(34, "Some.Event.2026.LATINO.1080p.WEB.h264-GRP", true)]
+    public void GuideLanguageIds_MatchTheLanguageTheGuideMeans(int id, string title, bool expected)
+    {
+        var detected = LanguageDetector.DetectLanguage(title) ?? "English";
+
+        (LanguageDetector.NameForCustomFormatId(id) == detected).Should().Be(expected);
+    }
 }

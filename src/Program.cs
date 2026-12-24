@@ -1184,6 +1184,8 @@ app.MapSonarrSeriesEndpoints();
 app.MapSonarrCalendarEndpoint();
 app.MapSonarrEpisodeFileEndpoints();
 app.MapSonarrConfigEndpoints();
+app.MapSonarrNamingEndpoints();
+app.MapSonarrLanguageEndpoints();
 app.MapSonarrIndexerEndpoints();
 app.MapSonarrDownloadClientEndpoint();
 app.MapSonarrQueueEndpoints();

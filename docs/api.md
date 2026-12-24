@@ -199,9 +199,38 @@ Interactive release search (`GET /api/v3/release`) is not implemented.
 | GET | `/api/v3/indexer` | List indexers |
 | POST | `/api/v3/indexer` | Create indexer (Prowlarr sync) |
 | GET | `/api/v3/rootfolder` | List root folders |
-| GET | `/api/v3/qualityprofile` | List quality profiles |
+| GET | `/api/v3/qualityprofile` | List quality profiles with their custom format scores |
+| GET | `/api/v3/qualityprofile/{id}` | Get a quality profile by ID |
+| GET | `/api/v3/qualityprofile/schema` | Blank profile to fill in and create |
+| POST | `/api/v3/qualityprofile` | Create a quality profile |
+| PUT | `/api/v3/qualityprofile/{id}` | Update a quality profile, scores included |
+| GET | `/api/v3/config/naming` | File and folder naming |
+| PUT | `/api/v3/config/naming` | Update naming. A format with tokens Sportarr does not have is not saved, nor is one without a part token while multi-part events are on |
+| GET | `/api/v3/language` | List languages |
+| GET | `/api/v3/history` | Grab and import history. Filters are `eventType`, `seriesIds`, `episodeId` and `downloadId` |
+| GET | `/api/v3/command` | List queued, running and recent commands |
+| GET | `/api/v3/command/{id}` | Get command status |
+| POST | `/api/v3/command` | Run a command, see below |
+| DELETE | `/api/v3/command/{id}` | Cancel a command |
 | GET | `/api/v3/tag` | List tags |
 | GET | `/api/v3/importlistexclusion` | List import exclusions |
+
+### Commands
+
+`POST /api/v3/command` runs these commands. Any other name is accepted and does nothing.
+
+| Command | What runs |
+|---------|-----------|
+| `RssSync` | RSS sync |
+| `RefreshMonitoredDownloads`, `ProcessMonitoredDownloads` | Download status refresh |
+| `RefreshSeries` | Refresh of the given leagues, at most once every 5 minutes for each league. Without an ID, a check for changes in all leagues, with the same limit |
+| `RescanSeries` | Disk scan of the whole library |
+| `EpisodeSearch` | Search for the given events |
+| `SeriesSearch`, `SeasonSearch` | Search for the monitored events of a league that have no file, or for all monitored events of a season |
+| `MissingEpisodeSearch`, `CutoffUnmetEpisodeSearch` | Backlog search. With a `seriesId`, `MissingEpisodeSearch` covers only that league |
+| `ManualImport` | Import of the given files |
+
+One command queues at most 100 searches, newest events first. A search that has started, or is next to start, cannot be cancelled.
 
 ## Example: Searching for an Event
 

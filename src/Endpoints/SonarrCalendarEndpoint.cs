@@ -42,8 +42,7 @@ public static class SonarrCalendarEndpoint
 
             var events = await query.OrderBy(e => e.EventDate).ToListAsync();
 
-            var rootFolder = await db.RootFolders.FirstOrDefaultAsync();
-            var rootPath = rootFolder?.Path ?? "/data";
+            var paths = await Helpers.V3SeriesPathResolver.LoadAsync(db);
 
             var episodes = events.Select(e =>
             {
@@ -55,7 +54,7 @@ public static class SonarrCalendarEndpoint
                 object? seriesObj = null;
                 if (includeSeries == true && e.League != null)
                 {
-                    var leaguePath = Path.Combine(rootPath, e.League.Name.Replace(" ", "-"));
+                    var leaguePath = paths.PathFor(e.League);
                     // remoteUrl must always accompany url: calendar consumers
                     // (Homarr's zod schema among them) require it as a string
                     // on every image entry.

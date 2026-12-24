@@ -952,52 +952,10 @@ public class ReleaseEvaluator
         // Handle numeric IDs (TRaSH format) or language names
         if (int.TryParse(value, out var langId))
         {
-            // Map language IDs to language names
-            // Special IDs: -2 = Original (series original language), -1 = Any, 0 = Unknown
-            // For sports content, "Original" is always English
-            var targetLanguage = langId switch
-            {
-                -2 => "English", // Original language - for sports, this is always English
-                -1 => detectedLanguage, // Any language - always matches
-                0 => "English", // Unknown - treat as English (safe default)
-                1 => "English",
-                2 => "French",
-                3 => "Spanish",
-                4 => "German",
-                5 => "Italian",
-                8 => "Japanese",
-                10 => "Russian",
-                11 => "Portuguese",
-                12 => "Dutch",
-                13 => "Swedish",
-                14 => "Norwegian",
-                15 => "Danish",
-                16 => "Finnish",
-                17 => "Turkish",
-                18 => "Greek",
-                19 => "Korean",
-                20 => "Hungarian",
-                21 => "Hebrew",
-                22 => "Lithuanian",
-                23 => "Czech",
-                24 => "Hindi",
-                25 => "Romanian",
-                26 => "Thai",
-                27 => "Bulgarian",
-                28 => "Polish",
-                29 => "Chinese",
-                30 => "Vietnamese",
-                31 => "Arabic",
-                32 => "Ukrainian",
-                33 => "Persian",
-                34 => "Bengali",
-                35 => "Slovak",
-                36 => "Latvian",
-                37 => "Indonesian",
-                38 => "Catalan",
-                39 => "Bosnian",
-                _ => null
-            };
+            // -1 means any language. For sports, "Original" is always English.
+            var targetLanguage = langId == -1
+                ? detectedLanguage
+                : LanguageDetector.NameForCustomFormatId(langId);
 
             if (targetLanguage == null)
                 return false;
