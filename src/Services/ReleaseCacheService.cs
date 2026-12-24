@@ -429,7 +429,7 @@ public class ReleaseCacheService
             parsed.Year = int.Parse(yearMatch.Groups[1].Value);
 
         // Extract round/week number
-        var roundMatch = Regex.Match(title, @"(?:Round|R|Week|W)\.?(\d{1,2})\b", RegexOptions.IgnoreCase);
+        var roundMatch = Regex.Match(title, @"(?:Round|(?<!\p{L})(?:MW|GW|R|W)|Week)\.?(\d{1,2})\b", RegexOptions.IgnoreCase);
         if (roundMatch.Success)
             parsed.RoundNumber = int.Parse(roundMatch.Groups[1].Value);
 
