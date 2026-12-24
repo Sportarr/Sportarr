@@ -17,10 +17,6 @@ import {
   type UpdateStatus,
 } from './updateMechanismPresentation';
 
-interface GeneralSettingsProps {
-  showAdvanced?: boolean;
-}
-
 // Settings interfaces matching backend models
 interface HostSettings {
   bindAddress: string;
@@ -28,6 +24,9 @@ interface HostSettings {
   urlBase: string;
   instanceName: string;
   launchBrowser: boolean;
+  // The SSL values and the proxy values have no control on this page,
+  // because no code reads them. The server stores them and a save replaces
+  // each group whole, so the page sends back the values that it loaded.
   enableSsl: boolean;
   sslPort: number;
   sslCertPath: string;
@@ -44,6 +43,7 @@ interface SecuritySettings {
   trustedProxies?: string;
 }
 
+// No control on this page. See the note on the SSL values.
 interface ProxySettings {
   useProxy: boolean;
   proxyType: string;
@@ -84,8 +84,11 @@ interface UpdateSettings {
 const UPDATE_POLL_INTERVAL_MS = 3000;
 const UPDATE_WAIT_LIMIT_MS = 20 * 60 * 1000;
 
-export default function GeneralSettings({ showAdvanced = false }: GeneralSettingsProps) {
+export default function GeneralSettings() {
   const navigate = useNavigate();
+  const [showAdvanced, setShowAdvanced] = useState(
+    () => localStorage.getItem('sportarr-showAdvanced-general') === 'true'
+  );
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [apiKeyCopied, setApiKeyCopied] = useState(false);
@@ -173,6 +176,10 @@ export default function GeneralSettings({ showAdvanced = false }: GeneralSetting
   useEffect(() => () => {
     if (updatePollTimer.current !== null) window.clearInterval(updatePollTimer.current);
   }, []);
+
+  useEffect(() => {
+    localStorage.setItem('sportarr-showAdvanced-general', showAdvanced.toString());
+  }, [showAdvanced]);
 
   const loadUpdateStatus = async () => {
     try {
@@ -588,7 +595,17 @@ export default function GeneralSettings({ showAdvanced = false }: GeneralSetting
         saveDisabled={loadFailed}
         hasUnsavedChanges={hasUnsavedChanges}
         saveButtonText={saving ? 'Saving...' : 'Save Changes'}
-      />
+      >
+        <label className="flex items-center space-x-2 cursor-pointer text-sm text-gray-300">
+          <input
+            type="checkbox"
+            checked={showAdvanced}
+            onChange={(e) => setShowAdvanced(e.target.checked)}
+            className="w-4 h-4 rounded border-gray-600 bg-gray-800 text-red-600 focus:ring-red-600 focus:ring-offset-gray-900"
+          />
+          <span>Show Advanced</span>
+        </label>
+      </SettingsHeader>
 
       <div className="max-w-6xl mx-auto px-6">
 
@@ -686,63 +703,6 @@ export default function GeneralSettings({ showAdvanced = false }: GeneralSetting
               </p>
             </div>
           </label>
-
-          {showAdvanced && (
-            <>
-              <label className="flex items-start space-x-3 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={hostSettings.enableSsl}
-                  onChange={(e) => setHostSettings(prev => ({ ...prev, enableSsl: e.target.checked }))}
-                  className="mt-1 w-5 h-5 rounded border-gray-600 bg-gray-800 text-red-600 focus:ring-red-600"
-                />
-                <div>
-                  <span className="text-white font-medium">Enable SSL</span>
-                  <p className="text-sm text-gray-400 mt-1">
-                    Requires restart. Use SSL to access Sportarr (https://)
-                  </p>
-                  <span className="inline-block mt-1 px-2 py-0.5 bg-yellow-900/30 text-yellow-400 text-xs rounded">
-                    Advanced
-                  </span>
-                </div>
-              </label>
-
-              {hostSettings.enableSsl && (
-                <div className="ml-8 space-y-4 p-4 bg-black/30 rounded-lg">
-                  <div>
-                    <label className="block text-white font-medium mb-2">SSL Port</label>
-                    <input
-                      type="number"
-                      value={hostSettings.sslPort}
-                      onChange={(e) => setHostSettings(prev => ({ ...prev, sslPort: Number(e.target.value) }))}
-                      className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-red-600"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-white font-medium mb-2">SSL Certificate Path</label>
-                    <input
-                      type="text"
-                      value={hostSettings.sslCertPath}
-                      onChange={(e) => setHostSettings(prev => ({ ...prev, sslCertPath: e.target.value }))}
-                      className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-red-600"
-                      placeholder="/path/to/cert.pfx"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-white font-medium mb-2">SSL Certificate Password</label>
-                    <input
-                      type="password"
-                      value={hostSettings.sslCertPassword}
-                      onChange={(e) => setHostSettings(prev => ({ ...prev, sslCertPassword: e.target.value }))}
-                      className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-red-600"
-                    />
-                  </div>
-                </div>
-              )}
-            </>
-          )}
         </div>
       </div>
 
@@ -940,123 +900,6 @@ export default function GeneralSettings({ showAdvanced = false }: GeneralSetting
           )}
         </div>
       </div>
-
-      {/* Proxy */}
-      {showAdvanced && (
-        <div className="mb-8 bg-gradient-to-br from-gray-900 to-black border border-yellow-900/30 rounded-lg p-6">
-          <h3 className="text-xl font-semibold text-white mb-4">
-            Proxy Settings
-            <span className="ml-2 px-2 py-0.5 bg-yellow-900/30 text-yellow-400 text-xs rounded">
-              Advanced
-            </span>
-          </h3>
-
-          <div className="space-y-4">
-            <label className="flex items-start space-x-3 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={proxySettings.useProxy}
-                onChange={(e) => setProxySettings(prev => ({ ...prev, useProxy: e.target.checked }))}
-                className="mt-1 w-5 h-5 rounded border-gray-600 bg-gray-800 text-red-600 focus:ring-red-600"
-              />
-              <div>
-                <span className="text-white font-medium">Use Proxy</span>
-                <p className="text-sm text-gray-400 mt-1">
-                  Route requests through a proxy server
-                </p>
-              </div>
-            </label>
-
-            {proxySettings.useProxy && (
-              <div className="ml-8 space-y-4 p-4 bg-black/30 rounded-lg">
-                <div>
-                  <label className="block text-white font-medium mb-2">Proxy Type</label>
-                  <select
-                    value={proxySettings.proxyType}
-                    onChange={(e) => setProxySettings(prev => ({ ...prev, proxyType: e.target.value }))}
-                    className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-red-600"
-                  >
-                    <option value="http">HTTP(S)</option>
-                    <option value="socks4">SOCKS4</option>
-                    <option value="socks5">SOCKS5</option>
-                  </select>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                  <div className="col-span-2">
-                    <label className="block text-white font-medium mb-2">Hostname</label>
-                    <input
-                      type="text"
-                      value={proxySettings.proxyHostname}
-                      onChange={(e) => setProxySettings(prev => ({ ...prev, proxyHostname: e.target.value }))}
-                      className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-red-600"
-                      placeholder="proxy.example.com"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-white font-medium mb-2">Port</label>
-                    <input
-                      type="number"
-                      value={proxySettings.proxyPort}
-                      onChange={(e) => setProxySettings(prev => ({ ...prev, proxyPort: Number(e.target.value) }))}
-                      className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-red-600"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-white font-medium mb-2">Username</label>
-                    <input
-                      type="text"
-                      value={proxySettings.proxyUsername}
-                      onChange={(e) => setProxySettings(prev => ({ ...prev, proxyUsername: e.target.value }))}
-                      className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-red-600"
-                      placeholder="Optional"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-white font-medium mb-2">Password</label>
-                    <input
-                      type="password"
-                      value={proxySettings.proxyPassword}
-                      onChange={(e) => setProxySettings(prev => ({ ...prev, proxyPassword: e.target.value }))}
-                      className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-red-600"
-                      placeholder="Optional"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-white font-medium mb-2">Ignored Addresses</label>
-                  <input
-                    type="text"
-                    value={proxySettings.proxyBypassFilter}
-                    onChange={(e) => setProxySettings(prev => ({ ...prev, proxyBypassFilter: e.target.value }))}
-                    className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-red-600"
-                    placeholder="localhost,127.0.0.1"
-                  />
-                  <p className="text-xs text-gray-500 mt-1">
-                    Comma separated list of addresses that bypass the proxy
-                  </p>
-                </div>
-
-                <label className="flex items-center space-x-3 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={proxySettings.proxyBypassLocalAddresses}
-                    onChange={(e) => setProxySettings(prev => ({ ...prev, proxyBypassLocalAddresses: e.target.checked }))}
-                    className="w-4 h-4 rounded border-gray-600 bg-gray-800 text-red-600 focus:ring-red-600"
-                  />
-                  <span className="text-sm text-gray-300">Bypass Proxy for Local Addresses</span>
-                </label>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
 
       {/* Logging */}
       <div className="mb-8 bg-gradient-to-br from-gray-900 to-black border border-red-900/30 rounded-lg p-6">
