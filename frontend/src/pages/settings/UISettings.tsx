@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { PaintBrushIcon, CalendarIcon, ClockIcon, EyeIcon, GlobeAltIcon } from '@heroicons/react/24/outline';
 import { useQueryClient } from '@tanstack/react-query';
+import { toast } from 'sonner';
 import { apiGet, apiPut } from '../../utils/api';
 import SettingsHeader from '../../components/SettingsHeader';
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
@@ -80,6 +81,7 @@ export default function UISettings({ showAdvanced: propShowAdvanced = false }: U
     // Timezone
     timeZone: '',
   });
+  const [loadFailed, setLoadFailed] = useState(false);
 
   // Persist showAdvanced to localStorage when changed
   useEffect(() => {
@@ -105,20 +107,27 @@ export default function UISettings({ showAdvanced: propShowAdvanced = false }: U
     }
   };
 
+  // After a failed load the page holds defaults, and a save would write
+  // them over every stored value. The failure is recorded and Save stays
+  // off until a load succeeds.
   const loadSettings = async () => {
+    setLoadFailed(false);
     try {
       const response = await apiGet('/api/settings');
-      if (response.ok) {
-        const data = await response.json();
-        if (data.uiSettings) {
-          const parsed = JSON.parse(data.uiSettings);
-          setSettings(prev => ({ ...prev, ...parsed }));
-          initialSettings.current = { ...settings, ...parsed };
-          setHasUnsavedChanges(false);
-        }
+      if (!response.ok) {
+        setLoadFailed(true);
+        return;
+      }
+      const data = await response.json();
+      if (data.uiSettings) {
+        const parsed = JSON.parse(data.uiSettings);
+        setSettings(prev => ({ ...prev, ...parsed }));
+        initialSettings.current = { ...settings, ...parsed };
+        setHasUnsavedChanges(false);
       }
     } catch (error) {
       console.error('Failed to load UI settings:', error);
+      setLoadFailed(true);
     } finally {
       setLoading(false);
     }
@@ -135,6 +144,14 @@ export default function UISettings({ showAdvanced: propShowAdvanced = false }: U
   // For now, we only block browser refresh/close via the useUnsavedChanges hook
 
   const handleSave = async () => {
+    // Nothing was loaded, so the page holds defaults, not the stored values.
+    if (!initialSettings.current) {
+      toast.error('Settings Not Loaded', {
+        description: 'Current settings could not be read. Reload the page before saving.',
+      });
+      return;
+    }
+
     setSaving(true);
     try {
       // Send only the interface preferences. Reading the whole settings object
@@ -157,10 +174,18 @@ export default function UISettings({ showAdvanced: propShowAdvanced = false }: U
           theme: settings.theme,
         }));
       } else {
-        console.error('Failed to save UI settings');
+        // A refused save names the value that the server did not accept.
+        const problem = await saveResponse.json().catch(() => null);
+        const reasons = problem?.errors ? Object.values(problem.errors).flat() : [];
+        toast.error('Save Failed', {
+          description: typeof reasons[0] === 'string' ? reasons[0] : 'Failed to save UI settings.',
+        });
       }
     } catch (error) {
       console.error('Failed to save UI settings:', error);
+      toast.error('Save Failed', {
+        description: 'Failed to save UI settings. Please try again.',
+      });
     } finally {
       setSaving(false);
     }
@@ -195,6 +220,7 @@ export default function UISettings({ showAdvanced: propShowAdvanced = false }: U
         subtitle="User interface preferences and customization"
         onSave={handleSave}
         isSaving={saving}
+        saveDisabled={loadFailed}
         hasUnsavedChanges={hasUnsavedChanges}
         saveButtonText="Save Changes"
       >
@@ -210,6 +236,22 @@ export default function UISettings({ showAdvanced: propShowAdvanced = false }: U
       </SettingsHeader>
 
       <div className="max-w-4xl mx-auto px-6">
+
+      {loadFailed && (
+        <div className="mb-8 rounded-lg border border-red-700 bg-red-950/50 p-4">
+          <p className="text-white font-semibold">Settings could not be loaded</p>
+          <p className="text-gray-300 text-sm mt-1">
+            The fields below show defaults, not your saved settings. Saving is
+            blocked so your configuration is not overwritten.
+          </p>
+          <button
+            onClick={loadSettings}
+            className="mt-3 px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-lg transition-colors text-sm"
+          >
+            Try Again
+          </button>
+        </div>
+      )}
 
       {/* Calendar */}
       <div className="mb-8 bg-gradient-to-br from-gray-900 to-black border border-red-900/30 rounded-lg p-6">
