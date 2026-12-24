@@ -23,7 +23,6 @@ interface HostSettings {
   port: number;
   urlBase: string;
   instanceName: string;
-  launchBrowser: boolean;
   // The SSL values and the proxy values have no control on this page,
   // because no code reads them. The server stores them and a save replaces
   // each group whole, so the page sends back the values that it loaded.
@@ -108,7 +107,6 @@ export default function GeneralSettings() {
     port: 1867,
     urlBase: '',
     instanceName: 'Sportarr',
-    launchBrowser: false,
     enableSsl: false,
     sslPort: 1868,
     sslCertPath: '',
@@ -688,21 +686,6 @@ export default function GeneralSettings() {
               Instance name in browser tab and notifications
             </p>
           </div>
-
-          <label className="flex items-start space-x-3 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={hostSettings.launchBrowser}
-              onChange={(e) => setHostSettings(prev => ({ ...prev, launchBrowser: e.target.checked }))}
-              className="mt-1 w-5 h-5 rounded border-gray-600 bg-gray-800 text-red-600 focus:ring-red-600"
-            />
-            <div>
-              <span className="text-white font-medium">Launch Browser on Startup</span>
-              <p className="text-sm text-gray-400 mt-1">
-                Automatically open web browser when Sportarr starts (useful for desktop installations)
-              </p>
-            </div>
-          </label>
         </div>
       </div>
 

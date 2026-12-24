@@ -140,6 +140,14 @@ describe('General settings advanced view', () => {
     }
   });
 
+  it('shows no Launch Browser control', async () => {
+    mockServer();
+    renderWithProviders(<GeneralSettings />);
+
+    expect(await screen.findByText('Instance Name')).toBeInTheDocument();
+    expect(screen.queryByText('Launch Browser on Startup')).not.toBeInTheDocument();
+  });
+
   it('sends the stored SSL and proxy values back unchanged on a save', async () => {
     const user = userEvent.setup();
     mockServer();
