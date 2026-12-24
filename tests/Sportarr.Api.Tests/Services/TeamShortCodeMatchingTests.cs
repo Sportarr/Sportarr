@@ -91,6 +91,26 @@ public class TeamShortCodeMatchingTests
         result.MatchReasons.Should().Contain("Both team names found");
     }
 
+    /// <summary>
+    /// Some NHL posts write both team codes as one word (issue 515).
+    /// </summary>
+    [Theory]
+    [InlineData("NHL-2026-12-22_TORDET_SN", true)]
+    [InlineData("NHL-2026-12-22_DETTOR_SN", true)]
+    [InlineData("NHL-2026-12-22_NYRNYI_MSGSN", false)]
+    [InlineData("NHL-2026-12-22_TORMTL_SN", false)]
+    [InlineData("NHL-2026-12-18_TORDET_SN", false)]
+    [InlineData("2026-12-22_TORDET_SN", false)]
+    public void NhlReleasesWithJoinedCodes_MatchOnlyTheNamedGame(string title, bool expected)
+    {
+        var evt = Game(Nhl, "Detroit Red Wings", "Toronto Maple Leafs",
+            new DateTime(2026, 12, 23, 0, 0, 0, DateTimeKind.Utc));
+
+        var result = Validate(title, evt);
+
+        result.IsMatch.Should().Be(expected, string.Join("; ", result.Rejections));
+    }
+
     [Fact]
     public void NflReleaseNamedByCodes_MatchesTheRightGame()
     {

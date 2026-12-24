@@ -13,7 +13,8 @@ namespace Sportarr.Api.Services;
 ///
 /// A code is an upper-case word of two to four letters. A code counts for a
 /// team only when all of these are true:
-/// - it stands as a whole token;
+/// - it stands as a whole token, or the title names the league and it is half
+///   of one word made of both event teams' codes, each three letters or more;
 /// - exactly one team of the league owns it;
 /// - it faces the other team of the event across "vs", "v", "at" or "@",
 ///   or it stands next to a code of the other team;
@@ -138,12 +139,15 @@ public static class TeamCodeEvidence
             return None;
         var releaseNamesLeague = releaseLeagueKey != null;
 
+        var home = BuildSide(homeName, evt.HomeTeam);
+        var away = BuildSide(awayName, evt.AwayTeam);
+        if (releaseNamesLeague)
+            releaseTitle = SplitJoinedPair(releaseTitle, home.Codes, away.Codes);
+
         var tokens = TokenRegex.Matches(releaseTitle);
         if (!tokens.Any(t => IsCandidateCode(t.Value)))
             return None;
 
-        var home = BuildSide(homeName, evt.HomeTeam);
-        var away = BuildSide(awayName, evt.AwayTeam);
         var others = LeagueFranchises(leagueKey)
             .Where(f => !IsSameFranchise(f, home) && !IsSameFranchise(f, away))
             .ToList();
@@ -231,6 +235,23 @@ public static class TeamCodeEvidence
         return new Result(false, homeHits.Count > 0, awayHits.Count > 0,
             Expand(releaseTitle, homeHits, homeName, awayHits, awayName));
     }
+
+    // Some posts write the two codes as one word ("TORDET"). Only the two
+    // teams of this event are split, so no other word changes. Two-letter
+    // codes stay joined, because such short words are too easy to hit by chance.
+    private static string SplitJoinedPair(string title, HashSet<string> home, HashSet<string> away) =>
+        TokenRegex.Replace(title, match =>
+        {
+            foreach (var first in home.Concat(away))
+            {
+                var second = home.Contains(first) ? away : home;
+                if (first.Length >= 3 && match.Value.StartsWith(first, StringComparison.Ordinal) &&
+                    match.Value[first.Length..] is { Length: >= 3 } rest && second.Contains(rest))
+                    return first + "@" + rest;
+            }
+
+            return match.Value;
+        });
 
     // A short name inside the other team's name ("Kings" in "Chennai Super
     // Kings") does not name this team.
