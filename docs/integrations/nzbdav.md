@@ -6,6 +6,9 @@
 
 Usenet streaming via WebDAV, exposed through a SABnzbd-compatible API, so completed downloads mount instead of occupying local disk.
 
+!!! note
+    The NZBdav project is no longer maintained. Its [README](https://github.com/nzbdav-dev/nzbdav#readme) has said so since September 2026 and lists community forks. Sportarr keeps supporting an NZBdav server that you already run.
+
 | | |
 |---|---|
 | Protocol | Usenet |
