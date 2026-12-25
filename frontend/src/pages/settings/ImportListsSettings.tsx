@@ -120,9 +120,12 @@ export default function ImportListsSettings() {
     setSavingList(true);
     try {
       const url = editingList ? `/api/importlist/${editingList.id}` : '/api/importlist';
+      // Only a Custom API list uses the key. A key typed for that type must
+      // not be stored with a list of another type.
+      const list = { ...formData, apiKey: formData.listType === CUSTOM_API ? formData.apiKey : undefined };
       const response = editingList
-        ? await apiPut(url, formData)
-        : await apiPost(url, formData);
+        ? await apiPut(url, list)
+        : await apiPost(url, list);
 
       if (response.ok) {
         // On create, the backend now syncs immediately (rather than
