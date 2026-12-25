@@ -29,7 +29,7 @@
     </description>
     <disclaimer lang="en_GB">Requires a Sportarr instance or sportarr.net access. Configure the server URL in addon settings before scanning a library.</disclaimer>
     <platform>all</platform>
-    <license>MIT</license>
+    <license>GPL-3.0-or-later</license>
     <source>https://github.com/Sportarr/Sportarr</source>
     <website>https://sportarr.net</website>
     <forum>https://github.com/Sportarr/Sportarr/discussions</forum>
