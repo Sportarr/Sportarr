@@ -2,7 +2,7 @@
 <addons>
 <addon id="metadata.tvshows.sportarr"
        name="Sportarr"
-       version="4.1.17"
+       version="4.1.18"
        provider-name="Sportarr">
   <requires>
     <import addon="xbmc.metadata" version="2.1.0"/>
@@ -30,7 +30,7 @@
     </description>
     <disclaimer lang="en_GB">Requires a Sportarr instance or sportarr.net access. Configure the server URL in addon settings before scanning a library.</disclaimer>
     <platform>all</platform>
-    <license>MIT</license>
+    <license>GPL-3.0-or-later</license>
     <source>https://github.com/Sportarr/Sportarr</source>
     <website>https://sportarr.net</website>
     <forum>https://github.com/Sportarr/Sportarr/discussions</forum>
@@ -41,7 +41,7 @@
 </addon>
 <addon id="repository.sportarr"
        name="Sportarr Repository"
-       version="4.1.17"
+       version="4.1.18"
        provider-name="Sportarr">
   <extension point="xbmc.addon.repository" name="Sportarr Repository">
     <dir>
@@ -59,7 +59,7 @@
       Add-ons, Install from repository, Sportarr Repository.
     </description>
     <platform>all</platform>
-    <license>MIT</license>
+    <license>GPL-3.0-or-later</license>
     <source>https://github.com/Sportarr/Sportarr</source>
     <website>https://sportarr.net</website>
     <assets>

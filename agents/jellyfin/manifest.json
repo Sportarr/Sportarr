@@ -8,20 +8,20 @@
     "category": "Metadata",
     "versions": [
       {
-        "version": "4.1.17.1127",
-        "changelog": "See https://github.com/Sportarr/Sportarr/releases/tag/v4.1.17.1127",
+        "version": "4.1.18.1128",
+        "changelog": "See https://github.com/Sportarr/Sportarr/releases/tag/v4.1.18.1128",
         "targetAbi": "12.0.0.0",
-        "sourceUrl": "https://github.com/Sportarr/Sportarr/releases/download/v4.1.17.1127/sportarr-jellyfin12-plugin_4.1.17.1127.zip",
-        "checksum": "182e534f731adbada041cd028d2d3c59",
-        "timestamp": "2026-12-22T18:28:43Z"
+        "sourceUrl": "https://github.com/Sportarr/Sportarr/releases/download/v4.1.18.1128/sportarr-jellyfin12-plugin_4.1.18.1128.zip",
+        "checksum": "0a17ad11808a0d6b1998808c584c0710",
+        "timestamp": "2026-12-25T20:55:45Z"
       },
       {
-        "version": "4.1.17.1127",
-        "changelog": "See https://github.com/Sportarr/Sportarr/releases/tag/v4.1.17.1127",
+        "version": "4.1.18.1128",
+        "changelog": "See https://github.com/Sportarr/Sportarr/releases/tag/v4.1.18.1128",
         "targetAbi": "10.10.0.0",
-        "sourceUrl": "https://github.com/Sportarr/Sportarr/releases/download/v4.1.17.1127/sportarr-jellyfin-plugin_4.1.17.1127.zip",
-        "checksum": "65827c6eeb6ff336536c9ee799b851f4",
-        "timestamp": "2026-12-22T18:28:43Z"
+        "sourceUrl": "https://github.com/Sportarr/Sportarr/releases/download/v4.1.18.1128/sportarr-jellyfin-plugin_4.1.18.1128.zip",
+        "checksum": "7f55c1abf8dc9dca842112a83efa8891",
+        "timestamp": "2026-12-25T20:55:45Z"
       }
     ]
   }
