@@ -2,10 +2,6 @@ import { useState, useEffect } from 'react';
 import { TagIcon, PlusIcon, XMarkIcon, PencilIcon, TrashIcon } from '@heroicons/react/24/outline';
 import { apiGet, apiPost, apiPut, apiDelete } from '../../utils/api';
 
-interface TagsSettingsProps {
-  showAdvanced?: boolean;
-}
-
 interface Tag {
   id: number;
   label: string;
@@ -19,7 +15,7 @@ interface Tag {
   importListIds?: number[];
 }
 
-export default function TagsSettings({ showAdvanced = false }: TagsSettingsProps) {
+export default function TagsSettings() {
   const [tags, setTags] = useState<Tag[]>([]);
   const [loading, setLoading] = useState(true);
   const [showAddModal, setShowAddModal] = useState(false);
@@ -163,7 +159,7 @@ export default function TagsSettings({ showAdvanced = false }: TagsSettingsProps
       <div className="max-w-4xl mx-auto">
         <div className="mb-8">
           <h2 className="text-3xl font-bold text-white mb-2">Tags</h2>
-          <p className="text-gray-400">Manage tags for organizing events, profiles, and indexers</p>
+          <p className="text-gray-400">Manage the tags that you put on leagues, indexers, download clients and other settings</p>
         </div>
         <div className="text-center py-12">
           <p className="text-gray-500">Loading tags...</p>
@@ -176,7 +172,7 @@ export default function TagsSettings({ showAdvanced = false }: TagsSettingsProps
     <div className="max-w-4xl mx-auto">
       <div className="mb-8">
         <h2 className="text-3xl font-bold text-white mb-2">Tags</h2>
-        <p className="text-gray-400">Manage tags for organizing events, profiles, and indexers</p>
+        <p className="text-gray-400">Manage the tags that you put on leagues, indexers, download clients and other settings</p>
       </div>
 
       {/* Add Tag Button */}
@@ -196,7 +192,7 @@ export default function TagsSettings({ showAdvanced = false }: TagsSettingsProps
           <div className="text-center py-12">
             <TagIcon className="w-16 h-16 text-gray-700 mx-auto mb-4" />
             <p className="text-gray-500 mb-2">No tags configured</p>
-            <p className="text-sm text-gray-600">Create tags to organize your events and settings</p>
+            <p className="text-sm text-gray-600">Create tags to organize your leagues and settings</p>
           </div>
         ) : (
           <div className="divide-y divide-gray-800">
@@ -243,23 +239,6 @@ export default function TagsSettings({ showAdvanced = false }: TagsSettingsProps
           </div>
         )}
       </div>
-
-      {showAdvanced && tags.length > 0 && (
-        <div className="mt-6 bg-gradient-to-br from-gray-900 to-black border border-red-900/30 rounded-lg p-6">
-          <h3 className="text-xl font-semibold text-white mb-4">Tag Usage</h3>
-          <p className="text-gray-400 text-sm mb-4">
-            Tags can be applied to:
-          </p>
-          <ul className="list-disc list-inside text-gray-400 text-sm space-y-1">
-            <li>Events to categorize by promotion, organization, or event type</li>
-            <li>Quality Profiles to apply different quality settings to different tags</li>
-            <li>Custom Formats to restrict formats to specific content</li>
-            <li>Indexers to control which indexers are used for tagged content</li>
-            <li>Download Clients to route downloads to specific clients</li>
-            <li>Notifications to send alerts only for tagged content</li>
-          </ul>
-        </div>
-      )}
 
       {/* Add Tag Modal */}
       {showAddModal && (

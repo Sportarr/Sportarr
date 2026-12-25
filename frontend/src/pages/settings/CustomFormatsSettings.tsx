@@ -4,7 +4,6 @@ import { toast } from 'sonner';
 import { apiGet, apiPost, apiPut, apiDelete } from '../../utils/api';
 
 interface CustomFormatsSettingsProps {
-  showAdvanced?: boolean;
   // When rendered as a tab inside the Quality page, skip the page's own title
   // block (the tab already labels it).
   embedded?: boolean;
@@ -44,7 +43,7 @@ const SOURCE_PRESETS = ['BluRay', 'WEB-DL', 'WEBDL', 'WEBRip', 'HDTV', 'DVDRip',
 const RESOLUTION_PRESETS = ['2160p', '1080p', '720p', '480p', '4K', 'UHD', 'HD', 'SD'];
 const LANGUAGE_PRESETS = ['English', 'Spanish', 'French', 'Japanese', 'Portuguese'];
 
-export default function CustomFormatsSettings({ showAdvanced = false, embedded = false }: CustomFormatsSettingsProps) {
+export default function CustomFormatsSettings({ embedded = false }: CustomFormatsSettingsProps) {
   const [customFormats, setCustomFormats] = useState<CustomFormat[]>([]);
   const [loading, setLoading] = useState(true);
 
