@@ -1747,6 +1747,12 @@ public class ReleaseMatchScorer
                 (awayHasMatch, awayScore) = awayVariantMatch;
         }
 
+        // The user's own team aliases name the team as well as its main name (Sportarr#523).
+        if (!homeHasMatch && NamesTeamByUserAlias(normalizedRelease, evt.HomeTeam, evt.AwayTeam, evt.AwayTeamName))
+            (homeHasMatch, homeScore) = (true, 20);
+        if (!awayHasMatch && NamesTeamByUserAlias(normalizedRelease, evt.AwayTeam, evt.HomeTeam, evt.HomeTeamName))
+            (awayHasMatch, awayScore) = (true, 20);
+
         // A team code in the matchup scores like a known abbreviation.
         if (!homeHasMatch && teamCodes.HomeByCode)
             (homeHasMatch, homeScore) = (true, 15);
@@ -2198,6 +2204,29 @@ public class ReleaseMatchScorer
             "vs", "versus", "grand", "prix", "race", "match", "game", "event"
         };
         return commonWords.Contains(word);
+    }
+
+    /// <summary>
+    /// Whether one of the team's user aliases stands in the title as whole words.
+    /// A short Latin alias (under four characters) is left to the team code check,
+    /// because it can be an ordinary word. Other scripts often name a team in two
+    /// or three characters, so those count from two. A longer name of the other
+    /// team that contains the alias is set aside first, so that one name in the
+    /// title cannot stand for both teams.
+    /// </summary>
+    private bool NamesTeamByUserAlias(string normalizedRelease, Team? team, Team? other, string? otherName)
+    {
+        var otherNames = TeamCodeEvidence.SplitAliases(other?.UserAliases)
+            .Append(otherName ?? "")
+            .Select(NormalizeTitle)
+            .ToList();
+
+        return TeamCodeEvidence.SplitAliases(team?.UserAliases)
+            .Select(NormalizeTitle)
+            .Where(alias => alias.Length >= (alias.All(char.IsAscii) ? 4 : 2))
+            .Any(alias => GetWordBoundaryRegex(alias).IsMatch(otherNames
+                .Where(name => name.Length > alias.Length && name.Contains(alias))
+                .Aggregate(normalizedRelease, (title, name) => title.Replace(name, " "))));
     }
 
     /// <summary>
