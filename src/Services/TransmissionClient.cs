@@ -624,10 +624,12 @@ public class TransmissionClient
 
             if (torrent == null) return false;
 
-            var arguments = new
+            // The argument name has hyphens, so it cannot be a C# property. Transmission ignores
+            // names it does not know and keeps the data (Sportarr#512).
+            var arguments = new Dictionary<string, object>
             {
-                ids = new[] { torrent.Id },
-                deleteLocalData = deleteFiles
+                ["ids"] = new[] { torrent.Id },
+                ["delete-local-data"] = deleteFiles
             };
 
             var response = await SendRpcRequestAsync(config, "torrent-remove", arguments);
