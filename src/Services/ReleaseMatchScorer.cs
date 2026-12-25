@@ -259,12 +259,12 @@ public class ReleaseMatchScorer
     // least four or five of these per release, and a search may evaluate thousands
     // of releases. Pre-compiling once avoids re-parsing the same patterns on every
     // scoring pass.
-    private static readonly Regex _titleRoundRegex = new(@"(?:Round|R|Week|W)\.?\s*(\d{1,2})\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex _titleRoundRegex = new(@"(?:Round|(?<!\p{L})(?:MW|GW|R|W)|Week)\.?\s*(\d{1,2})\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex _yearRegex = new(@"\b((?:19[3-9]\d|20\d\d))\b", RegexOptions.Compiled);
     private static readonly Regex _motoGpSeasonYearRegex = new(
         @"(?<![A-Za-z0-9])S(20\d{2})E\d+\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-    private static readonly Regex _parseRoundRegex = new(@"(?:Round|Runde|Этап|R|Week|W)[\.\s]*(\d{1,2})\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex _parseRoundRegex = new(@"(?:Round|Runde|Этап|(?<!\p{L})(?:MW|GW|R|W)|Week)[\.\s]*(\d{1,2})\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex _gameNumberRegex = new(@"\bGame[\.\s_-]*(\d{1,2})\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex _isoDateRegex = new(@"(?<!\d)((?:19[3-9]\d|20\d\d))[._/\-\s](0?[1-9]|1[0-2])[._/\-\s](0?[1-9]|[12]\d|3[01])(?!\d)", RegexOptions.Compiled);
     private static readonly Regex _euroDateRegex = new(@"(?<!\d)(\d{1,2})[._/\-\s](\d{1,2})[._/\-\s]((?:19[3-9]\d|20\d\d))(?!\d)", RegexOptions.Compiled);
