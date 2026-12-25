@@ -6,7 +6,6 @@ import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
 import { apiGet, apiPut, apiPost } from '../../utils/api';
 
 interface QualitySettingsProps {
-  showAdvanced?: boolean;
   // Rendered as a tab inside the Quality page: skip the full SettingsHeader (the
   // page + tab already title it) and show a compact save bar instead, so there
   // isn't a second stacked header.
@@ -30,7 +29,7 @@ interface TrashImportResult {
   syncedFormats: string[];
 }
 
-export default function QualitySettings({ showAdvanced = false, embedded = false }: QualitySettingsProps) {
+export default function QualitySettings({ embedded = false }: QualitySettingsProps) {
   const [qualityDefinitions, setQualityDefinitions] = useState<QualityDefinition[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -359,16 +358,6 @@ export default function QualitySettings({ showAdvanced = false, embedded = false
           </table>
         </div>
       </div>
-
-      {/* Warning for Advanced Users */}
-      {showAdvanced && (
-        <div className="mt-6 p-4 bg-yellow-950/30 border border-yellow-900/50 rounded-lg">
-          <p className="text-sm text-yellow-300">
-            <strong>Advanced:</strong> These values affect all quality profiles. Changes here impact which
-            releases are accepted across your entire library. Be careful when adjusting these settings.
-          </p>
-        </div>
-      )}
       </div>
 
       {/* Result Modal */}

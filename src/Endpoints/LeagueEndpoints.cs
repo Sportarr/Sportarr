@@ -32,6 +32,19 @@ public static class LeagueEndpoints
     private static readonly ConcurrentDictionary<int, DateTime> _refreshCooldowns = new();
     private static readonly TimeSpan _refreshCooldown = TimeSpan.FromMinutes(5);
 
+    /// <summary>
+    /// Starts the refresh cooldown for a league. Returns false when one is already active.
+    /// </summary>
+    internal static bool TryStartRefreshCooldown(int leagueId)
+    {
+        var now = DateTime.UtcNow;
+        if (_refreshCooldowns.TryGetValue(leagueId, out var last) && now - last < _refreshCooldown)
+            return false;
+
+        _refreshCooldowns[leagueId] = now;
+        return true;
+    }
+
     internal static async Task<RefreshEventsRequest?> ReadRefreshEventsRequestAsync(HttpRequest request)
     {
         using var reader = new StreamReader(request.Body, leaveOpen: true);

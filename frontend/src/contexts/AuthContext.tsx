@@ -8,6 +8,8 @@ interface AuthState {
   isAuthenticated: boolean;
   isAuthRequired: boolean;
   isAuthDisabled: boolean;
+  // A reverse proxy signs the user in. Sportarr has no session to end.
+  isExternalAuth: boolean;
   isLoading: boolean;
 }
 
@@ -24,6 +26,7 @@ const initialAuthState: AuthState = {
   isAuthenticated: false,
   isAuthRequired: false,
   isAuthDisabled: false, // Changed to false - safer default while loading
+  isExternalAuth: false,
   isLoading: true,
 };
 
@@ -92,6 +95,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           isAuthenticated: authenticated,
           isAuthDisabled: authDisabled,
           isAuthRequired: authRequired,
+          isExternalAuth: data.authMethod === 'external',
           isLoading: false,
         });
 
@@ -110,6 +114,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           isAuthenticated: true,
           isAuthDisabled: true,
           isAuthRequired: false,
+          isExternalAuth: false,
           isLoading: false,
         });
       }
@@ -124,6 +129,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         isAuthenticated: true,
         isAuthDisabled: true,
         isAuthRequired: false,
+        isExternalAuth: false,
         isLoading: false,
       });
     }

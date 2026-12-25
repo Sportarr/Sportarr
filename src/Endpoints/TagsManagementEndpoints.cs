@@ -14,6 +14,14 @@ public static class TagsManagementEndpoints
 // API: Tags Management
 app.MapPost("/api/tag", async (Tag tag, SportarrDbContext db) =>
 {
+    if (string.IsNullOrWhiteSpace(tag.Label))
+        return Results.BadRequest(new { error = "Tag label is required" });
+
+    if (await FindByLabelAsync(db, tag.Label) != null)
+        return Results.BadRequest(new { error = "A tag with this label already exists" });
+
+    tag.Label = tag.Label.Trim();
+    tag.Color ??= new Tag { Label = tag.Label }.Color;
     db.Tags.Add(tag);
     await db.SaveChangesAsync();
     return Results.Created($"/api/tag/{tag.Id}", tag);
@@ -24,8 +32,16 @@ app.MapPut("/api/tag/{id:int}", async (int id, Tag updatedTag, SportarrDbContext
     var tag = await db.Tags.FindAsync(id);
     if (tag is null) return Results.NotFound();
 
-    tag.Label = updatedTag.Label;
-    tag.Color = updatedTag.Color;
+    if (string.IsNullOrWhiteSpace(updatedTag.Label))
+        return Results.BadRequest(new { error = "Tag label is required" });
+
+    if (updatedTag.Label != tag.Label && await FindByLabelAsync(db, updatedTag.Label, id) != null)
+        return Results.BadRequest(new { error = "A tag with this label already exists" });
+
+    // An old label can hold outer spaces. A color change must not alter it.
+    if (updatedTag.Label != tag.Label)
+        tag.Label = updatedTag.Label.Trim();
+    tag.Color = updatedTag.Color ?? tag.Color;
     await db.SaveChangesAsync();
     return Results.Ok(tag);
 });
@@ -70,5 +86,16 @@ app.MapGet("/api/tag/detail", async (SportarrDbContext db) =>
 });
 
         return app;
+    }
+
+    /// <summary>
+    /// Finds a tag by its label. Case and outer spaces do not matter.
+    /// </summary>
+    internal static async Task<Tag?> FindByLabelAsync(SportarrDbContext db, string label, int? exceptId = null)
+    {
+        // SQLite lowers only ASCII letters, so the compare runs here.
+        var wanted = label.Trim();
+        var tags = await db.Tags.OrderBy(t => t.Id).ToListAsync();
+        return tags.FirstOrDefault(t => t.Id != exceptId && string.Equals(t.Label.Trim(), wanted, StringComparison.OrdinalIgnoreCase));
     }
 }

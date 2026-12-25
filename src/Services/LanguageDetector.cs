@@ -150,60 +150,80 @@ public static class LanguageDetector
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     /// <summary>
-    /// Detect language from a release title.
-    /// Returns null if no language detected (assume English for unmarked releases).
+    /// Languages by the numeric id custom formats use, the same list the TRaSH
+    /// guides publish. The v3 API returns this list too.
     /// </summary>
+    internal static readonly (int Id, string Name)[] CustomFormatLanguages =
+    {
+        (0, "Unknown"),
+        (1, "English"),
+        (2, "French"),
+        (3, "Spanish"),
+        (4, "German"),
+        (5, "Italian"),
+        (6, "Danish"),
+        (7, "Dutch"),
+        (8, "Japanese"),
+        (9, "Icelandic"),
+        (10, "Chinese"),
+        (11, "Russian"),
+        (12, "Polish"),
+        (13, "Vietnamese"),
+        (14, "Swedish"),
+        (15, "Norwegian"),
+        (16, "Finnish"),
+        (17, "Turkish"),
+        (18, "Portuguese"),
+        (19, "Flemish"),
+        (20, "Greek"),
+        (21, "Korean"),
+        (22, "Hungarian"),
+        (23, "Hebrew"),
+        (24, "Lithuanian"),
+        (25, "Czech"),
+        (26, "Arabic"),
+        (27, "Hindi"),
+        (28, "Bulgarian"),
+        (29, "Malayalam"),
+        (30, "Ukrainian"),
+        (31, "Slovak"),
+        (32, "Thai"),
+        (33, "Portuguese (Brazil)"),
+        (34, "Spanish (Latino)"),
+        (35, "Romanian"),
+        (36, "Latvian"),
+        (37, "Persian"),
+        (38, "Catalan"),
+        (39, "Croatian"),
+        (40, "Serbian"),
+        (41, "Bosnian"),
+        (42, "Estonian"),
+        (43, "Tamil"),
+        (44, "Indonesian"),
+        (45, "Macedonian"),
+        (46, "Slovenian"),
+        (-2, "Original"),
+    };
+
     /// <summary>
-    /// Language names by the numeric id custom formats use, the same list
-    /// the TRaSH guides publish.
-    ///
-    /// This lives here so grab-time evaluation and rename-time evaluation read
-    /// one table. They used to disagree: the rename side answered "English"
-    /// for every release and nothing else ever matched.
+    /// The language that <see cref="DetectLanguage"/> reports for a custom
+    /// format id. Grab-time and rename-time evaluation both use this.
     /// </summary>
     public static string? NameForCustomFormatId(int id) => id switch
     {
         -2 => "English", // Original language. For sports that is English.
         0 => "English",  // Unknown, treated as English.
-        1 => "English",
-        2 => "French",
-        3 => "Spanish",
-        4 => "German",
-        5 => "Italian",
-        8 => "Japanese",
-        10 => "Russian",
-        11 => "Portuguese",
-        12 => "Dutch",
-        13 => "Swedish",
-        14 => "Norwegian",
-        15 => "Danish",
-        16 => "Finnish",
-        17 => "Turkish",
-        18 => "Greek",
-        19 => "Korean",
-        20 => "Hungarian",
-        21 => "Hebrew",
-        22 => "Lithuanian",
-        23 => "Czech",
-        24 => "Hindi",
-        25 => "Romanian",
-        26 => "Thai",
-        27 => "Bulgarian",
-        28 => "Polish",
-        29 => "Chinese",
-        30 => "Vietnamese",
-        31 => "Arabic",
-        32 => "Ukrainian",
-        33 => "Persian",
-        34 => "Bengali",
-        35 => "Slovak",
-        36 => "Latvian",
-        37 => "Indonesian",
-        38 => "Catalan",
-        39 => "Bosnian",
-        _ => null
+        // Titles do not tell these variants apart from the main language.
+        19 => "Dutch",
+        33 => "Portuguese",
+        34 => "Spanish",
+        _ => CustomFormatLanguages.FirstOrDefault(l => l.Id == id).Name
     };
 
+    /// <summary>
+    /// Detect language from a release title.
+    /// Returns null if no language detected (assume English for unmarked releases).
+    /// </summary>
     public static string? DetectLanguage(string title)
     {
         if (string.IsNullOrWhiteSpace(title))

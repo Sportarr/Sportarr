@@ -19,7 +19,7 @@
       Add-ons, Install from repository, Sportarr Repository.
     </description>
     <platform>all</platform>
-    <license>MIT</license>
+    <license>GPL-3.0-or-later</license>
     <source>https://github.com/Sportarr/Sportarr</source>
     <website>https://sportarr.net</website>
     <assets>

@@ -136,7 +136,7 @@ public class SonarrNotificationEndpointsTests
             {"name":"Webhook","implementation":"Webhook","onDownload":true}
             """;
 
-        var notification = Invoke<Notification>("ParseV3Notification", request, false);
+        var notification = Invoke<Notification>("ParseV3Notification", request, new Notification { Name = "Webhook", Implementation = "Webhook", Enabled = false });
 
         notification.Enabled.Should().BeFalse();
     }

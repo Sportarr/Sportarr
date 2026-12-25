@@ -5,10 +5,6 @@ import SettingsHeader from '../../components/SettingsHeader';
 import TagSelector from '../../components/TagSelector';
 import { BADGE_BLUE } from '../../utils/designTokens';
 
-interface NotificationsSettingsProps {
-  showAdvanced?: boolean;
-}
-
 interface Notification {
   id: number;
   name: string;
@@ -251,7 +247,7 @@ const notificationTemplates: NotificationTemplate[] = [
   }
 ];
 
-export default function NotificationsSettings({ showAdvanced = false }: NotificationsSettingsProps) {
+export default function NotificationsSettings() {
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [loading, setLoading] = useState(true);
   const [showAddModal, setShowAddModal] = useState(false);

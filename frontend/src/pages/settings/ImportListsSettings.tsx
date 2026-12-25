@@ -3,10 +3,6 @@ import { PlusIcon, PencilIcon, TrashIcon, XMarkIcon, ArrowPathIcon } from '@hero
 import { apiGet, apiPost, apiPut, apiDelete } from '../../utils/api';
 import SettingsHeader from '../../components/SettingsHeader';
 
-interface ImportListsSettingsProps {
-  showAdvanced?: boolean;
-}
-
 interface ImportList {
   id?: number;
   name: string;
@@ -56,8 +52,13 @@ const IMPORT_LIST_TYPES = [
   { value: 4, label: 'Bellator Schedule', description: 'Bellator schedule feed (iCal/RSS) - same sync engine as Calendar/iCal, labeled separately for clarity when managing multiple sport feeds' },
   { value: 6, label: 'Sportarr List', description: 'A sportarr.net list URL - adds and monitors the leagues (and teams) it references' },
 ];
+const CUSTOM_API = 1;
+const SPORTARR_LIST = 6;
 
-export default function ImportListsSettings({ showAdvanced = false }: ImportListsSettingsProps) {
+export default function ImportListsSettings() {
+  const [showAdvanced, setShowAdvanced] = useState(
+    () => localStorage.getItem('sportarr-showAdvanced-importlists') === 'true'
+  );
   const [importLists, setImportLists] = useState<ImportList[]>([]);
   const [qualityProfiles, setQualityProfiles] = useState<QualityProfile[]>([]);
   const [rootFolders, setRootFolders] = useState<RootFolder[]>([]);
@@ -87,6 +88,10 @@ export default function ImportListsSettings({ showAdvanced = false }: ImportList
     loadData();
   }, []);
 
+  useEffect(() => {
+    localStorage.setItem('sportarr-showAdvanced-importlists', showAdvanced.toString());
+  }, [showAdvanced]);
+
   const loadData = async () => {
     try {
       const [listsRes, profilesRes, foldersRes, tagsRes] = await Promise.all([
@@ -115,9 +120,12 @@ export default function ImportListsSettings({ showAdvanced = false }: ImportList
     setSavingList(true);
     try {
       const url = editingList ? `/api/importlist/${editingList.id}` : '/api/importlist';
+      // Only a Custom API list uses the key. A key typed for that type must
+      // not be stored with a list of another type.
+      const list = { ...formData, apiKey: formData.listType === CUSTOM_API ? formData.apiKey : undefined };
       const response = editingList
-        ? await apiPut(url, formData)
-        : await apiPost(url, formData);
+        ? await apiPut(url, list)
+        : await apiPost(url, list);
 
       if (response.ok) {
         // On create, the backend now syncs immediately (rather than
@@ -224,7 +232,17 @@ export default function ImportListsSettings({ showAdvanced = false }: ImportList
         title="Import Lists"
         subtitle="Automatically discover and add events from external sources"
         showSaveButton={false}
-      />
+      >
+        <label className="flex items-center space-x-2 cursor-pointer text-sm text-gray-300">
+          <input
+            type="checkbox"
+            checked={showAdvanced}
+            onChange={(e) => setShowAdvanced(e.target.checked)}
+            className="w-4 h-4 rounded border-gray-600 bg-gray-800 text-red-600 focus:ring-red-600 focus:ring-offset-gray-900"
+          />
+          <span>Show Advanced</span>
+        </label>
+      </SettingsHeader>
 
       <div className="max-w-6xl mx-auto px-6">
 
@@ -396,12 +414,13 @@ export default function ImportListsSettings({ showAdvanced = false }: ImportList
                 />
               </div>
 
-              {/* API Key (optional) */}
-              {showAdvanced && (
+              {/* Only a Custom API list sends the key. */}
+              {showAdvanced && formData.listType === CUSTOM_API && (
                 <div>
                   <label className="block text-sm font-medium text-gray-300 mb-2">API Key (Optional)</label>
                   <input
                     type="password"
+                    autoComplete="new-password"
                     value={formData.apiKey || ''}
                     onChange={(e) => setFormData({ ...formData, apiKey: e.target.value })}
                     className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-red-600 font-mono text-sm"
@@ -471,8 +490,8 @@ export default function ImportListsSettings({ showAdvanced = false }: ImportList
                 </label>
               </div>
 
-              {/* Advanced Options */}
-              {showAdvanced && (
+              {/* A Sportarr List adds leagues. It does not use these two filters. */}
+              {showAdvanced && formData.listType !== SPORTARR_LIST && (
                 <>
                   <div>
                     <label className="block text-sm font-medium text-gray-300 mb-2">
@@ -499,7 +518,7 @@ export default function ImportListsSettings({ showAdvanced = false }: ImportList
                       value={formData.leagueFilter || ''}
                       onChange={(e) => setFormData({ ...formData, leagueFilter: e.target.value })}
                       className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-red-600"
-                      placeholder="e.g., Motorsport, Fighting Sports, Football"
+                      placeholder="e.g., UFC, PFL"
                     />
                     <p className="text-xs text-gray-500 mt-1">
                       Comma-separated leagues or organizations to filter (empty = all)

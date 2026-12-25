@@ -4,10 +4,6 @@ import { toast } from 'sonner';
 import { useQueryClient } from '@tanstack/react-query';
 import { apiGet, apiPost, apiPut, apiDelete } from '../../utils/api';
 
-interface ProfilesSettingsProps {
-  showAdvanced?: boolean;
-}
-
 interface QualityProfile {
   id?: number;
   name: string;
@@ -204,7 +200,7 @@ const availableQualities: QualityItem[] = [
   { name: 'Unknown', quality: 0, allowed: false, id: 0 },
 ];
 
-export default function ProfilesSettings({ showAdvanced = false }: ProfilesSettingsProps) {
+export default function ProfilesSettings() {
   const queryClient = useQueryClient();
   const [qualityProfiles, setQualityProfiles] = useState<QualityProfile[]>([]);
   const [customFormats, setCustomFormats] = useState<CustomFormat[]>([]);
@@ -1121,7 +1117,7 @@ export default function ProfilesSettings({ showAdvanced = false }: ProfilesSetti
                         </span>
                       )}
                     </div>
-                    <div className="flex items-center space-x-6 text-sm text-gray-400">
+                    <div className="flex flex-wrap items-center gap-x-6 gap-y-1 text-sm text-gray-400">
                       <div>
                         <span className="text-gray-500">Cutoff:</span>{' '}
                         <span className="text-white">{getProfileCutoffName(profile)}</span>
@@ -1132,12 +1128,15 @@ export default function ProfilesSettings({ showAdvanced = false }: ProfilesSetti
                           {profile.items.filter(q => q.allowed).length} enabled
                         </span>
                       </div>
-                      {showAdvanced && (
-                        <div>
-                          <span className="text-gray-500">Format Score:</span>{' '}
-                          <span className="text-white">{profile.minFormatScore} - {profile.cutoffFormatScore ?? 'Not set'}</span>
-                        </div>
-                      )}
+                      <div>
+                        <span className="text-gray-500">Format Score:</span>{' '}
+                        <span className="text-white">
+                          {profile.minFormatScore ?? 0} minimum
+                          {/* The target works only with upgrades on and a quality cutoff. A profile can hold one without them. */}
+                          {profile.upgradesAllowed && profile.cutoffQuality != null && profile.cutoffFormatScore != null
+                            && `, upgrades until ${profile.cutoffFormatScore}`}
+                        </span>
+                      </div>
                     </div>
                   </div>
                   <div className="ml-auto flex items-center space-x-2">

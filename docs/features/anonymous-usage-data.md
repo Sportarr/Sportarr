@@ -12,7 +12,7 @@ With the setting off, Sportarr sends none of the items on this page. It also sto
 
 ## The install id
 
-Each report carries a random install id. It holds nothing about you or your computer. Sportarr makes it the first time it sends a report and saves it in its `config.xml` file.
+Each report carries a random install id. It holds nothing about you or your computer. Sportarr makes it the first time it sends a report and saves it in its `config.xml` file, as the value `AnalyticsInstanceId`.
 
 The service uses the id to count each install once. An install that sends the same report many times still counts as one.
 

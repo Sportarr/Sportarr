@@ -87,13 +87,13 @@ public static class SonarrSeriesEndpoints
                           })
                           .ToArray());
 
-            var rootFolder = await db.RootFolders.FirstOrDefaultAsync();
-            var rootPath = rootFolder?.Path ?? "/data";
+            var paths = await Helpers.V3SeriesPathResolver.LoadAsync(db);
+            var airings = await GetAiringsAsync(db, leagueIds);
 
             var series = leagues.Select(league =>
             {
                 var stat = stats.GetValueOrDefault(league.Id);
-                var leaguePath = Path.Combine(rootPath, league.Name.Replace(" ", "-"));
+                var leaguePath = paths.PathFor(league);
                 var externalId = Helpers.NumericIdAlias.FromExternalId(league.ExternalId);
 
                 var images = new List<object>();
@@ -133,7 +133,9 @@ public static class SonarrSeriesEndpoints
                         },
                     year = DateTime.Now.Year,
                     path = leaguePath,
-                    rootFolderPath = rootPath,
+                    rootFolderPath = paths.RootFor(league),
+                    nextAiring = airings.Next.GetValueOrDefault(league.Id),
+                    previousAiring = airings.Previous.GetValueOrDefault(league.Id),
                     qualityProfileId = league.QualityProfileId ?? 1,
                     languageProfileId = 1,
                     seasonFolder = true,
@@ -210,8 +212,9 @@ public static class SonarrSeriesEndpoints
                 .OrderBy(s => s.SeasonNumber)
                 .ToListAsync();
 
-            var rootFolder = await db.RootFolders.FirstOrDefaultAsync();
-            var leaguePath = Path.Combine(rootFolder?.Path ?? "/data", league.Name.Replace(" ", "-"));
+            var paths = await Helpers.V3SeriesPathResolver.LoadAsync(db);
+            var airings = await GetAiringsAsync(db, new List<int> { id });
+            var leaguePath = paths.PathFor(league);
             var externalId = Helpers.NumericIdAlias.FromExternalId(league.ExternalId);
 
             var images = new List<object>();
@@ -265,7 +268,9 @@ public static class SonarrSeriesEndpoints
                     },
                 year = DateTime.Now.Year,
                 path = leaguePath,
-                rootFolderPath = rootFolder?.Path ?? "/data",
+                rootFolderPath = paths.RootFor(league),
+                nextAiring = airings.Next.GetValueOrDefault(league.Id),
+                previousAiring = airings.Previous.GetValueOrDefault(league.Id),
                 qualityProfileId = league.QualityProfileId ?? 1,
                 languageProfileId = 1,
                 seasonFolder = true,
@@ -785,7 +790,11 @@ public static class SonarrSeriesEndpoints
             int? page,
             int? pageSize,
             string? sortKey,
-            string? sortDirection) =>
+            string? sortDirection,
+            string[]? eventType,
+            int[]? seriesIds,
+            int? episodeId,
+            string? downloadId) =>
         {
             var pageNumber = page is > 0 ? page.Value : 1;
             var effectivePageSize = pageSize is > 0 && pageSize.Value <= 500 ? pageSize.Value : 20;
@@ -793,8 +802,35 @@ public static class SonarrSeriesEndpoints
 
             logger.LogDebug("[V3-COMPAT] GET /api/v3/history - page={Page}, pageSize={PageSize}", pageNumber, effectivePageSize);
 
-            var grabTotal = await db.GrabHistory.CountAsync();
-            var importTotal = await db.ImportHistories.CountAsync();
+            // Only grabs and imports are recorded. A filter for any other type
+            // gives an empty list.
+            var includeGrabs = WantsHistoryType(eventType, "grabbed", 1);
+            var includeImports = WantsHistoryType(eventType, "downloadFolderImported", 3);
+
+            var grabSource = db.GrabHistory.AsNoTracking().Where(g => includeGrabs);
+            var importSource = db.ImportHistories.AsNoTracking().Where(h => includeImports);
+
+            if (seriesIds is { Length: > 0 })
+            {
+                grabSource = grabSource.Where(g => g.Event != null && g.Event.LeagueId != null && seriesIds.Contains(g.Event.LeagueId.Value));
+                importSource = importSource.Where(h => h.Event != null && h.Event.LeagueId != null && seriesIds.Contains(h.Event.LeagueId.Value));
+            }
+
+            if (episodeId.HasValue)
+            {
+                grabSource = grabSource.Where(g => g.EventId == episodeId.Value);
+                importSource = importSource.Where(h => h.EventId == episodeId.Value);
+            }
+
+            if (!string.IsNullOrEmpty(downloadId))
+            {
+                var wanted = downloadId.ToLower();
+                grabSource = grabSource.Where(g => (g.TorrentInfoHash ?? g.DownloadId ?? "").ToLower() == wanted);
+                importSource = importSource.Where(h => h.DownloadQueueItem != null && h.DownloadQueueItem.DownloadId.ToLower() == wanted);
+            }
+
+            var grabTotal = await grabSource.CountAsync();
+            var importTotal = await importSource.CountAsync();
 
             // Both sources contribute up to the page window's end, then the
             // merged stream is cut to the requested page. Correct for any
@@ -802,19 +838,19 @@ public static class SonarrSeriesEndpoints
             var window = pageNumber * effectivePageSize;
 
             var grabQuery = ascending
-                ? db.GrabHistory.OrderBy(g => g.GrabbedAt)
-                : db.GrabHistory.OrderByDescending(g => g.GrabbedAt);
+                ? grabSource.OrderBy(g => g.GrabbedAt)
+                : grabSource.OrderByDescending(g => g.GrabbedAt);
             var grabs = await grabQuery
                 .Take(window)
-                .Select(g => new { g.Id, EventId = (int?)g.EventId, g.Title, g.GrabbedAt, g.DownloadId, g.TorrentInfoHash, g.Indexer, g.Quality })
+                .Select(g => new { g.Id, EventId = (int?)g.EventId, LeagueId = g.Event != null ? g.Event.LeagueId : null, g.Title, g.GrabbedAt, g.DownloadId, g.TorrentInfoHash, g.Indexer, g.Quality })
                 .ToListAsync();
 
             var importQuery = ascending
-                ? db.ImportHistories.OrderBy(h => h.ImportedAt)
-                : db.ImportHistories.OrderByDescending(h => h.ImportedAt);
+                ? importSource.OrderBy(h => h.ImportedAt)
+                : importSource.OrderByDescending(h => h.ImportedAt);
             var imports = await importQuery
                 .Take(window)
-                .Select(h => new { h.Id, h.EventId, h.SourcePath, h.ImportedAt, h.Quality })
+                .Select(h => new { h.Id, h.EventId, LeagueId = h.Event != null ? h.Event.LeagueId : null, h.SourcePath, h.ImportedAt, h.Quality, DownloadId = h.DownloadQueueItem != null ? h.DownloadQueueItem.DownloadId : null })
                 .ToListAsync();
 
             var merged =
@@ -822,7 +858,7 @@ public static class SonarrSeriesEndpoints
                 {
                     id = g.Id,
                     episodeId = g.EventId,
-                    seriesId = 0,
+                    seriesId = g.LeagueId ?? 0,
                     sourceTitle = (string?)g.Title,
                     date = g.GrabbedAt,
                     eventType = "grabbed",
@@ -834,11 +870,11 @@ public static class SonarrSeriesEndpoints
                 {
                     id = h.Id + 1_000_000,
                     episodeId = h.EventId,
-                    seriesId = 0,
+                    seriesId = h.LeagueId ?? 0,
                     sourceTitle = (string?)System.IO.Path.GetFileName(h.SourcePath),
                     date = h.ImportedAt,
                     eventType = "downloadFolderImported",
-                    downloadId = (string?)null,
+                    downloadId = (string?)h.DownloadId,
                     quality = (string?)h.Quality,
                     data = (object)new { droppedPath = h.SourcePath }
                 }));
@@ -1083,8 +1119,9 @@ public static class SonarrSeriesEndpoints
             league.LastUpdate = DateTime.UtcNow;
             await db.SaveChangesAsync();
 
-            var rootFolder = await db.RootFolders.FirstOrDefaultAsync();
-            var leaguePath = Path.Combine(rootFolder?.Path ?? "/data", league.Name.Replace(" ", "-"));
+            var paths = await Helpers.V3SeriesPathResolver.LoadAsync(db);
+            var airings = await GetAiringsAsync(db, new List<int> { id });
+            var leaguePath = paths.PathFor(league);
             var externalId = Helpers.NumericIdAlias.FromExternalId(league.ExternalId);
 
             var seasonEntries = await db.Events
@@ -1112,7 +1149,9 @@ public static class SonarrSeriesEndpoints
                 seasons = seasonEntries.Select(s => new { seasonNumber = s.SeasonNumber, monitored = s.Monitored }).ToArray(),
                 tvdbId = externalId,
                 path = leaguePath,
-                rootFolderPath = rootFolder?.Path ?? "/data",
+                rootFolderPath = paths.RootFor(league),
+                nextAiring = airings.Next.GetValueOrDefault(league.Id),
+                previousAiring = airings.Previous.GetValueOrDefault(league.Id),
                 qualityProfileId = league.QualityProfileId ?? 1,
                 ended = false,
                 seriesType = "standard",
@@ -1195,5 +1234,35 @@ public static class SonarrSeriesEndpoints
             useSceneNumbering = false,
             added = (added ?? DateTime.UnixEpoch).ToString("o"),
         };
+    }
+
+    // Clients send the event type as a number or as a name.
+    private static bool WantsHistoryType(string[]? requested, string name, int number) =>
+        requested is not { Length: > 0 }
+        || requested.Any(t => string.Equals(t, name, StringComparison.OrdinalIgnoreCase) || t == number.ToString());
+
+    private static async Task<(Dictionary<int, string?> Next, Dictionary<int, string?> Previous)> GetAiringsAsync(
+        SportarrDbContext db, List<int> leagueIds)
+    {
+        var now = DateTime.UtcNow;
+        var monitored = db.Events
+            .Where(e => e.Monitored && e.LeagueId.HasValue && leagueIds.Contains(e.LeagueId.Value));
+
+        var next = await monitored
+            .Where(e => e.EventDate >= now)
+            .GroupBy(e => e.LeagueId!.Value)
+            .Select(g => new { LeagueId = g.Key, Date = g.Min(e => e.EventDate) })
+            .ToListAsync();
+        var previous = await monitored
+            .Where(e => e.EventDate < now)
+            .GroupBy(e => e.LeagueId!.Value)
+            .Select(g => new { LeagueId = g.Key, Date = g.Max(e => e.EventDate) })
+            .ToListAsync();
+
+        // Aggregates can lose the UTC kind, and the stored values are UTC.
+        static string? Format(DateTime date) => DateTime.SpecifyKind(date, DateTimeKind.Utc).ToString("o");
+
+        return (next.ToDictionary(x => x.LeagueId, x => Format(x.Date)),
+            previous.ToDictionary(x => x.LeagueId, x => Format(x.Date)));
     }
 }

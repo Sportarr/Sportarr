@@ -26,7 +26,7 @@ export const SETTINGS_PAGES = [
   { to: '/settings/downloadclients', icon: ArrowDownTrayIcon, title: 'Download Clients', blurb: 'qBittorrent, SABnzbd, and friends' },
   { to: '/settings/notifications', icon: BellIcon, title: 'Notifications', blurb: 'Discord, Telegram, email, and webhooks' },
   { to: '/settings/metadata', icon: DocumentTextIcon, title: 'Local Metadata', blurb: 'NFO files and artwork for Kodi' },
-  { to: '/settings/general', icon: Cog6ToothIcon, title: 'General', blurb: 'Host, security, proxy, logging, and updates' },
+  { to: '/settings/general', icon: Cog6ToothIcon, title: 'General', blurb: 'Host, security, logging, and updates' },
   { to: '/settings/ui', icon: PaintBrushIcon, title: 'UI', blurb: 'Calendar, time zone, and display options' },
   { to: '/settings/tags', icon: TagIcon, title: 'Tags', blurb: 'Label leagues and wire tags to other settings' },
 ];

@@ -8,10 +8,6 @@ import SettingsHeader from '../../components/SettingsHeader';
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
 import TagSelector from '../../components/TagSelector';
 
-interface DownloadClientsSettingsProps {
-  showAdvanced?: boolean;
-}
-
 interface DownloadClient {
   id: number;
   name: string;
@@ -270,7 +266,7 @@ const downloadClientTemplates: ClientTemplate[] = [
   }
 ];
 
-export default function DownloadClientsSettings({ showAdvanced = false }: DownloadClientsSettingsProps) {
+export default function DownloadClientsSettings() {
   const [downloadClients, setDownloadClients] = useState<DownloadClient[]>([]);
   const [showAddModal, setShowAddModal] = useState(false);
   const [editingClient, setEditingClient] = useState<DownloadClient | null>(null);

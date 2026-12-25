@@ -277,7 +277,7 @@ fix: typo in dvr settings tooltip
 
 - Don't reference issue tracker IDs in the body unless you actually need them — the PR description is the place for that.
 - Don't list filenames as "Modified files:". Bullets should describe behavior changes, not paths.
-- Don't write "Co-Authored-By: Claude" or any AI attribution.
+- Don't add a co-author trailer for a tool. Trailers are for people who wrote part of the change.
 
 ## Branch & release flow
 
