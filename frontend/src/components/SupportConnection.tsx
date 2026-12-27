@@ -284,6 +284,14 @@ export default function SupportConnection({ onIdentityChange }: Props) {
           <button type="button" disabled={busy} onClick={() => void connectAccount('github')} className={`${BUTTON_PRIMARY} w-full sm:w-auto`}>{busy ? stage === 'github-permission' ? 'Finishing GitHub permission...' : 'Waiting for sign-in...' : 'Continue with GitHub'}</button>
           <button type="button" disabled={busy} onClick={() => void connectAccount('discord')} className={`${BUTTON_SECONDARY} w-full sm:w-auto`}>{busy ? 'Please wait...' : 'Continue with Discord'}</button>
         </div>
+        {/* A first sign-in makes a sportarr.net account. The terms must be in view before that. */}
+        <p className="mt-3 text-xs leading-relaxed text-gray-400">
+          By signing in you agree to the sportarr.net{' '}
+          <a href="https://sportarr.net/terms" target="_blank" rel="noopener noreferrer" className="text-gray-300 underline underline-offset-2 hover:text-white">Terms of Service</a>
+          . The{' '}
+          <a href="https://sportarr.net/privacy" target="_blank" rel="noopener noreferrer" className="text-gray-300 underline underline-offset-2 hover:text-white">Privacy Policy</a>{' '}
+          says what Support stores and what it makes public.
+        </p>
         {busy && <button type="button" onClick={cancelConnection} className="mt-3 min-h-10 text-sm text-gray-300 underline-offset-2 hover:text-white hover:underline">{stage === 'github-permission' ? 'Continue without GitHub posting' : 'Cancel sign-in'}</button>}
         {error && <p role="alert" className="mt-3 text-sm text-red-300">{error}</p>}
       </div>

@@ -41,6 +41,32 @@ describe('SupportConnection', () => {
     expect(screen.queryByText(/Enter this code/i)).not.toBeInTheDocument();
   });
 
+  it('names the terms and the privacy policy before the sign-in', () => {
+    render(<SupportConnection />);
+
+    const terms = screen.getByRole('link', { name: 'Terms of Service' });
+    const privacy = screen.getByRole('link', { name: 'Privacy Policy' });
+    expect(terms).toHaveAttribute('href', 'https://sportarr.net/terms');
+    expect(privacy).toHaveAttribute('href', 'https://sportarr.net/privacy');
+    for (const link of [terms, privacy]) {
+      expect(link).toHaveAttribute('target', '_blank');
+      expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+    }
+    expect(terms.closest('p')).toHaveTextContent(
+      'By signing in you agree to the sportarr.net Terms of Service. The Privacy Policy says what Support stores and what it makes public.',
+    );
+  });
+
+  it('shows no agreement line once the account is connected', async () => {
+    mocks.token = 'token';
+    mocks.identity.mockResolvedValue({ session_id: 'session', connected_providers: ['discord'],
+      expires_at: '2099-01-01T00:00:00Z', github_posting: false, github_login: null });
+    render(<SupportConnection />);
+
+    expect(await screen.findByText('Account connected')).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Terms of Service' })).not.toBeInTheDocument();
+  });
+
   it('explains when this app address is not allowed to connect', async () => {
     const popup = { closed: false, close: vi.fn(), location: { href: '' } };
     vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window);
