@@ -563,6 +563,55 @@ public class V3SyncRoutesTests : IAsyncLifetime
         second.Should().Be(HttpStatusCode.BadRequest);
     }
 
+    // ----- Import lists -----
+
+    [Fact]
+    public async Task ASportarrListKeepsItsTypeOnAReadChangeWriteCycle()
+    {
+        var id = await WithDbAsync(async db =>
+        {
+            var list = new ImportList
+            {
+                Name = "From sportarr.net", Enabled = false, ListType = ImportListType.SportarrList,
+                Url = "https://sportarr.net/lists/fixture", QualityProfileId = 1, RootFolderPath = "/data",
+            };
+            db.ImportLists.Add(list);
+            await db.SaveChangesAsync();
+            return list.Id;
+        });
+        var read = await GetAsync($"/api/v3/importlist/{id}");
+        read["name"] = "Renamed";
+
+        var (status, body) = await SendAsync(HttpMethod.Put, $"/api/v3/importlist/{id}", read.DeepClone());
+
+        status.Should().Be(HttpStatusCode.OK, body?.ToJsonString());
+        var stored = await WithDbAsync(db => db.ImportLists.AsNoTracking().SingleAsync(l => l.Id == id));
+        stored.Name.Should().Be("Renamed");
+        stored.ListType.Should().Be(ImportListType.SportarrList);
+        stored.Url.Should().Be("https://sportarr.net/lists/fixture");
+    }
+
+    [Fact]
+    public async Task AnUnknownListTypeIsNotReadAsAKnownOne()
+    {
+        // A newer version can store a type that this one does not know.
+        var id = await WithDbAsync(async db =>
+        {
+            var list = new ImportList
+            {
+                Name = "From a newer version", Enabled = false, ListType = (ImportListType)99,
+                Url = "https://example.invalid/feed", QualityProfileId = 1, RootFolderPath = "/data",
+            };
+            db.ImportLists.Add(list);
+            await db.SaveChangesAsync();
+            return list.Id;
+        });
+
+        var read = await GetAsync($"/api/v3/importlist/{id}");
+
+        ((string)read["implementation"]!).Should().Be("SportarrUnknownList");
+    }
+
     // ----- Series and history -----
 
     [Fact]

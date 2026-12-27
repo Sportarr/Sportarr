@@ -1034,7 +1034,11 @@ public static class SonarrConfigEndpoints
         ImportListType.UFCSchedule => "SportarrUfcScheduleList",
         ImportListType.BellatorSchedule => "SportarrBellatorScheduleList",
         ImportListType.CustomScript => "SportarrCustomScriptList",
-        _ => "SportarrList",
+        ImportListType.SportarrList => "SportarrList",
+        // A type that this version does not know, from a newer database.
+        // It gets a name of its own, so that a write does not make it a
+        // sportarr.net list.
+        _ => "SportarrUnknownList",
     };
 
     private static ImportListType ParseImportListImplementation(string? implementation) => implementation switch
@@ -1045,6 +1049,9 @@ public static class SonarrConfigEndpoints
         "SportarrUfcScheduleList" => ImportListType.UFCSchedule,
         "SportarrBellatorScheduleList" => ImportListType.BellatorSchedule,
         "SportarrCustomScriptList" => ImportListType.CustomScript,
+        // The name that a sportarr.net list is read with. Without this line
+        // a tool that read such a list and wrote it back made it an RSS list.
+        "SportarrList" => ImportListType.SportarrList,
         _ => ImportListType.RSS,
     };
 
