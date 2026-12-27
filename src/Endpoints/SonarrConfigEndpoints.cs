@@ -843,8 +843,6 @@ public static class SonarrConfigEndpoints
         {
             using var reader = new StreamReader(context.Request.Body);
             var json = await reader.ReadToEndAsync();
-            // The import list payload carries its API key.
-            logger.LogInformation("[V3-COMPAT] POST /api/v3/importlist - {Json}", SecretRedactor.Json(json));
 
             ImportList list;
             try
@@ -853,8 +851,11 @@ public static class SonarrConfigEndpoints
             }
             catch (JsonException)
             {
+                logger.LogInformation("[V3-COMPAT] POST /api/v3/importlist - the body is not valid JSON");
                 return Results.BadRequest(new { error = "Invalid JSON body" });
             }
+
+            logger.LogInformation("[V3-COMPAT] POST /api/v3/importlist - {List}", DescribeImportList(list));
 
             list.Created = DateTime.UtcNow;
             db.ImportLists.Add(list);
@@ -874,7 +875,6 @@ public static class SonarrConfigEndpoints
         {
             using var reader = new StreamReader(context.Request.Body);
             var json = await reader.ReadToEndAsync();
-            logger.LogDebug("[V3-COMPAT] PUT /api/v3/importlist/{Id} - {Json}", id, json);
 
             var existing = await db.ImportLists.FindAsync(id);
             if (existing == null)
@@ -889,8 +889,11 @@ public static class SonarrConfigEndpoints
             }
             catch (JsonException)
             {
+                logger.LogDebug("[V3-COMPAT] PUT /api/v3/importlist/{Id} - the body is not valid JSON", id);
                 return Results.BadRequest(new { error = "Invalid JSON body" });
             }
+
+            logger.LogDebug("[V3-COMPAT] PUT /api/v3/importlist/{Id} - {List}", id, DescribeImportList(incoming));
 
             existing.Name = incoming.Name;
             existing.Enabled = incoming.Enabled;
@@ -950,8 +953,6 @@ public static class SonarrConfigEndpoints
         {
             using var reader = new StreamReader(context.Request.Body);
             var json = await reader.ReadToEndAsync();
-            // The fields carry webhook URLs, tokens and passwords.
-            logger.LogInformation("[V3-COMPAT] POST /api/v3/notification - {Json}", SecretRedactor.Json(json));
 
             Notification notification;
             try
@@ -960,8 +961,11 @@ public static class SonarrConfigEndpoints
             }
             catch (JsonException)
             {
+                logger.LogInformation("[V3-COMPAT] POST /api/v3/notification - the body is not valid JSON");
                 return Results.BadRequest(new { error = "Invalid JSON body" });
             }
+
+            logger.LogInformation("[V3-COMPAT] POST /api/v3/notification - {Connection}", DescribeNotification(notification));
 
             notification.Created = DateTime.UtcNow;
             notification.LastModified = DateTime.UtcNow;
@@ -976,7 +980,6 @@ public static class SonarrConfigEndpoints
         {
             using var reader = new StreamReader(context.Request.Body);
             var json = await reader.ReadToEndAsync();
-            logger.LogDebug("[V3-COMPAT] PUT /api/v3/notification/{Id} - {Json}", id, SecretRedactor.Json(json));
 
             var existing = await db.Notifications.FindAsync(id);
             if (existing == null)
@@ -991,8 +994,11 @@ public static class SonarrConfigEndpoints
             }
             catch (JsonException)
             {
+                logger.LogDebug("[V3-COMPAT] PUT /api/v3/notification/{Id} - the body is not valid JSON", id);
                 return Results.BadRequest(new { error = "Invalid JSON body" });
             }
+
+            logger.LogDebug("[V3-COMPAT] PUT /api/v3/notification/{Id} - {Connection}", id, DescribeNotification(incoming));
 
             existing.Name = incoming.Name;
             existing.Implementation = incoming.Implementation;
@@ -1054,6 +1060,14 @@ public static class SonarrConfigEndpoints
         "SportarrList" => ImportListType.SportarrList,
         _ => ImportListType.RSS,
     };
+
+    // The request body of an import list carries its API key, and its
+    // address can carry a token or a login, in the query or in the path.
+    // A log line gets the name, the type and the host, and no other part
+    // of the body.
+    private static string DescribeImportList(ImportList list) =>
+        $"\"{SecretRedactor.Message(list.Name)}\" ({list.ListType}) at " +
+        (string.IsNullOrWhiteSpace(list.Url) ? "no address" : SecretRedactor.UrlOrigin(list.Url));
 
     private static object ToV3ImportList(ImportList l)
     {
@@ -1148,6 +1162,13 @@ public static class SonarrConfigEndpoints
         list.ApiKey = ImportList.StoredApiKey(list.ListType, list.ApiKey);
         return list;
     }
+
+    // The fields of a notification connection carry a webhook address, a
+    // token or a password. The masking of a body knows a field only by its
+    // name, and it cannot see a secret in the path of an address. A log
+    // line gets the name and the kind, and no other part of the body.
+    private static string DescribeNotification(Notification notification) =>
+        $"\"{SecretRedactor.Message(notification.Name)}\" ({SecretRedactor.Message(notification.Implementation)})";
 
     // The v3 trigger names that Sportarr stores under the same key.
     private static readonly string[] V3NotificationTriggers =

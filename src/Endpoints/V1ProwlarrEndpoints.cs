@@ -48,7 +48,8 @@ app.MapPost("/api/v1/indexer", async (
         // Read raw JSON body
         using var reader = new StreamReader(request.Body);
         var json = await reader.ReadToEndAsync();
-        logger.LogInformation("[PROWLARR] POST /api/v1/indexer - Received: {Json}", json);
+        // The payload carries the API key of the indexer.
+        logger.LogInformation("[PROWLARR] POST /api/v1/indexer - Received: {Json}", Sportarr.Api.Helpers.SecretRedactor.Json(json));
 
         // Parse the indexer manager's payload
         var prowlarrIndexer = System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(json);

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -9,6 +10,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Sportarr.Api.Data;
 using Sportarr.Api.Endpoints;
 using Sportarr.Api.Models;
@@ -26,6 +28,7 @@ namespace Sportarr.Api.Tests.Endpoints;
 public class V3SyncRoutesTests : IAsyncLifetime
 {
     private readonly string _directory = Path.Combine(Path.GetTempPath(), "sportarr-v3-" + Guid.NewGuid().ToString("N"));
+    private readonly CapturedLogs _logs = new();
     private WebApplication _app = null!;
     private HttpClient _client = null!;
 
@@ -35,6 +38,9 @@ public class V3SyncRoutesTests : IAsyncLifetime
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Testing" });
         builder.Configuration["Sportarr:DataPath"] = _directory;
         builder.WebHost.UseTestServer();
+        builder.Logging.AddProvider(_logs);
+        // A rule for this provider alone. The level from the settings file would hide the debug lines.
+        builder.Logging.AddFilter<CapturedLogs>(_ => true);
         builder.Services.AddSportarrBackgroundServices();
         // The hosted loops are not part of these tests.
         foreach (var hosted in builder.Services.Where(d => d.ServiceType == typeof(Microsoft.Extensions.Hosting.IHostedService)
@@ -99,6 +105,16 @@ public class V3SyncRoutesTests : IAsyncLifetime
         });
         var text = await response.Content.ReadAsStringAsync();
         return (response.StatusCode, string.IsNullOrEmpty(text) ? null : JsonNode.Parse(text));
+    }
+
+    // Sends text that is not valid JSON, which a JsonNode cannot hold.
+    private async Task<HttpStatusCode> SendTextAsync(HttpMethod method, string url, string text)
+    {
+        var response = await _client.SendAsync(new HttpRequestMessage(method, url)
+        {
+            Content = new StringContent(text, Encoding.UTF8, "application/json")
+        });
+        return response.StatusCode;
     }
 
     // The search queue is shared by the whole process and joins searches by event id.
@@ -685,6 +701,109 @@ public class V3SyncRoutesTests : IAsyncLifetime
         ((string)read["implementation"]!).Should().Be("SportarrUnknownList");
     }
 
+    [Fact]
+    public async Task AnImportListWriteKeepsItsSecretsOutOfTheLog()
+    {
+        var body = V3ImportList("SportarrCustomApiList", "key-in-the-body");
+        // The address holds a login, a secret in its path and a token under
+        // a compound name. The name holds a line break and a token.
+        body["name"] = "Fixture\nlist?token=token-in-the-name";
+        body["fields"]![0]!["value"] =
+            "https://user:pass-in-the-address@example.invalid/secret-in-the-path/feed?format=rss&access_token=token-in-the-address";
+
+        var (_, created) = await SendAsync(HttpMethod.Post, "/api/v3/importlist", body.DeepClone());
+        var id = (int)created!["id"]!;
+        var (status, _) = await SendAsync(HttpMethod.Put, $"/api/v3/importlist/{id}", body.DeepClone());
+
+        status.Should().Be(HttpStatusCode.OK);
+        // The lines of the routes themselves, not the framework's lines about them.
+        var lines = _logs.Messages.Where(m => m.StartsWith("[V3-COMPAT]") && m.Contains("/api/v3/importlist")).ToList();
+        lines.Should().Contain("[V3-COMPAT] POST /api/v3/importlist - \"Fixture list?token=***\" (CustomAPI) at https://example.invalid");
+        lines.Should().Contain($"[V3-COMPAT] PUT /api/v3/importlist/{id} - \"Fixture list?token=***\" (CustomAPI) at https://example.invalid");
+        string.Join("\n", _logs.Messages).Should().NotContain("key-in-the-body").And.NotContain("pass-in-the-address")
+            .And.NotContain("token-in-the-address").And.NotContain("secret-in-the-path").And.NotContain("token-in-the-name");
+        // The list itself keeps what it needs to fetch the feed.
+        var stored = await WithDbAsync(db => db.ImportLists.AsNoTracking().SingleAsync(l => l.Id == id));
+        stored.Url.Should().Contain("token-in-the-address");
+        stored.ApiKey.Should().Be("key-in-the-body");
+    }
+
+    [Fact]
+    public async Task AnImportListWriteWithABadBodyLogsNoPartOfIt()
+    {
+        var (_, created) = await SendAsync(HttpMethod.Post, "/api/v3/importlist", V3ImportList("SportarrRssList", null));
+        var id = (int)created!["id"]!;
+        const string broken = "{\"name\":\"marker-in-a-bad-body\",\"fields\":[";
+
+        var post = await SendTextAsync(HttpMethod.Post, "/api/v3/importlist", broken);
+        var put = await SendTextAsync(HttpMethod.Put, $"/api/v3/importlist/{id}", broken);
+
+        post.Should().Be(HttpStatusCode.BadRequest);
+        put.Should().Be(HttpStatusCode.BadRequest);
+        _logs.Messages.Should().Contain("[V3-COMPAT] POST /api/v3/importlist - the body is not valid JSON");
+        _logs.Messages.Should().Contain($"[V3-COMPAT] PUT /api/v3/importlist/{id} - the body is not valid JSON");
+        string.Join("\n", _logs.Messages).Should().NotContain("marker-in-a-bad-body");
+    }
+
+    [Fact]
+    public async Task AnImportListWithNoAddressSaysSoInTheLog()
+    {
+        var body = V3ImportList("SportarrRssList", null);
+        body["fields"]![0]!["value"] = "";
+
+        var (status, _) = await SendAsync(HttpMethod.Post, "/api/v3/importlist", body);
+
+        status.Should().Be(HttpStatusCode.OK);
+        _logs.Messages.Should().Contain("[V3-COMPAT] POST /api/v3/importlist - \"Fixture\" (RSS) at no address");
+    }
+
+    [Fact]
+    public async Task ANotificationWriteKeepsItsSecretsOutOfTheLog()
+    {
+        // A webhook address holds its secret in the path. The other fields
+        // hold a secret under a name of their own. The name holds a line
+        // break and a token.
+        var body = JsonNode.Parse("""
+            {"name":"Fixture\nhook?token=token-in-the-name","implementation":"Discord","enabled":false,
+             "fields":[{"name":"webHookUrl","value":"https://discord.example/api/webhooks/123/secret-in-the-path"},
+                       {"name":"botToken","value":"token-in-a-field"},
+                       {"name":"userKey","value":"key-in-a-field"},
+                       {"name":"password","value":"password-in-a-field"}]}
+            """)!;
+
+        var (_, created) = await SendAsync(HttpMethod.Post, "/api/v3/notification", body.DeepClone());
+        var id = (int)created!["id"]!;
+        var (status, _) = await SendAsync(HttpMethod.Put, $"/api/v3/notification/{id}", body.DeepClone());
+
+        status.Should().Be(HttpStatusCode.OK);
+        var lines = _logs.Messages.Where(m => m.StartsWith("[V3-COMPAT]") && m.Contains("/api/v3/notification")).ToList();
+        lines.Should().Contain("[V3-COMPAT] POST /api/v3/notification - \"Fixture hook?token=***\" (Discord)");
+        lines.Should().Contain($"[V3-COMPAT] PUT /api/v3/notification/{id} - \"Fixture hook?token=***\" (Discord)");
+        string.Join("\n", _logs.Messages).Should().NotContain("secret-in-the-path").And.NotContain("token-in-a-field")
+            .And.NotContain("key-in-a-field").And.NotContain("password-in-a-field").And.NotContain("token-in-the-name");
+        // The connection itself keeps what it needs to send.
+        var stored = await WithDbAsync(db => db.Notifications.AsNoTracking().SingleAsync(n => n.Id == id));
+        stored.ConfigJson.Should().Contain("secret-in-the-path").And.Contain("token-in-a-field");
+    }
+
+    [Fact]
+    public async Task ANotificationWriteWithABadBodyLogsNoPartOfIt()
+    {
+        var (_, created) = await SendAsync(HttpMethod.Post, "/api/v3/notification",
+            JsonNode.Parse("""{"name":"Fixture hook","implementation":"Webhook","enabled":false}""")!);
+        var id = (int)created!["id"]!;
+        const string broken = "{\"name\":\"marker-in-a-bad-body\",\"fields\":[";
+
+        var post = await SendTextAsync(HttpMethod.Post, "/api/v3/notification", broken);
+        var put = await SendTextAsync(HttpMethod.Put, $"/api/v3/notification/{id}", broken);
+
+        post.Should().Be(HttpStatusCode.BadRequest);
+        put.Should().Be(HttpStatusCode.BadRequest);
+        _logs.Messages.Should().Contain("[V3-COMPAT] POST /api/v3/notification - the body is not valid JSON");
+        _logs.Messages.Should().Contain($"[V3-COMPAT] PUT /api/v3/notification/{id} - the body is not valid JSON");
+        string.Join("\n", _logs.Messages).Should().NotContain("marker-in-a-bad-body");
+    }
+
     // ----- Series and history -----
 
     [Fact]
@@ -903,5 +1022,20 @@ public class V3SyncRoutesTests : IAsyncLifetime
         var body = await CommandAsync("""{"name":"RefreshSeries"}""");
 
         ((string)body["message"]!).Should().Be("Refreshed a short time ago, skipped");
+    }
+
+    private sealed class CapturedLogs : ILoggerProvider
+    {
+        public ConcurrentQueue<string> Messages { get; } = new();
+        public ILogger CreateLogger(string categoryName) => new Capture(Messages);
+        public void Dispose() { }
+
+        private sealed class Capture(ConcurrentQueue<string> messages) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public bool IsEnabled(LogLevel logLevel) => true;
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+                Func<TState, Exception?, string> formatter) => messages.Enqueue(formatter(state, exception));
+        }
     }
 }

@@ -32,6 +32,10 @@ public static partial class SecretRedactor
     {
         if (string.IsNullOrEmpty(url)) return url ?? string.Empty;
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return Mask;
+        // Text such as user:pass@host has no scheme of its own. The parser
+        // reads its first part as the scheme and finds no host. That first
+        // part must not show.
+        if (string.IsNullOrEmpty(uri.Authority)) return Mask;
 
         // Authority leaves out the user info, so credentials do not appear.
         return $"{uri.Scheme}://{uri.Authority}";

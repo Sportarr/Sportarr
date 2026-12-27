@@ -28,6 +28,26 @@ public class SecretRedactorTests
         SecretRedactor.Url(input).Should().Be(expected);
     }
 
+    [Theory]
+    [InlineData("user:pass@feeds.example/list")]
+    [InlineData("mytoken123:x@feeds.example/list")]
+    [InlineData("localhost:9696/feed")]
+    [InlineData("not a url")]
+    public void UrlOrigin_MasksTextWithNoHost(string input)
+    {
+        // The parser reads the part before the first colon as a scheme.
+        // That part can be a user name or a token.
+        SecretRedactor.UrlOrigin(input).Should().Be("***");
+    }
+
+    [Theory]
+    [InlineData("https://user:pass@feeds.example:8443/secret/list?token=abc", "https://feeds.example:8443")]
+    [InlineData("rtsp://camera.example:554/stream", "rtsp://camera.example:554")]
+    public void UrlOrigin_KeepsTheSchemeAndTheHost(string input, string expected)
+    {
+        SecretRedactor.UrlOrigin(input).Should().Be(expected);
+    }
+
     [Fact]
     public void Url_LeavesAPlainUrlAlone()
     {

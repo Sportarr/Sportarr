@@ -1,6 +1,7 @@
 using System.Xml;
 using System.Xml.Linq;
 using Sportarr.Api.Data;
+using Sportarr.Api.Helpers;
 using Sportarr.Api.Models;
 using Microsoft.EntityFrameworkCore;
 
@@ -190,12 +191,29 @@ public class ImportListService
         }
     }
 
+    // The HTTP client names the scheme of an address that it refuses. Text
+    // such as user:pass@host has no scheme of its own, so its first part
+    // would be in the error text and in the log. Refuse such an address
+    // here, with a fixed text. The same text fits an http address that
+    // does not parse, such as one with a letter in its port.
+    private static void RequireHttpAddress(ImportList importList)
+    {
+        if (!Uri.TryCreate(importList.Url, UriKind.Absolute, out var uri) ||
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        {
+            throw new InvalidOperationException("The list address must be a valid http:// or https:// address");
+        }
+    }
+
     /// <summary>
     /// Sync RSS feed and extract events
     /// </summary>
     private async Task<List<DiscoveredEvent>> SyncRssFeedAsync(ImportList importList)
     {
-        _logger.LogInformation("[RSS] Fetching feed from {Url}", importList.Url);
+        RequireHttpAddress(importList);
+        // A feed address can carry a token or a login, in the query or in
+        // the path. The log gets the host only.
+        _logger.LogInformation("[RSS] Fetching feed from {Url}", SecretRedactor.UrlOrigin(importList.Url));
 
         var httpClient = _httpClientFactory.CreateClient();
         using var response = await httpClient.GetAsync(importList.Url);
@@ -261,7 +279,8 @@ public class ImportListService
     /// </summary>
     private async Task<List<DiscoveredEvent>> SyncCalendarFeedAsync(ImportList importList)
     {
-        _logger.LogInformation("[ICAL] Fetching calendar from {Url}", importList.Url);
+        RequireHttpAddress(importList);
+        _logger.LogInformation("[ICAL] Fetching calendar from {Url}", SecretRedactor.UrlOrigin(importList.Url));
 
         var httpClient = _httpClientFactory.CreateClient();
         var icalContent = await httpClient.GetStringAsync(importList.Url);
@@ -465,7 +484,8 @@ public class ImportListService
     /// </summary>
     private async Task<List<DiscoveredEvent>> SyncCustomApiAsync(ImportList importList)
     {
-        _logger.LogInformation("[API] Fetching from {Url}", importList.Url);
+        RequireHttpAddress(importList);
+        _logger.LogInformation("[API] Fetching from {Url}", SecretRedactor.UrlOrigin(importList.Url));
 
         var httpClient = _httpClientFactory.CreateClient();
 
