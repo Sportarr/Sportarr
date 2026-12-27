@@ -218,6 +218,9 @@ app.MapGet("/api/importlist/{id:int}", async (int id, SportarrDbContext db) =>
 
 app.MapPost("/api/importlist", async (ImportList list, SportarrDbContext db, ImportListService importListService) =>
 {
+    // The form already leaves the key out for the other list types. A
+    // script or an older page can still send one, so the rule is here too.
+    list.ApiKey = ImportList.StoredApiKey(list.ListType, list.ApiKey);
     list.Created = DateTime.UtcNow;
     db.ImportLists.Add(list);
     await db.SaveChangesAsync();
@@ -252,7 +255,7 @@ app.MapPut("/api/importlist/{id:int}", async (int id, ImportList updatedList, Sp
     list.Enabled = updatedList.Enabled;
     list.ListType = updatedList.ListType;
     list.Url = updatedList.Url;
-    list.ApiKey = updatedList.ApiKey;
+    list.ApiKey = ImportList.StoredApiKey(updatedList.ListType, updatedList.ApiKey);
     list.QualityProfileId = updatedList.QualityProfileId;
     list.RootFolderPath = updatedList.RootFolderPath;
     list.MonitorEvents = updatedList.MonitorEvents;

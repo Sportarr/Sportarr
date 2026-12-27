@@ -47,7 +47,8 @@ public class V3SyncRoutesTests : IAsyncLifetime
         builder.Services.AddSingleton<SearchQueueService>();
         builder.Services.AddSingleton<CustomFormatMatchCache>();
         builder.Services.AddMemoryCache();
-        builder.Services.AddSingleton<ImportListService>(_ => null!);
+        // The import list tests save disabled lists, so no route here calls a method of it.
+        builder.Services.AddSingleton(_ => (ImportListService)RuntimeHelpers.GetUninitializedObject(typeof(ImportListService)));
         // Unused routes in these groups still need their service types registered.
         builder.Services.AddHttpClient<SportarrApiClient>();
         builder.Services.AddHttpClient<NotificationService>();
@@ -564,6 +565,78 @@ public class V3SyncRoutesTests : IAsyncLifetime
     }
 
     // ----- Import lists -----
+
+    // The lists are saved disabled, so no write here starts a sync.
+    private static JsonObject V3ImportList(string implementation, string? apiKey) => new()
+    {
+        ["name"] = "Fixture",
+        ["enableAutomaticAdd"] = false,
+        ["implementation"] = implementation,
+        ["qualityProfileId"] = 1,
+        ["rootFolderPath"] = "/data",
+        ["tags"] = new JsonArray(),
+        ["fields"] = new JsonArray(
+            new JsonObject { ["name"] = "url", ["value"] = "https://example.invalid/feed" },
+            new JsonObject { ["name"] = "apiKey", ["value"] = apiKey }),
+    };
+
+    [Theory]
+    [InlineData("SportarrCustomApiList", "the-key")]
+    [InlineData("SportarrRssList", null)]
+    [InlineData("SportarrCalendarList", null)]
+    [InlineData("SportarrList", null)]
+    public async Task AnImportListKeepsItsKeyOnlyAsACustomApiList(string implementation, string? stored)
+    {
+        var (status, body) = await SendAsync(HttpMethod.Post, "/api/v3/importlist", V3ImportList(implementation, "the-key"));
+
+        status.Should().Be(HttpStatusCode.OK, body?.ToJsonString());
+        var id = (int)body!["id"]!;
+        (await WithDbAsync(db => db.ImportLists.AsNoTracking().SingleAsync(l => l.Id == id))).ApiKey.Should().Be(stored);
+    }
+
+    [Fact]
+    public async Task AnImportListKeepsItsKeyOnAReadChangeWriteCycle()
+    {
+        var (_, created) = await SendAsync(HttpMethod.Post, "/api/v3/importlist", V3ImportList("SportarrCustomApiList", "the-key"));
+        var id = (int)created!["id"]!;
+        var read = await GetAsync($"/api/v3/importlist/{id}");
+        read["name"] = "Renamed";
+
+        var (status, body) = await SendAsync(HttpMethod.Put, $"/api/v3/importlist/{id}", read.DeepClone());
+
+        status.Should().Be(HttpStatusCode.OK, body?.ToJsonString());
+        var stored = await WithDbAsync(db => db.ImportLists.AsNoTracking().SingleAsync(l => l.Id == id));
+        stored.Name.Should().Be("Renamed");
+        stored.ApiKey.Should().Be("the-key");
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task ABlankImportListKeyIsStoredAsNoKey(string sent)
+    {
+        var (status, body) = await SendAsync(HttpMethod.Post, "/api/v3/importlist", V3ImportList("SportarrCustomApiList", sent));
+
+        status.Should().Be(HttpStatusCode.OK, body?.ToJsonString());
+        var id = (int)body!["id"]!;
+        (await WithDbAsync(db => db.ImportLists.AsNoTracking().SingleAsync(l => l.Id == id))).ApiKey.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task AnImportListLosesItsKeyWhenAWriteChangesItsType()
+    {
+        var (_, created) = await SendAsync(HttpMethod.Post, "/api/v3/importlist", V3ImportList("SportarrCustomApiList", "the-key"));
+        var id = (int)created!["id"]!;
+
+        // The key is sent again, as a tool that edits one field would do.
+        var (status, body) = await SendAsync(HttpMethod.Put, $"/api/v3/importlist/{id}", V3ImportList("SportarrRssList", "the-key"));
+
+        status.Should().Be(HttpStatusCode.OK, body?.ToJsonString());
+        var stored = await WithDbAsync(db => db.ImportLists.AsNoTracking().SingleAsync(l => l.Id == id));
+        stored.ListType.Should().Be(ImportListType.RSS);
+        stored.ApiKey.Should().BeNull();
+        body!.ToJsonString().Should().NotContain("the-key");
+    }
 
     [Fact]
     public async Task ASportarrListKeepsItsTypeOnAReadChangeWriteCycle()

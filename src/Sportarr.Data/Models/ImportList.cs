@@ -80,6 +80,13 @@ public class ImportList
 
     public DateTime Created { get; set; } = DateTime.UtcNow;
     public DateTime? LastModified { get; set; }
+
+    /// <summary>
+    /// Give the API key that a list of this type stores. Only a Custom API
+    /// list sends a key, so a list of another type stores none.
+    /// </summary>
+    public static string? StoredApiKey(ImportListType listType, string? apiKey) =>
+        listType == ImportListType.CustomAPI && !string.IsNullOrWhiteSpace(apiKey) ? apiKey : null;
 }
 
 /// <summary>

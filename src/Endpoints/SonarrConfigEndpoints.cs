@@ -1145,6 +1145,7 @@ public static class SonarrConfigEndpoints
             }
         }
 
+        list.ApiKey = ImportList.StoredApiKey(list.ListType, list.ApiKey);
         return list;
     }
 
