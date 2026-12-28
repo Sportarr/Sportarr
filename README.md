@@ -251,6 +251,13 @@ Sportarr is made better by everyone who has contributed code or reported a secur
                 </a>
             </td>
             <td align="center">
+                <a href="https://github.com/amir-benamor">
+                    <img src="https://avatars.githubusercontent.com/u/188474579?v=4" width="72;" alt="amir-benamor"/>
+                    <br />
+                    <sub><b>amir-benamor</b></sub>
+                </a>
+            </td>
+            <td align="center">
                 <a href="https://github.com/ArjanSoetevent">
                     <img src="https://avatars.githubusercontent.com/u/83159131?v=4" width="72;" alt="ArjanSoetevent"/>
                     <br />
@@ -278,6 +285,8 @@ Sportarr is made better by everyone who has contributed code or reported a secur
                     <sub><b>Donai82</b></sub>
                 </a>
             </td>
+		</tr>
+		<tr>
             <td align="center">
                 <a href="https://github.com/gilesw">
                     <img src="https://avatars.githubusercontent.com/u/201443?v=4" width="72;" alt="gilesw"/>
@@ -285,8 +294,13 @@ Sportarr is made better by everyone who has contributed code or reported a secur
                     <sub><b>gilesw</b></sub>
                 </a>
             </td>
-		</tr>
-		<tr>
+            <td align="center">
+                <a href="https://github.com/Grompert">
+                    <img src="https://avatars.githubusercontent.com/u/66600522?v=4" width="72;" alt="Grompert"/>
+                    <br />
+                    <sub><b>Grompert</b></sub>
+                </a>
+            </td>
             <td align="center">
                 <a href="https://github.com/Hypertoken">
                     <img src="https://avatars.githubusercontent.com/u/6494401?v=4" width="72;" alt="Hypertoken"/>
@@ -315,6 +329,8 @@ Sportarr is made better by everyone who has contributed code or reported a secur
                     <sub><b>jpaull-nz</b></sub>
                 </a>
             </td>
+		</tr>
+		<tr>
             <td align="center">
                 <a href="https://github.com/kelly-vibe-coding">
                     <img src="https://avatars.githubusercontent.com/u/255450271?v=4" width="72;" alt="kelly-vibe-coding"/>
@@ -329,8 +345,6 @@ Sportarr is made better by everyone who has contributed code or reported a secur
                     <sub><b>kristofferR</b></sub>
                 </a>
             </td>
-		</tr>
-		<tr>
             <td align="center">
                 <a href="https://github.com/lenaxia">
                     <img src="https://avatars.githubusercontent.com/u/6321838?v=4" width="72;" alt="lenaxia"/>
@@ -359,6 +373,8 @@ Sportarr is made better by everyone who has contributed code or reported a secur
                     <sub><b>nathanjcollins</b></sub>
                 </a>
             </td>
+		</tr>
+		<tr>
             <td align="center">
                 <a href="https://github.com/niels288">
                     <img src="https://avatars.githubusercontent.com/u/26470818?v=4" width="72;" alt="niels288"/>
@@ -373,8 +389,6 @@ Sportarr is made better by everyone who has contributed code or reported a secur
                     <sub><b>Percentnineteen</b></sub>
                 </a>
             </td>
-		</tr>
-		<tr>
             <td align="center">
                 <a href="https://github.com/Pukabyte">
                     <img src="https://avatars.githubusercontent.com/u/120460627?v=4" width="72;" alt="Pukabyte"/>
@@ -403,6 +417,8 @@ Sportarr is made better by everyone who has contributed code or reported a secur
                     <sub><b>skjaere</b></sub>
                 </a>
             </td>
+		</tr>
+		<tr>
             <td align="center">
                 <a href="https://github.com/slflowfoon">
                     <img src="https://avatars.githubusercontent.com/u/94804320?v=4" width="72;" alt="slflowfoon"/>
@@ -417,8 +433,6 @@ Sportarr is made better by everyone who has contributed code or reported a secur
                     <sub><b>soile1991</b></sub>
                 </a>
             </td>
-		</tr>
-		<tr>
             <td align="center">
                 <a href="https://github.com/stormshaker">
                     <img src="https://avatars.githubusercontent.com/u/2807460?v=4" width="72;" alt="stormshaker"/>
