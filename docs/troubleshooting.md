@@ -91,6 +91,16 @@ Because the whole domain belongs to Sportarr here, one `location /` block that p
 
 **Still see errors after that?** Check that `proxy_pass` points at the container's actual network name and port (`1867`), not `localhost`, and that both containers share a Docker network - the same requirement as reaching a download client.
 
+## Login page
+
+**The login page says it could not find out how you sign in?**
+The page asks Sportarr for the sign-in method before it shows a form or a button. This time it got no usable answer, so it shows neither. Check that Sportarr runs and that this browser can reach it, then choose **Try again**.
+
+If the message stays while Sportarr runs, open the newest `sportarr` file in the `logs` folder of the data directory (in Docker, the folder you mapped to `/config`). A line with `[AUTH CHECK] CRITICAL ERROR` means that the check failed inside Sportarr, and the line gives the cause. With no such line, the request most likely did not get to Sportarr. Check your reverse proxy.
+
+**The login page says the sign-out did not reach Sportarr?**
+The request to sign out failed, so Sportarr can still hold the session of this browser. Choose **Try again** to send the sign-out again. Until that works, treat this browser as signed in. The Back button does not take you into Sportarr while the message shows, but a reload of the page does when the session is still good.
+
 ## External sign-in
 
 **Locked out after an update to 4.1.17 or later?**
@@ -119,6 +129,14 @@ If your proxy runs on the Docker host itself, the gateway can be the only addres
 After the sign-in, your proxy must send the user name in one of these headers: `X-Forwarded-User`, `X-Auth-Request-User`, `Remote-User`, `X-Authentik-Username`, `X-Remote-User` or `X-WebAuth-User`. Without one, Sportarr refuses the connection even from a listed proxy.
 
 Your proxy must also remove all of these headers from client requests. If it lets one through, a client can skip the sign-in.
+
+## Single sign-on
+
+**Locked out with single sign-on?**
+If single sign-on does not work and no password works, stop Sportarr, set `AuthenticationMethod` to `None` in `config.xml` and start it again. The [Single Sign-On](features/single-sign-on.md#locked-out) page has the steps.
+
+**The test sign-in fails?**
+The settings page shows the reason under **Sign in to test**. When the provider reports another issuer, enter the issuer exactly as the message gives it. When the provider does not answer or the secure connection fails, **System > Logs** has the cause on a line with `[SSO]`.
 
 ## Startup
 

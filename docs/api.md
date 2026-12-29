@@ -24,6 +24,8 @@ X-Api-Key: your-api-key-here
 
 Your API key can be found in **Settings > General > Security**.
 
+Apps and scripts use the API key with every sign-in method. The two routes of [Single Sign-On](features/single-sign-on.md), `GET /api/auth/sso/start` and `GET /api/auth/sso/callback`, are for a browser only.
+
 ### Base URL
 
 ```
