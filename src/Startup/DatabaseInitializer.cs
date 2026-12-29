@@ -2367,13 +2367,31 @@ public static class DatabaseInitializer
         Console.WriteLine($"[Sportarr] File format verified (EnableMultiPartEpisodes={config.EnableMultiPartEpisodes})");
     }
 
-    // CRITICAL: Sync SecuritySettings from config.xml to database on startup
-    // This ensures the DynamicAuthenticationMiddleware has the correct auth settings
-    // Previously, settings were only saved to config.xml but middleware reads from database
+    // The gate reads the security settings from a copy in the database, not
+    // from config.xml. Each start writes that copy from the file.
     using (var scope = services.CreateScope())
     {
-        var db = scope.ServiceProvider.GetRequiredService<SportarrDbContext>();
-        var configService = scope.ServiceProvider.GetRequiredService<Sportarr.Api.Services.ConfigService>();
+        await SyncSecuritySettingsAsync(
+            scope.ServiceProvider.GetRequiredService<SportarrDbContext>(),
+            scope.ServiceProvider.GetRequiredService<Sportarr.Api.Services.ConfigService>());
+    }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[Sportarr] ERROR: Database migration failed: {ex.Message}");
+            Console.WriteLine($"[Sportarr] Stack trace: {ex.StackTrace}");
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Writes the gate's copy of the security settings from config.xml.
+    /// A plain password in the file becomes a hash first, so the copy
+    /// holds the hash. The copy that is replaced decides whether the
+    /// sessions end (see SsoGateCopy).
+    /// </summary>
+    internal static async Task SyncSecuritySettingsAsync(SportarrDbContext db, Sportarr.Api.Services.ConfigService configService)
+    {
         var config = await configService.GetConfigAsync();
 
         Console.WriteLine($"[Sportarr] Syncing SecuritySettings to database (AuthMethod={config.AuthenticationMethod}, AuthRequired={config.AuthenticationRequired})");
@@ -2425,34 +2443,16 @@ public static class DatabaseInitializer
             Console.WriteLine("[Sportarr] Password hashed and saved to config.xml");
         }
 
-        // Create SecuritySettings JSON for database
-        var dbSecuritySettings = new SecuritySettings
+        // The copy for the gate comes from the file as it is now. A plain
+        // password from above is in it as a hash by this point.
+        var endedSessions = await Sportarr.Api.Services.SingleSignOn.SsoGateCopy.WriteAtStartupAsync(
+            db, appSettings, await configService.GetConfigAsync());
+        if (endedSessions > 0)
         {
-            AuthenticationMethod = config.AuthenticationMethod?.ToLower() ?? "none",
-            AuthenticationRequired = config.AuthenticationRequired?.ToLower() ?? "disabledforlocaladdresses",
-            Username = config.Username ?? "",
-            Password = "", // Never store plaintext
-            ApiKey = config.ApiKey ?? "",
-            CertificateValidation = config.CertificateValidation?.ToLower() ?? "enabled",
-            TrustedProxies = config.TrustedProxies ?? "",
-            LegacyProxyTrust = config.ExternalAuthLegacyProxyTrust,
-            PasswordHash = passwordHash,
-            PasswordSalt = passwordSalt,
-            PasswordIterations = passwordIterations
-        };
-
-        appSettings.SecuritySettings = System.Text.Json.JsonSerializer.Serialize(dbSecuritySettings);
-        await db.SaveChangesAsync();
+            Console.WriteLine($"[Sportarr] The sign-in settings changed in a way that signs everybody out. Ended {endedSessions} session(s).");
+        }
 
         Console.WriteLine("[Sportarr] SecuritySettings synced to database successfully");
-    }
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[Sportarr] ERROR: Database migration failed: {ex.Message}");
-            Console.WriteLine($"[Sportarr] Stack trace: {ex.StackTrace}");
-            throw;
-        }
     }
 
     /// <summary>

@@ -159,10 +159,12 @@ public class DynamicAuthenticationMiddleware
             return;
         }
 
-        // Check if authentication should be enforced
-        bool shouldEnforceAuth = authMethod != "none" &&
-                                 (authRequired == "enabled" ||
-                                  (authRequired == "disabledforlocaladdresses" && !IsLocalAddress(context)));
+        // Check if authentication should be enforced. Single sign-on is
+        // always required. It has no rule for local addresses.
+        bool shouldEnforceAuth = authMethod == "sso" ||
+                                 (authMethod != "none" &&
+                                  (authRequired == "enabled" ||
+                                   (authRequired == "disabledforlocaladdresses" && !IsLocalAddress(context))));
 
         if (!shouldEnforceAuth)
         {
@@ -262,7 +264,7 @@ public class DynamicAuthenticationMiddleware
             // This triggers browser's built-in Basic Auth dialog
             await context.ChallengeAsync("Basic");
         }
-        else if (authMethod == "forms")
+        else if (authMethod == "forms" || authMethod == "sso")
         {
             // Check if this is an API request (returns JSON)
             if (context.Request.Path.StartsWithSegments("/api"))
@@ -469,6 +471,10 @@ public class DynamicAuthenticationMiddleware
                path.StartsWith("/api/login") ||
                path.StartsWith("/api/logout") ||
                path.StartsWith("/api/auth/check") ||
+               // The two single sign-on routes that a browser reaches before
+               // it is signed in. Exact paths, so nothing under them opens.
+               path == "/api/auth/sso/start" ||
+               path == "/api/auth/sso/callback" ||
                IsPublicIptvStreamPath(path) ||
                IsPublicHlsAssetPath(path, method) ||
                path.StartsWith("/api/metadata/agents/") || // Read-only media-server agent metadata (Plex/Emby/Jellyfin send no api key)

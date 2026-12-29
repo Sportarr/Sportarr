@@ -138,6 +138,36 @@ public class SecuritySettings
     // Read only. A save ignores it. See Config.ExternalAuthLegacyProxyTrust.
     public bool LegacyProxyTrust { get; set; }
 
+    // Single sign-on values. A save without this block keeps the stored
+    // values. The database copy never holds it, because it has the secret.
+    public SsoSettingsBlock? Sso { get; set; }
+
+    // Read only on the wire. The database copy carries it for the gate and
+    // the login route. A save reads the block above.
+    public bool SsoAllowPassword { get; set; }
+
+    // The two values below belong to the gate. Only the database copy
+    // carries them. A read of the settings does not show them, and a save
+    // takes them from the copy that it replaces, never from the request.
+    //
+    // Every session is made for one generation. A change that must sign
+    // everybody out adds one, in the same write that changes the copy. A
+    // session of another generation is not valid, also when its row could
+    // not be removed. A release from before this value writes the copy
+    // without it, which reads as 0. An install that came from such a
+    // release stays in generation 0 until a write must sign everybody
+    // out, such as the one that turns single sign-on on. An install that
+    // starts with this version gets its count at the first start. Single
+    // sign-on never runs in generation 0.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int SessionGeneration { get; set; }
+
+    // One key for each account that may sign in through single sign-on, as
+    // it was when the copy was written. A key that the next copy does not
+    // hold means that an account left the list.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? SsoAccountKeys { get; set; }
+
     // Stored credentials (hashed)
     public string Username { get; set; } = "";
     public string Password { get; set; } = ""; // Plaintext when setting, cleared after hashing

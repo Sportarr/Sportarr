@@ -14,6 +14,7 @@ using Sportarr.Api.Middleware;
 using Sportarr.Api.Services;
 using Sportarr.Api.Services.MotorsportLive;
 using Sportarr.Api.Services.Interfaces;
+using Sportarr.Api.Services.SingleSignOn;
 using Sportarr.Api.Validators;
 using System.Net.Http;
 using System.Reflection;
@@ -33,6 +34,18 @@ public static class ServiceCollectionExtensions
     internal static string LoginRateLimitPartitionKey(Microsoft.AspNetCore.Http.HttpContext context)
     {
         return ConnectionPeer.GetRateLimitAddress(context)?.ToString() ?? "unknown";
+    }
+
+    private static bool IsPreparedSsoTest(Microsoft.AspNetCore.Http.HttpContext context)
+    {
+        if (!context.Request.Path.Equals(SsoProviderSettings.StartPath, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var testId = context.Request.Query["test"].ToString();
+        return testId.Length > 0 &&
+               context.RequestServices.GetService<SsoPendingStore>()?.PeekPreparedTest(testId) != null;
     }
 
     public static IServiceCollection AddSportarrHttpClients(this IServiceCollection services)
@@ -409,12 +422,12 @@ public static class ServiceCollectionExtensions
         return services;
     }
 
-    public static IServiceCollection AddSportarrCoreServices(this IServiceCollection services)
+    /// <summary>
+    /// The limit on sign-in attempts. The password login and the two public
+    /// single sign-on routes share it.
+    /// </summary>
+    public static IServiceCollection AddSportarrLoginRateLimit(this IServiceCollection services)
     {
-        services.AddMemoryCache();
-        services.AddSingleton<IRateLimitService, RateLimitService>();
-        services.AddTransient<RateLimitHandler>();
-
         // Throttle login attempts per client IP to blunt online password guessing.
         // The login endpoint opts in via .RequireRateLimiting("login").
         // The key is the forwarded client only when the TCP peer is private.
@@ -422,16 +435,92 @@ public static class ServiceCollectionExtensions
         services.AddRateLimiter(options =>
         {
             options.RejectionStatusCode = 429;
+            options.OnRejected = (rejected, _) =>
+            {
+                // A browser arrives at the two single sign-on routes by a
+                // page load. An empty 429 page tells the person nothing, so
+                // the browser goes to the login page, which has the text.
+                var request = rejected.HttpContext.Request;
+                if (request.Path.Equals(SsoProviderSettings.StartPath, StringComparison.OrdinalIgnoreCase) ||
+                    request.Path.Equals(SsoProviderSettings.CallbackPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    rejected.HttpContext.Response.Redirect($"{request.PathBase}/login?error={SsoException.Busy}");
+                }
+
+                return ValueTask.CompletedTask;
+            };
             options.AddPolicy("login", httpContext =>
-                System.Threading.RateLimiting.RateLimitPartition.GetFixedWindowLimiter(
+            {
+                // A test sign-in from the settings page does not use the
+                // budget up. Only a signed-in page can prepare one, and the
+                // id is a long random value. An id that is not known counts.
+                if (IsPreparedSsoTest(httpContext))
+                {
+                    return System.Threading.RateLimiting.RateLimitPartition.GetNoLimiter("sso-test");
+                }
+
+                return System.Threading.RateLimiting.RateLimitPartition.GetFixedWindowLimiter(
                     partitionKey: LoginRateLimitPartitionKey(httpContext),
                     factory: _ => new System.Threading.RateLimiting.FixedWindowRateLimiterOptions
                     {
                         PermitLimit = 10,
                         Window = TimeSpan.FromMinutes(5),
                         QueueLimit = 0
-                    }));
+                    });
+            });
         });
+
+        return services;
+    }
+
+    /// <summary>
+    /// The HTTP clients for the single sign-on provider and the services of
+    /// the sign-in. The tests call this too, so they run with these limits.
+    /// </summary>
+    public static IServiceCollection AddSportarrSingleSignOn(this IServiceCollection services)
+    {
+        // One client for each Certificate Validation mode. A test sign-in
+        // can then run with a mode that is not saved yet.
+        foreach (var mode in SsoProviderClient.CertificateModes)
+        {
+            services.AddHttpClient(SsoProviderClient.ClientName(mode))
+                .ConfigurePrimaryHttpMessageHandler(() =>
+                {
+                    // No redirects. An answer must come from the address that was asked.
+                    var handler = new SocketsHttpHandler
+                    {
+                        AllowAutoRedirect = false,
+                        PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+                        ConnectTimeout = SsoProviderClient.RequestTimeout
+                    };
+                    CertificateValidationPolicy.ForMode(mode).Configure(handler);
+                    return handler;
+                })
+                .ConfigureHttpClient(client =>
+                {
+                    client.Timeout = SsoProviderClient.RequestTimeout;
+                    client.MaxResponseContentBufferSize = SsoProviderClient.MaxAnswerBytes;
+                    client.DefaultRequestHeaders.UserAgent.ParseAdd("Sportarr/1.0");
+                });
+        }
+
+        services.TryAddSingleton(TimeProvider.System);
+        services.AddSingleton<SsoPendingStore>();
+        services.AddSingleton<SsoRunningAddress>();
+        services.AddSingleton<SsoDiscoveryCache>();
+        services.AddSingleton<SsoProviderClient>();
+        services.AddScoped<SingleSignOnService>();
+
+        return services;
+    }
+
+    public static IServiceCollection AddSportarrCoreServices(this IServiceCollection services)
+    {
+        services.AddMemoryCache();
+        services.AddSingleton<IRateLimitService, RateLimitService>();
+        services.AddTransient<RateLimitHandler>();
+
+        services.AddSportarrLoginRateLimit();
 
         services.AddControllers();
         services.ConfigureHttpJsonOptions(options =>
@@ -446,6 +535,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<AuthenticationService>();
         services.AddScoped<SimpleAuthService>();
         services.AddScoped<SessionService>();
+        services.AddSportarrSingleSignOn();
 
         services.AddSingleton<DiskSpaceService>();
         services.AddScoped<HealthCheckService>();

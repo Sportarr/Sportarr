@@ -78,7 +78,9 @@ public static partial class SecretRedactor
             .Replace('\n', ' ');
     }
 
-    [GeneratedRegex(@"\b(apikey|api_key|passkey|pass_key|rsskey|token|auth|username|password|secret|cookie)=[^&\s""]*",
+    // The names after "cookie" belong to single sign-on. They come in an
+    // address and in the form text of a token request.
+    [GeneratedRegex(@"\b(apikey|api_key|passkey|pass_key|rsskey|token|auth|username|password|secret|cookie|client_secret|code_verifier|id_token|refresh_token|access_token)=[^&\s""]*",
         RegexOptions.IgnoreCase)]
     private static partial Regex UrlSecretRegex();
 
@@ -103,7 +105,7 @@ public static partial class SecretRedactor
     // The value consumes escaped quotes rather than stopping at the first
     // one. A secret containing \" ended the match early and its tail was
     // written out beside the mask.
-    [GeneratedRegex(@"(""(?:apikey|api_key|passkey|pass_key|rsskey|token|password|secret|cookie|apiKey)""\s*:\s*)""(?:[^""\\]|\\.)*""",
+    [GeneratedRegex(@"(""(?:apikey|api_key|passkey|pass_key|rsskey|token|password|secret|cookie|apiKey|client_secret|clientSecret|code_verifier|id_token|refresh_token|access_token)""\s*:\s*)""(?:[^""\\]|\\.)*""",
         RegexOptions.IgnoreCase)]
     private static partial Regex JsonSecretRegex();
 

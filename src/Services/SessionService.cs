@@ -1,7 +1,10 @@
 using Microsoft.EntityFrameworkCore;
+using System.Globalization;
 using System.Security.Cryptography;
+using System.Text.Json;
 using Sportarr.Api.Data;
 using Sportarr.Api.Models;
+using Sportarr.Api.Services.SingleSignOn;
 
 namespace Sportarr.Api.Services;
 
@@ -24,17 +27,45 @@ public class SessionService
     /// Create a new secure session with cryptographically random session ID
     /// Stores IP address and User-Agent for validation
     /// </summary>
-    public async Task<string> CreateSessionAsync(string username, string ipAddress, string userAgent, bool rememberMe)
+    public async Task<string> CreateSessionAsync(string username, string ipAddress, string userAgent, bool rememberMe) =>
+        await CreateSessionAsync(await CurrentGenerationAsync(), username, ipAddress, userAgent, rememberMe);
+
+    /// <summary>
+    /// Makes the session of a single sign-on. Returns null when the copy
+    /// of the security settings that the gate reads does not have single
+    /// sign-on as the method, or has no generation yet.
+    ///
+    /// The sign-in itself works with config.xml, and the copy is behind
+    /// that file after a save that failed half way. A session from that
+    /// time would be good under the method that the copy still names, and
+    /// no later change would end it.
+    ///
+    /// The method and the generation come from one read of the copy. A
+    /// save that turns single sign-on off after this read moves the gate
+    /// to the next generation, so it ends this session too.
+    /// </summary>
+    public async Task<string?> CreateSingleSignOnSessionAsync(string username, string ipAddress, string userAgent)
+    {
+        var copy = SsoGateCopy.Read(await CopyAsync());
+        if (copy == null || !SingleSignOnService.IsMethod(copy.AuthenticationMethod) || copy.SessionGeneration == 0)
+        {
+            return null;
+        }
+
+        return await CreateSessionAsync(copy.SessionGeneration, username, ipAddress, userAgent, rememberMe: false);
+    }
+
+    private async Task<string> CreateSessionAsync(int generation, string username, string ipAddress, string userAgent, bool rememberMe)
     {
         // Generate cryptographically secure random session ID
-        var sessionId = GenerateSecureSessionId();
+        var sessionId = WithGeneration(generation, GenerateSecureSessionId());
 
         var session = new AuthSession
         {
             SessionId = sessionId,
             Username = username,
             IpAddress = ipAddress,
-            UserAgent = userAgent,
+            UserAgent = ClipUserAgent(userAgent),
             RememberMe = rememberMe,
             CreatedAt = DateTime.UtcNow,
             ExpiresAt = rememberMe ? DateTime.UtcNow.AddDays(30) : DateTime.UtcNow.AddDays(7)
@@ -90,6 +121,15 @@ public class SessionService
             return (false, null);
         }
 
+        // A change that signs everybody out moves the gate to a new
+        // generation. A session of another generation is not valid any
+        // more, also when its row is still there.
+        if (GenerationOf(sessionId) != await CurrentGenerationAsync())
+        {
+            _logger.LogWarning("[SESSION] Session {SessionId} is from before a change that signed everybody out", ShortSessionId(sessionId));
+            return (false, null);
+        }
+
         // Check expiration
         if (session.ExpiresAt < DateTime.UtcNow)
         {
@@ -112,7 +152,7 @@ public class SessionService
         }
 
         // User-Agent validation (protects against cookie theft from different browser/device)
-        if (strictUserAgentCheck && !string.Equals(session.UserAgent, currentUserAgent, StringComparison.Ordinal))
+        if (strictUserAgentCheck && !string.Equals(ClipUserAgent(session.UserAgent), ClipUserAgent(currentUserAgent), StringComparison.Ordinal))
         {
             _logger.LogWarning("[SESSION SECURITY] User-Agent mismatch for session {SessionId}. Original: {OriginalUA}, Current: {CurrentUA}",
                 ShortSessionId(sessionId), session.UserAgent.Substring(0, Math.Min(50, session.UserAgent.Length)) + "...",
@@ -185,6 +225,77 @@ public class SessionService
     /// Generate cryptographically secure random session ID
     /// 256 bits = 64 hex characters
     /// </summary>
+    /// <summary>
+    /// The generation that the gate is in now. It is a number in the copy
+    /// of the security settings that the gate reads. The write that changes
+    /// that copy adds one when every session must end, so no session can
+    /// slip through between that write and the removal of the session rows.
+    /// </summary>
+    private async Task<int> CurrentGenerationAsync()
+    {
+        var copy = await CopyAsync();
+        if (string.IsNullOrWhiteSpace(copy))
+        {
+            return 0;
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<SecuritySettings>(copy)?.SessionGeneration ?? 0;
+        }
+        catch (JsonException)
+        {
+            return 0;
+        }
+    }
+
+    /// <summary>
+    /// The text of the gate's copy of the security settings, read again
+    /// from the database at each call.
+    /// </summary>
+    private Task<string?> CopyAsync() =>
+        _db.AppSettings.AsNoTracking().Select(settings => settings.SecuritySettings).FirstOrDefaultAsync();
+
+    /// <summary>
+    /// The longest User-Agent that the session row holds on every database.
+    /// </summary>
+    internal const int MaxUserAgentLength = 500;
+
+    /// <summary>
+    /// PostgreSQL refuses a longer User-Agent for the session row, and
+    /// SQLite keeps it whole. The stored text and the text of the request
+    /// are cut the same way before they are compared. So a browser with a
+    /// very long User-Agent gets a session on both, and a row from before
+    /// this rule stays valid. Two browsers whose texts differ only after
+    /// that length count as the same browser for this check.
+    /// </summary>
+    internal static string ClipUserAgent(string userAgent)
+    {
+        if (userAgent.Length <= MaxUserAgentLength)
+        {
+            return userAgent;
+        }
+
+        // Half of a character pair at the end is no text that a database can hold.
+        var end = char.IsHighSurrogate(userAgent[MaxUserAgentLength - 1]) ? MaxUserAgentLength - 1 : MaxUserAgentLength;
+        return userAgent[..end];
+    }
+
+    /// <summary>
+    /// A session id says which generation it was made for. An id from
+    /// before the generations has no number in front and counts as 0.
+    /// </summary>
+    internal static string WithGeneration(int generation, string sessionId) =>
+        generation > 0 ? string.Create(CultureInfo.InvariantCulture, $"{generation}.{sessionId}") : sessionId;
+
+    internal static int GenerationOf(string sessionId)
+    {
+        var dot = sessionId.IndexOf('.');
+        return dot > 0 && int.TryParse(sessionId.AsSpan(0, dot), NumberStyles.None, CultureInfo.InvariantCulture, out var generation)
+            ? generation
+            : 0;
+    }
+
     private string GenerateSecureSessionId()
     {
         var bytes = new byte[32]; // 256 bits

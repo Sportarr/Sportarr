@@ -320,6 +320,13 @@ public class SimpleAuthService
     }
 
     /// <summary>
+    /// True when single sign-on is the method and the settings do not allow
+    /// the username and password beside it.
+    /// </summary>
+    public async Task<bool> IsPasswordSignInOffAsync() =>
+        SingleSignOn.SsoSettingsSave.IsPasswordOff(await GetSecuritySettingsAsync());
+
+    /// <summary>
     /// Check if credentials have been configured (username and password hash exist)
     /// </summary>
     public async Task<bool> HasCredentialsAsync()

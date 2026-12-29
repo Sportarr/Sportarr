@@ -20,7 +20,7 @@ public class Config
 
     // Security
     public string ApiKey { get; set; } = Guid.NewGuid().ToString("N");
-    public string AuthenticationMethod { get; set; } = "None"; // None, Basic, Forms
+    public string AuthenticationMethod { get; set; } = "None"; // None, Basic, Forms, External, Sso
     public string AuthenticationRequired { get; set; } = "DisabledForLocalAddresses";
     public bool AuthenticationEnabled { get; set; } = false;
 
@@ -64,6 +64,35 @@ public class Config
     public int PasswordIterations { get; set; } = 10000;
     public string CertificateValidation { get; set; } = "Enabled";
     public string SslCertHash { get; set; } = "";
+
+    // Single sign-on. The value of AuthenticationMethod is "sso".
+    public string SsoProviderType { get; set; } = "oidc"; // oidc or oauth2
+    public string SsoProviderName { get; set; } = "";
+    public string SsoIssuer { get; set; } = "";
+    public string SsoAuthorizeUrl { get; set; } = "";
+    public string SsoTokenUrl { get; set; } = "";
+    public string SsoUserInfoUrl { get; set; } = "";
+    public string SsoIdField { get; set; } = "id";
+    public string SsoScopes { get; set; } = "";
+    public string SsoClientId { get; set; } = "";
+    public string SsoClientSecret { get; set; } = "";
+
+    /// <summary>
+    /// The address of this Sportarr as the browser sees it, with the URL
+    /// base. The redirect address comes from it. A request header never
+    /// sets it, because any caller can send one.
+    /// </summary>
+    public string SsoAppUrl { get; set; } = "";
+
+    /// <summary>
+    /// The username and password also sign in while single sign-on is on.
+    /// </summary>
+    public bool SsoAllowPassword { get; set; } = false;
+
+    /// <summary>
+    /// The accounts that may sign in. A test sign-in adds an account.
+    /// </summary>
+    public List<SsoAccount> SsoAccounts { get; set; } = new();
 
     // Host
     public string BindAddress { get; set; } = "*";

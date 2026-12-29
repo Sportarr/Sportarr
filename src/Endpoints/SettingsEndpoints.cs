@@ -7,6 +7,7 @@ using Microsoft.Extensions.Logging;
 using Sportarr.Api.Data;
 using Sportarr.Api.Models;
 using Sportarr.Api.Services;
+using Sportarr.Api.Services.SingleSignOn;
 using Sportarr.Api.Validators;
 using System.Text.Json;
 
@@ -16,7 +17,9 @@ public static class SettingsEndpoints
 {
     // Returned in place of stored secrets on GET so the real value never leaves the server.
     // On PUT, a field still equal to this sentinel means "leave the stored secret unchanged".
-    private const string MaskedSecret = "••••••••";
+    internal const string MaskedSecret = "••••••••";
+
+    private static readonly SemaphoreSlim SettingsSaveLock = new(1, 1);
 
     internal enum ExternalSaveReach
     {
@@ -55,6 +58,33 @@ public static class SettingsEndpoints
         return string.IsNullOrEmpty(Sportarr.Api.Middleware.DynamicAuthenticationMiddleware.ReadProxyUserHeader(context))
             ? ExternalSaveReach.NoSignInHeader
             : ExternalSaveReach.Reaches;
+    }
+
+    /// <summary>
+    /// The single sign-on values for the settings page. The secret is
+    /// masked. Only the accounts of the provider in use are shown, because
+    /// an account of another provider cannot sign in.
+    /// </summary>
+    private static SsoSettingsBlock SsoBlockFor(Config config)
+    {
+        var providerKey = SsoProviderSettings.FromConfig(config).ProviderKey;
+        return new SsoSettingsBlock
+        {
+            ProviderType = config.SsoProviderType,
+            ProviderName = config.SsoProviderName,
+            Issuer = config.SsoIssuer,
+            AuthorizeUrl = config.SsoAuthorizeUrl,
+            TokenUrl = config.SsoTokenUrl,
+            UserInfoUrl = config.SsoUserInfoUrl,
+            IdField = config.SsoIdField,
+            Scopes = config.SsoScopes,
+            ClientId = config.SsoClientId,
+            ClientSecret = string.IsNullOrEmpty(config.SsoClientSecret) ? "" : MaskedSecret,
+            AppUrl = config.SsoAppUrl,
+            AllowPassword = SsoSettingsSave.DefaultAllowPassword(config),
+            Accounts = config.SsoAccounts.Where(account => account.ProviderKey == providerKey).ToList(),
+            PasswordSet = SsoSettingsSave.PasswordInUse(config),
+        };
     }
 
     public static IEndpointRouteBuilder MapSettingsEndpoints(this IEndpointRouteBuilder app)
@@ -175,6 +205,8 @@ app.MapGet("/api/settings", async (ConfigService configService, SportarrDbContex
             CertificateValidation = config.CertificateValidation.ToLower(),
             TrustedProxies = config.TrustedProxies ?? "",
             LegacyProxyTrust = config.ExternalAuthLegacyProxyTrust,
+            Sso = SsoBlockFor(config),
+            SsoAllowPassword = config.SsoAllowPassword,
             // Never echo the stored hash/salt/iterations to the browser.
             // Echoing them back caused a round-trip bug where the frontend
             // would re-submit the old hash on every save, and the PUT
@@ -409,9 +441,13 @@ app.MapPut("/api/settings", async (AppSettings updatedSettings, ConfigService co
         var authMethod = securitySettings.AuthenticationMethod?.ToLower() ?? "none";
         if (authMethod == "forms" || authMethod == "basic")
         {
-            // Check if credentials already exist in config
-            var hasExistingCredentials = !string.IsNullOrWhiteSpace(config.Username) &&
-                                         !string.IsNullOrWhiteSpace(config.PasswordHash);
+            // Check if credentials already exist in config. After single
+            // sign-on, the stored password counts only when it was the
+            // second way in. Any other stored password is from before
+            // single sign-on, and nothing shows that the person still has it.
+            var hasExistingCredentials = SingleSignOnService.IsMethod(config.AuthenticationMethod)
+                ? SsoSettingsSave.PasswordInUse(config)
+                : !string.IsNullOrWhiteSpace(config.Username) && !string.IsNullOrWhiteSpace(config.PasswordHash);
 
             // Check if user is providing new credentials
             var hasNewUsername = !string.IsNullOrWhiteSpace(securitySettings.Username);
@@ -489,6 +525,19 @@ app.MapPut("/api/settings", async (AppSettings updatedSettings, ConfigService co
         }
     }
 
+    // Single sign-on. A change is saved only after a test sign-in with the
+    // same values has passed, so a wrong value cannot lock the person out.
+    // The rules also run for a save with no security block, because its
+    // host block can move the address that single sign-on depends on.
+    var (ssoSave, ssoError) = SsoSettingsSave.Check(config, securitySettings, hostSettings, MaskedSecret,
+        httpContext.RequestServices.GetService<SsoPendingStore>(),
+        httpContext.RequestServices.GetService<SsoRunningAddress>());
+    if (ssoError != null)
+    {
+        logger.LogWarning("[CONFIG] Rejected: {Reason}", ssoError);
+        return Results.BadRequest(new { error = ssoError });
+    }
+
     // Handle password hashing if needed
     // Only call SetCredentialsAsync when BOTH username AND password are provided (user is setting new credentials)
     // If only username is provided (no password), it's just a settings save - credentials are managed via config.xml
@@ -526,6 +575,41 @@ app.MapPut("/api/settings", async (AppSettings updatedSettings, ConfigService co
     {
         logger.LogWarning("[CONFIG] SecuritySettings is NULL after deserialization!");
         logger.LogWarning("[CONFIG] Raw SecuritySettings JSON: {Json}", updatedSettings.SecuritySettings ?? "(null)");
+    }
+
+    // Ends every browser session. Another request can remove one of the
+    // rows at the same moment, so a failed delete reads the rows again.
+    async Task<int> EndAllSessionsAsync()
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                var sessions = await db.AuthSessions.ToListAsync();
+                db.AuthSessions.RemoveRange(sessions);
+                await db.SaveChangesAsync();
+                return sessions.Count;
+            }
+            catch (DbUpdateConcurrencyException) when (attempt < 3)
+            {
+                foreach (var entry in db.ChangeTracker.Entries<AuthSession>().ToList())
+                {
+                    entry.State = EntityState.Detached;
+                }
+            }
+        }
+    }
+
+    if (ssoSave is { EndSessions: true })
+    {
+        // A session of an account that leaves the list, or one from the
+        // password that is turned off, must not stay signed in. The
+        // sessions end here, before the settings are written. The write of
+        // the copy for the gate ends them for good, but a save that fails
+        // between the two writes would leave them signed in until the
+        // next save or start.
+        var ended = await EndAllSessionsAsync();
+        logger.LogInformation("[AUTH] Ended {Count} session(s) because the single sign-on settings change", ended);
     }
 
     // Update config.xml with all settings
@@ -571,6 +655,8 @@ app.MapPut("/api/settings", async (AppSettings updatedSettings, ConfigService co
             {
                 config.ExternalAuthLegacyProxyTrust = false;
             }
+
+            ssoSave?.ApplyTo(config);
 
             // Don't overwrite API key from frontend (it's read-only, managed by regenerate endpoint)
 
@@ -740,6 +826,72 @@ app.MapPut("/api/settings", async (AppSettings updatedSettings, ConfigService co
         }
     });
 
+    // The gate reads the security settings from its copy in the database
+    // (AppSettings.SecuritySettings), not from config.xml. This block
+    // writes that copy. It runs right after the file write. A later step
+    // of the save can fail, and the gate must not go on with the settings
+    // from before. With single sign-on on, every save writes the copy,
+    // because an earlier save that failed here leaves it behind config.xml.
+    var sessionsMustEnd = false;
+    if (securitySettings != null || ssoSave != null)
+    {
+        logger.LogInformation("[CONFIG] Syncing SecuritySettings to database for authentication middleware");
+
+        var appSettings = await db.AppSettings.FirstOrDefaultAsync();
+        if (appSettings == null)
+        {
+            appSettings = new AppSettings { Id = 1 };
+            db.AppSettings.Add(appSettings);
+        }
+
+        // Read the config again. It holds the password hash that SimpleAuthService stored.
+        var freshConfig = await configService.GetConfigAsync();
+
+        // The startup writes the same copy, so both build it in one place.
+        var dbSecuritySettings = SsoGateCopy.FromConfig(freshConfig);
+
+        // The copy that is replaced here is what the gate worked with
+        // until now. The comparison with it says whether a way in goes
+        // away. The new copy then gets the next generation, and this one
+        // write ends every session of the generation before. A save that
+        // failed at this write left config.xml ahead of the copy. The save
+        // that is sent again finds no change in config.xml, but it still
+        // finds the old copy here.
+        sessionsMustEnd = SsoGateCopy.Stamp(appSettings.SecuritySettings, dbSecuritySettings, freshConfig);
+        appSettings.SecuritySettings = System.Text.Json.JsonSerializer.Serialize(dbSecuritySettings);
+        await db.SaveChangesAsync();
+
+        logger.LogInformation("[CONFIG] SecuritySettings synced to database: AuthMethod={Method}, AuthRequired={Required}",
+            dbSecuritySettings.AuthenticationMethod, dbSecuritySettings.AuthenticationRequired);
+    }
+
+    if (ssoSave != null)
+    {
+        // The next sign-in reads the provider's configuration again.
+        httpContext.RequestServices.GetService<SsoDiscoveryCache>()?.Reset();
+    }
+
+    if (sessionsMustEnd)
+    {
+        // The sessions are not valid any more. Only their rows are left.
+        // A failure here changes nothing for the gate, so it does not
+        // fail the save.
+        try
+        {
+            var ended = await EndAllSessionsAsync();
+            logger.LogInformation("[AUTH] Removed {Count} session(s) that the new sign-in settings ended", ended);
+        }
+        catch (Exception ex)
+        {
+            foreach (var entry in db.ChangeTracker.Entries<AuthSession>().ToList())
+            {
+                entry.State = EntityState.Detached;
+            }
+
+            logger.LogWarning("[AUTH] The rows of the ended sessions could not be removed ({Error}). The sessions are not valid any more.", ex.GetType().Name);
+        }
+    }
+
     // Update MediaManagementSettings in database
     if (mediaManagementSettings != null)
     {
@@ -898,45 +1050,6 @@ app.MapPut("/api/settings", async (AppSettings updatedSettings, ConfigService co
             httpContext.RequestServices.GetService<NotificationService>(), logger);
     }
 
-    // CRITICAL: Sync SecuritySettings to database (used by DynamicAuthenticationMiddleware)
-    // The middleware reads from db.AppSettings.SecuritySettings, not config.xml
-    if (securitySettings != null)
-    {
-        logger.LogInformation("[CONFIG] Syncing SecuritySettings to database for authentication middleware");
-
-        var appSettings = await db.AppSettings.FirstOrDefaultAsync();
-        if (appSettings == null)
-        {
-            appSettings = new AppSettings { Id = 1 };
-            db.AppSettings.Add(appSettings);
-        }
-
-        // Get fresh config to ensure we have updated password hash from SimpleAuthService
-        var freshConfig = await configService.GetConfigAsync();
-
-        // Create SecuritySettings JSON for database (using database-format property names)
-        var dbSecuritySettings = new SecuritySettings
-        {
-            AuthenticationMethod = freshConfig.AuthenticationMethod?.ToLower() ?? "none",
-            AuthenticationRequired = freshConfig.AuthenticationRequired?.ToLower() ?? "disabledforlocaladdresses",
-            Username = freshConfig.Username ?? "",
-            Password = "", // Never store plaintext
-            ApiKey = freshConfig.ApiKey ?? "",
-            CertificateValidation = freshConfig.CertificateValidation?.ToLower() ?? "enabled",
-            TrustedProxies = freshConfig.TrustedProxies ?? "",
-            LegacyProxyTrust = freshConfig.ExternalAuthLegacyProxyTrust,
-            PasswordHash = freshConfig.PasswordHash ?? "",
-            PasswordSalt = freshConfig.PasswordSalt ?? "",
-            PasswordIterations = freshConfig.PasswordIterations > 0 ? freshConfig.PasswordIterations : 10000
-        };
-
-        appSettings.SecuritySettings = System.Text.Json.JsonSerializer.Serialize(dbSecuritySettings);
-        await db.SaveChangesAsync();
-
-        logger.LogInformation("[CONFIG] SecuritySettings synced to database: AuthMethod={Method}, AuthRequired={Required}",
-            dbSecuritySettings.AuthenticationMethod, dbSecuritySettings.AuthenticationRequired);
-    }
-
     logger.LogInformation("[CONFIG] Settings saved to config.xml successfully");
 
     // The response is the request body echoed back, and the security block in
@@ -949,9 +1062,16 @@ app.MapPut("/api/settings", async (AppSettings updatedSettings, ConfigService co
         var echoedSecurity = string.IsNullOrWhiteSpace(updatedSettings.SecuritySettings)
             ? null
             : System.Text.Json.JsonSerializer.Deserialize<SecuritySettings>(updatedSettings.SecuritySettings, jsonOptions);
-        if (echoedSecurity != null && !string.IsNullOrEmpty(echoedSecurity.Password))
+        var echoesSsoSecret = echoedSecurity?.Sso != null && !string.IsNullOrEmpty(echoedSecurity.Sso.ClientSecret);
+        if (echoedSecurity != null && (!string.IsNullOrEmpty(echoedSecurity.Password) || echoesSsoSecret))
         {
             echoedSecurity.Password = "";
+            if (echoesSsoSecret)
+            {
+                // The same reason as for the password. The mask goes back.
+                echoedSecurity.Sso!.ClientSecret = MaskedSecret;
+            }
+
             updatedSettings.SecuritySettings = System.Text.Json.JsonSerializer.Serialize(echoedSecurity, jsonOptions);
         }
     }
@@ -967,6 +1087,30 @@ app.MapPut("/api/settings", async (AppSettings updatedSettings, ConfigService co
     {
         logger.LogError(ex, "[CONFIG] Failed to save settings");
         return Results.Problem($"Failed to save settings: {ex.Message}");
+    }
+}).AddEndpointFilter(async (context, next) =>
+{
+    // One save at a time. Two saves at the same moment would each pass
+    // the rules against the same stored values, and the two together
+    // could store what neither may store alone.
+    await SettingsSaveLock.WaitAsync(context.HttpContext.RequestAborted);
+    try
+    {
+        // The gate read the settings row for this request before the save
+        // got its turn, and the database context still holds that row.
+        // Another save can have written the row in the meantime. Read it
+        // again, so no step of this save works with the values from before.
+        var db = context.HttpContext.RequestServices.GetRequiredService<SportarrDbContext>();
+        foreach (var entry in db.ChangeTracker.Entries<AppSettings>().ToList())
+        {
+            await entry.ReloadAsync(context.HttpContext.RequestAborted);
+        }
+
+        return await next(context);
+    }
+    finally
+    {
+        SettingsSaveLock.Release();
     }
 });
 

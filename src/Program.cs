@@ -739,6 +739,9 @@ string configuredUrlBase = "";
     var configService = app.Services.GetRequiredService<Sportarr.Api.Services.ConfigService>();
     var config = configService.GetConfigAsync().GetAwaiter().GetResult();
     configuredUrlBase = config.UrlBase?.Trim() ?? "";
+    // A save of the settings compares its port and URL base with the
+    // values of this run. Single sign-on needs to know when they differ.
+    app.Services.GetRequiredService<Sportarr.Api.Services.SingleSignOn.SsoRunningAddress>().Set(config.Port, config.UrlBase);
     if (!string.IsNullOrEmpty(configuredUrlBase))
     {
         // Ensure proper formatting: starts with /, no trailing /
@@ -1072,6 +1075,7 @@ static string NormalizePathForUrlBase(string path, string configuredUrlBase)
 app.MapGet("/ping", () => Results.Ok("pong"));
 
 app.MapAuthEndpoints();
+app.MapSingleSignOnEndpoints();
 
 // API: System Status
 app.MapGet("/api/system/status", async (Sportarr.Api.Services.ConfigService configService, SportarrDbContext db) =>

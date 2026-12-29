@@ -33,6 +33,15 @@ public static class LogSanitizer
             RegexOptions.IgnoreCase
         ),
 
+        // The one-time code that a single sign-on provider puts in the
+        // address of the browser. The other values of a sign-in are masked
+        // by the pair rule below and by SecretRedactor.Url.
+        new SanitizationPattern(
+            @"([?&])(code)=([^&\s]+)",
+            "$1$2=***REDACTED***",
+            RegexOptions.IgnoreCase
+        ),
+
         // Authorization headers (Authorization: Bearer xxx, Authorization: Basic xxx)
         new SanitizationPattern(
             @"(Authorization:\s*)(Bearer|Basic)\s+([^\s,]+)",
@@ -57,6 +66,14 @@ public static class LogSanitizer
         // JSON/XML tokens ("token": "xxx", <token>xxx</token>)
         new SanitizationPattern(
             @"([""']?)(token|access_token|auth_token|bearer_token)([""']?\s*[:=]\s*[""']?)([^""',<>\s]+)",
+            "$1$2$3***REDACTED***",
+            RegexOptions.IgnoreCase
+        ),
+
+        // The client secret and the code verifier of single sign-on, in JSON
+        // or as the first value of form text ("client_secret": "xxx", client_secret=xxx)
+        new SanitizationPattern(
+            @"([""']?)(client_secret|clientSecret|code_verifier)([""']?\s*[:=]\s*[""']?)([^""',<>&\s]+)",
             "$1$2$3***REDACTED***",
             RegexOptions.IgnoreCase
         ),

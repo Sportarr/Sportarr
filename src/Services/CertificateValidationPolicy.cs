@@ -8,8 +8,14 @@ using Sportarr.Api.Helpers;
 
 namespace Sportarr.Api.Services;
 
-internal sealed class CertificateValidationPolicy(ConfigService configService)
+internal sealed class CertificateValidationPolicy(ConfigService? configService, string? fixedMode = null)
 {
+    /// <summary>
+    /// A policy with a mode of its own. Single sign-on tests a mode before
+    /// it is saved, so it cannot read the mode from the saved settings.
+    /// </summary>
+    internal static CertificateValidationPolicy ForMode(string mode) => new(null, mode);
+
     internal bool Accept(object sender, SslPolicyErrors errors)
     {
         if (errors == SslPolicyErrors.None) return true;
@@ -68,9 +74,14 @@ internal sealed class CertificateValidationPolicy(ConfigService configService)
 
     private string? GetMode()
     {
+        if (fixedMode != null)
+        {
+            return fixedMode;
+        }
+
         try
         {
-            return configService.GetConfigAsync().GetAwaiter().GetResult().CertificateValidation;
+            return configService?.GetConfigAsync().GetAwaiter().GetResult().CertificateValidation;
         }
         catch
         {

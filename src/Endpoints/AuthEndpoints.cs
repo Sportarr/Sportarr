@@ -10,6 +10,30 @@ namespace Sportarr.Api.Endpoints;
 
 public static class AuthEndpoints
 {
+    /// <summary>
+    /// Sets the session cookie of a browser sign-in. The password sign-in
+    /// and single sign-on end in the same cookie.
+    /// </summary>
+    internal static void AppendSessionCookie(HttpContext context, string sessionId, bool rememberMe)
+    {
+        // The cookie is Secure when the request came over HTTPS, also when a
+        // reverse proxy ended the TLS (X-Forwarded-Proto: https). Over plain
+        // HTTP on the own network, the browser would not send a Secure
+        // cookie back, and the sign-in would fail.
+        var isHttps = context.Request.IsHttps ||
+            string.Equals(context.Request.Headers["X-Forwarded-Proto"], "https", StringComparison.OrdinalIgnoreCase);
+
+        var cookieOptions = new CookieOptions
+        {
+            HttpOnly = true,
+            Secure = isHttps,
+            SameSite = SameSiteMode.Strict,
+            Expires = rememberMe ? DateTimeOffset.UtcNow.AddDays(30) : DateTimeOffset.UtcNow.AddDays(7),
+            Path = "/"
+        };
+        context.Response.Cookies.Append("SportarrAuth", sessionId, cookieOptions);
+    }
+
     public static IEndpointRouteBuilder MapAuthEndpoints(this IEndpointRouteBuilder app)
     {
         app.MapPost("/api/login", async (
@@ -20,6 +44,14 @@ public static class AuthEndpoints
             ILogger<Program> logger) =>
         {
             logger.LogInformation("[AUTH LOGIN] Login attempt for user: {Username}", request.Username);
+
+            // With single sign-on, the password signs in only when the
+            // settings allow it. Every other method works as before.
+            if (await authService.IsPasswordSignInOffAsync())
+            {
+                logger.LogWarning("[AUTH LOGIN] Refused: the username and password are turned off for single sign-on");
+                return Results.Json(new { error = "The username and password are turned off. Use single sign-on." }, statusCode: 403);
+            }
 
             var isValid = await authService.ValidateCredentialsAsync(request.Username, request.Password);
 
@@ -45,22 +77,17 @@ public static class AuthEndpoints
                     return Results.Unauthorized();
                 }
 
-                // Mark the cookie Secure whenever the original request was HTTPS, including
-                // TLS terminated at a reverse proxy (X-Forwarded-Proto: https). We don't force
-                // Secure unconditionally because the app can be served over plain HTTP on the
-                // LAN, where a Secure cookie would never be sent back and login would break.
-                var isHttps = context.Request.IsHttps ||
-                    string.Equals(context.Request.Headers["X-Forwarded-Proto"], "https", StringComparison.OrdinalIgnoreCase);
-
-                var cookieOptions = new CookieOptions
+                // The same for single sign-on. A save that turns the
+                // password off ends every session, but not one that is
+                // written just after it.
+                if (await authService.IsPasswordSignInOffAsync())
                 {
-                    HttpOnly = true,
-                    Secure = isHttps,
-                    SameSite = SameSiteMode.Strict,
-                    Expires = request.RememberMe ? DateTimeOffset.UtcNow.AddDays(30) : DateTimeOffset.UtcNow.AddDays(7),
-                    Path = "/"
-                };
-                context.Response.Cookies.Append("SportarrAuth", sessionId, cookieOptions);
+                    await sessionService.DeleteSessionAsync(sessionId);
+                    logger.LogWarning("[AUTH LOGIN] The username and password were turned off while {Username} was signing in. Session ended.", request.Username);
+                    return Results.Json(new { error = "The username and password are turned off. Use single sign-on." }, statusCode: 403);
+                }
+
+                AppendSessionCookie(context, sessionId, request.RememberMe);
 
                 logger.LogInformation("[AUTH LOGIN] Session created from IP: {IP}", ipAddress);
 
@@ -96,6 +123,7 @@ public static class AuthEndpoints
         app.MapGet("/api/auth/check", async (
             SimpleAuthService authService,
             SessionService sessionService,
+            ConfigService configService,
             HttpContext context,
             ILogger<Program> logger) =>
         {
@@ -119,11 +147,20 @@ public static class AuthEndpoints
                     return Results.Ok(new { authenticated = true, authMethod = "external" });
                 }
 
+                // The login page needs the name for its button and must know
+                // whether to show the password form. Nothing else about the
+                // provider is told to a caller that is not signed in.
+                var isSso = Services.SingleSignOn.SingleSignOnService.IsMethod(authMethod);
+                var ssoProviderName = isSso ? (await configService.GetConfigAsync()).SsoProviderName : null;
+                var ssoPasswordAllowed = isSso && !await authService.IsPasswordSignInOffAsync();
+
                 var sessionId = context.Request.Cookies["SportarrAuth"];
                 if (string.IsNullOrEmpty(sessionId))
                 {
                     logger.LogInformation("[AUTH CHECK] No session cookie found");
-                    return Results.Ok(new { authenticated = false });
+                    return isSso
+                        ? Results.Ok(new { authenticated = false, authMethod = "sso", ssoProviderName, ssoPasswordAllowed })
+                        : Results.Ok(new { authenticated = false });
                 }
 
                 var ipAddress = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
@@ -140,13 +177,17 @@ public static class AuthEndpoints
                 if (isValid)
                 {
                     logger.LogInformation("[AUTH CHECK] Valid session for user {Username} from IP {IP}", username, ipAddress);
-                    return Results.Ok(new { authenticated = true, username });
+                    return isSso
+                        ? Results.Ok(new { authenticated = true, username, authMethod = "sso", ssoProviderName, ssoPasswordAllowed })
+                        : Results.Ok(new { authenticated = true, username });
                 }
                 else
                 {
                     logger.LogWarning("[AUTH CHECK] Invalid session - IP or User-Agent mismatch");
                     context.Response.Cookies.Delete("SportarrAuth");
-                    return Results.Ok(new { authenticated = false });
+                    return isSso
+                        ? Results.Ok(new { authenticated = false, authMethod = "sso", ssoProviderName, ssoPasswordAllowed })
+                        : Results.Ok(new { authenticated = false });
                 }
             }
             catch (Exception ex)
@@ -158,7 +199,10 @@ public static class AuthEndpoints
                 // install needs no login, on nothing more than a failed read of
                 // the settings row. The login screen is the safe answer when we
                 // cannot tell what the settings say.
-                return Results.Ok(new { authenticated = false });
+                // The answer also says that the method is not known. The login
+                // page then offers a new try. Without that, it showed the
+                // password form also to an install with single sign-on only.
+                return Results.Ok(new { authenticated = false, unavailable = true });
             }
         });
 

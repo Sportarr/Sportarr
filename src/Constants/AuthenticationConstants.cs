@@ -14,6 +14,12 @@ public static class AuthenticationConstants
     public const string SessionCookieName = "SportarrAuth";
 
     /// <summary>
+    /// Cookie that ties a single sign-on to the browser that started it.
+    /// It lives for the ten minutes of one sign-in.
+    /// </summary>
+    public const string SsoBindingCookieName = "SportarrSso";
+
+    /// <summary>
     /// Query string parameter accepted as fallback to the API key header
     /// (v3-compatible: ?apikey=...).
     /// </summary>
