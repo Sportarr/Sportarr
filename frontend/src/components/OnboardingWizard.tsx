@@ -127,6 +127,10 @@ export default function OnboardingWizard({ onClose, onComplete, isFirstRunGuide 
   const [authUser, setAuthUser] = useState('');
   const [authPass, setAuthPass] = useState('');
   const needsCredentials = authMethod === 'forms' || authMethod === 'basic';
+  // The stored method is one that this guide does not offer, such as single
+  // sign-on. The guide then leaves sign-in alone. Without this, a reopened
+  // guide shows "No login", and its save turns sign-in off.
+  const [signInSetElsewhere, setSignInSetElsewhere] = useState(false);
 
   // Playback step: which media server the user is setting up.
   const [playbackApp, setPlaybackApp] = useState<'plex' | 'jellyfin' | 'emby'>('plex');
@@ -227,6 +231,8 @@ export default function OnboardingWizard({ onClose, onComplete, isFirstRunGuide 
             setAuthUser(security.username);
             setHasExistingCreds(true);
           }
+        } else if (typeof method === 'string' && method !== '' && method !== 'none') {
+          setSignInSetElsewhere(true);
         }
         const media = JSON.parse(settings.mediaManagementSettings || '{}');
         if (media.standardFileFormat) setCurrentNamingFormat(media.standardFileFormat);
@@ -360,6 +366,10 @@ export default function OnboardingWizard({ onClose, onComplete, isFirstRunGuide 
   // NOT bounce the user to /login mid-setup - they stay signed in here, and use
   // the credentials next time they open Sportarr.
   const saveSecurity = async (): Promise<boolean> => {
+    if (signInSetElsewhere) {
+      return true;
+    }
+
     // On a reopened guide, an untouched password field means "keep the
     // existing credentials" - only a typed password writes new ones.
     const writingCredentials = needsCredentials && (authPass.trim().length > 0 || !hasExistingCreds);
@@ -371,6 +381,14 @@ export default function OnboardingWizard({ onClose, onComplete, isFirstRunGuide 
     try {
       const { data: settings } = await apiClient.get<any>('/settings');
       const security = JSON.parse(settings.securitySettings || '{}');
+      // The first read of the guide can fail, and the guide then does not
+      // know the stored method. This read counts. A method that the guide
+      // does not offer stays as it is.
+      const storedMethod = security.authenticationMethod;
+      if (typeof storedMethod === 'string' && storedMethod !== '' && !['none', 'forms', 'basic', 'external'].includes(storedMethod)) {
+        setSignInSetElsewhere(true);
+        return true;
+      }
       security.authenticationMethod = authMethod;
       if (writingCredentials) {
         security.username = authUser.trim();
@@ -995,6 +1013,12 @@ export default function OnboardingWizard({ onClose, onComplete, isFirstRunGuide 
             <div>
               <LockClosedIcon className="mb-2 h-7 w-7 text-gray-300" />
               <h2 className="mb-1 text-2xl font-bold text-white">Secure your instance</h2>
+              {signInSetElsewhere ? (
+                <p className="rounded-lg border border-gray-800 bg-gray-900/40 p-3 text-sm text-gray-300">
+                  Sign-in for this Sportarr is set in Settings &gt; General. This guide leaves it as it is.
+                </p>
+              ) : (
+              <>
               <p className="mb-4 text-sm text-gray-400">
                 Optionally require a login to open Sportarr. Leave it off on a trusted local network,
                 or set a username and password. You can change this any time in Settings.
@@ -1048,6 +1072,8 @@ export default function OnboardingWizard({ onClose, onComplete, isFirstRunGuide 
                   Sportarr won't ask for credentials itself - make sure your reverse proxy is already
                   enforcing a login in front of it, or the UI is open to anyone who can reach it.
                 </p>
+              )}
+              </>
               )}
             </div>
           )}
@@ -1779,7 +1805,11 @@ export default function OnboardingWizard({ onClose, onComplete, isFirstRunGuide 
                 className="flex items-center gap-2 rounded-lg bg-red-600 px-5 py-2 text-sm font-semibold text-white transition-colors hover:bg-red-700 disabled:opacity-50"
               >
                 {busy && <ArrowPathIcon className="h-4 w-4 animate-spin" />}
-                {busy ? (progress ?? 'Working...') : stepKey === 'playback' ? 'Next' : 'Save & Next'}
+                {busy
+                  ? (progress ?? 'Working...')
+                  : stepKey === 'playback' || (stepKey === 'security' && signInSetElsewhere)
+                  ? 'Next'
+                  : 'Save & Next'}
               </button>
             </div>
           </div>

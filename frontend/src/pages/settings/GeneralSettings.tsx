@@ -5,6 +5,8 @@ import { toast } from 'sonner';
 import { apiGet, apiPost, apiPut, apiDelete } from '../../utils/api';
 import { runSettingsSave } from '../../hooks/useSettings';
 import SettingsHeader from '../../components/SettingsHeader';
+import SingleSignOnSettings from '../../components/SingleSignOnSettings';
+import { EMPTY_SSO_SETTINGS, withoutHiddenCredentials, withoutTest, type SsoSettings } from '../../utils/singleSignOn';
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
 import {
   DOCKER_UPDATE_TEXT,
@@ -40,6 +42,8 @@ interface SecuritySettings {
   apiKey: string;
   certificateValidation: string;
   trustedProxies?: string;
+  // An older server sends no block.
+  sso?: SsoSettings;
 }
 
 // No control on this page. See the note on the SSL values.
@@ -346,9 +350,13 @@ export default function GeneralSettings() {
     // Validate credentials when enabling Forms or Basic authentication
     if (securitySettings.authenticationMethod === 'forms' || securitySettings.authenticationMethod === 'basic') {
       // Check if this is a new auth setup (no existing credentials) or user is changing password
+      // After single sign-on, the stored password counts only when it was
+      // the second way in. The server refuses the save in the same case.
       const needsCredentials = !initialValues.current?.security?.username ||
                                initialValues.current?.security?.authenticationMethod === 'none' ||
-                               initialValues.current?.security?.authenticationMethod === 'external';
+                               initialValues.current?.security?.authenticationMethod === 'external' ||
+                               (initialValues.current?.security?.authenticationMethod === 'sso' &&
+                                 !initialValues.current?.security?.sso?.passwordSet);
 
       if (needsCredentials) {
         // First time enabling auth - require both username and password
@@ -396,7 +404,9 @@ export default function GeneralSettings() {
         const updatedSettings = {
           ...currentSettings,
           hostSettings: JSON.stringify(hostSettings),
-          securitySettings: JSON.stringify(securitySettings),
+          securitySettings: JSON.stringify(
+            withoutHiddenCredentials(securitySettings, initialValues.current?.security?.username ?? ''),
+          ),
           proxySettings: JSON.stringify(proxySettings),
           loggingSettings: JSON.stringify(loggingSettings),
           analyticsSettings: JSON.stringify(analyticsSettings),
@@ -435,6 +445,12 @@ export default function GeneralSettings() {
       };
       setHasUnsavedChanges(false);
       loadUpdateStatus();
+
+      // The server masks the client secret and names the accounts. Read the
+      // saved values, so the page does not keep the secret that was typed.
+      if (securitySettings.authenticationMethod === 'sso') {
+        await loadSettings();
+      }
 
       toast.success('Settings Saved', {
         description: 'Your settings have been saved successfully.',
@@ -709,6 +725,12 @@ export default function GeneralSettings() {
                 <strong>Authentication disabled.</strong> Anyone can access Sportarr without credentials. Only use this on trusted networks.
               </p>
             </div>
+          ) : securitySettings.authenticationMethod === 'sso' ? (
+            <div className="p-4 bg-blue-900/20 border border-blue-900/30 rounded-lg">
+              <p className="text-blue-300 text-sm">
+                <strong>Single sign-on.</strong> People sign in at your identity provider. Only the accounts on the list below get in.
+              </p>
+            </div>
           ) : (
             <div className="p-4 bg-blue-900/20 border border-blue-900/30 rounded-lg">
               <p className="text-blue-300 text-sm">
@@ -800,6 +822,7 @@ export default function GeneralSettings() {
               <option value="forms">Forms (Login Page)</option>
               <option value="basic">Basic (Browser Popup)</option>
               <option value="external">External (Authelia/Authentik/oauth-proxy)</option>
+              <option value="sso">Single sign-on</option>
               <option value="none">None (Disabled)</option>
             </select>
             <p className="text-xs text-gray-500 mt-1">
@@ -807,9 +830,27 @@ export default function GeneralSettings() {
                 ? 'Trusts reverse proxy for authentication. Use with Authelia, Authentik, oauth-proxy, etc.'
                 : securitySettings.authenticationMethod === 'none'
                 ? 'Warning: No authentication required. Only use on trusted networks.'
+                : securitySettings.authenticationMethod === 'sso'
+                ? 'Sportarr sends the browser to your identity provider for the sign-in. It works with OpenID Connect and OAuth2.'
                 : 'Username and password are required for Forms and Basic authentication.'}
             </p>
           </div>
+
+          {securitySettings.authenticationMethod === 'sso' && (
+            <SingleSignOnSettings
+              // A test sign-in runs with the Certificate Validation value of
+              // its time. A new value gives the section a new start, so a
+              // test that still runs cannot count for it.
+              key={securitySettings.certificateValidation}
+              value={securitySettings.sso ?? EMPTY_SSO_SETTINGS}
+              onChange={sso => setSecuritySettings(prev => ({ ...prev, sso }))}
+              certificateValidation={securitySettings.certificateValidation}
+              username={securitySettings.username}
+              password={securitySettings.password}
+              onUsernameChange={username => setSecuritySettings(prev => ({ ...prev, username }))}
+              onPasswordChange={password => setSecuritySettings(prev => ({ ...prev, password }))}
+            />
+          )}
 
           {securitySettings.authenticationMethod === 'external' && (
             <div>
@@ -866,7 +907,15 @@ export default function GeneralSettings() {
               <label className="block text-white font-medium mb-2">Certificate Validation</label>
               <select
                 value={securitySettings.certificateValidation?.toLowerCase()}
-                onChange={(e) => setSecuritySettings(prev => ({ ...prev, certificateValidation: e.target.value }))}
+                onChange={(e) =>
+                  setSecuritySettings(prev => ({
+                    ...prev,
+                    certificateValidation: e.target.value,
+                    // The server refuses a save whose test ran with another
+                    // value, so a passed test does not count any more.
+                    sso: prev.sso ? withoutTest(prev.sso) : prev.sso,
+                  }))
+                }
                 className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-red-600"
               >
                 <option value="enabled">Enabled</option>

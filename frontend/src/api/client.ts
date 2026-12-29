@@ -27,6 +27,12 @@ const apiClient = axios.create({
 
 const API_KEY_PRIME_ERROR_MESSAGE = 'Failed to fetch API key from initialize endpoint after authentication.';
 
+// How long one read of the key waits for the server. Every request of
+// this client waits for the read that is on its way. Without an end, one
+// read that gets no answer would hold all of them for good. After the
+// end, the next request starts a new read.
+const API_KEY_READ_LIMIT_MS = 10000;
+
 let apiKeyPrimePromise: Promise<string> | null = null;
 
 // Bumped on logout. A prime already in flight when the user logs out would
@@ -41,11 +47,22 @@ let apiKeyPrimingSuspended = false;
 async function fetchApiKeyFromInitialize(): Promise<string> {
   const generation = apiKeyGeneration;
   const initializeUrl = createRequestUrl('/initialize.json');
+  const controller = new AbortController();
+  const limit = setTimeout(() => controller.abort(), API_KEY_READ_LIMIT_MS);
+  try {
+    return await readApiKey(initializeUrl, generation, controller.signal);
+  } finally {
+    clearTimeout(limit);
+  }
+}
+
+async function readApiKey(initializeUrl: string, generation: number, signal: AbortSignal): Promise<string> {
   const response = await fetch(initializeUrl, {
     credentials: 'include',
     headers: {
       Accept: 'application/json',
     },
+    signal,
   });
 
   const contentType = response.headers.get('content-type') || '';
