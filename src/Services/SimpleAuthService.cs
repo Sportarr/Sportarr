@@ -115,8 +115,13 @@ public class SimpleAuthService
     /// Best effort on purpose: the sign-in has already succeeded, so a write
     /// that fails must not turn it into a failure. The next sign-in tries
     /// again.
+    ///
+    /// The hash takes time, and another request can save the settings in
+    /// that time. So this method reads the row again and changes only the
+    /// three password values in it. The block that the sign-in read at its
+    /// start is never written back, because it could undo that save.
     /// </summary>
-    private async Task UpgradeStoredHashAsync(SecuritySettings settings, string password)
+    private async Task UpgradeStoredHashAsync(SecuritySettings validated, string password)
     {
         try
         {
@@ -126,21 +131,41 @@ public class SimpleAuthService
                 rng.GetBytes(salt);
             }
 
-            settings.PasswordSalt = Convert.ToBase64String(salt);
-            settings.PasswordHash = HashPassword(password, salt, DEFAULT_ITERATIONS);
-            settings.PasswordIterations = DEFAULT_ITERATIONS;
-            settings.Password = "";
+            var newSalt = Convert.ToBase64String(salt);
+            var newHash = HashPassword(password, salt, DEFAULT_ITERATIONS);
 
-            var appSettings = await _db.AppSettings.FirstOrDefaultAsync();
-            if (appSettings == null) return;
+            var row = await _db.AppSettings.AsNoTracking().FirstOrDefaultAsync();
+            if (row == null || string.IsNullOrWhiteSpace(row.SecuritySettings)) return;
 
-            appSettings.SecuritySettings = JsonSerializer.Serialize(settings);
-            await _db.SaveChangesAsync();
+            var current = JsonSerializer.Deserialize<SecuritySettings>(row.SecuritySettings);
+            if (current == null || current.PasswordHash != validated.PasswordHash)
+            {
+                // The password changed while this sign-in ran. The new one stays.
+                return;
+            }
+
+            current.PasswordSalt = newSalt;
+            current.PasswordHash = newHash;
+            current.PasswordIterations = DEFAULT_ITERATIONS;
+            current.Password = "";
+            var upgraded = JsonSerializer.Serialize(current);
+
+            // The write happens only when the row still holds the text that
+            // was read. A save in between wins, and the next sign-in upgrades.
+            var rowId = row.Id;
+            var readText = row.SecuritySettings;
+            var written = await _db.AppSettings
+                .Where(settings => settings.Id == rowId && settings.SecuritySettings == readText)
+                .ExecuteUpdateAsync(update => update.SetProperty(settings => settings.SecuritySettings, upgraded));
+            if (written == 0) return;
 
             await _configService.UpdateConfigAsync(config =>
             {
-                config.PasswordHash = settings.PasswordHash;
-                config.PasswordSalt = settings.PasswordSalt;
+                // The file can hold a newer password by now. It stays.
+                if (config.PasswordHash != validated.PasswordHash) return;
+
+                config.PasswordHash = newHash;
+                config.PasswordSalt = newSalt;
                 config.PasswordIterations = DEFAULT_ITERATIONS;
             });
 
@@ -307,7 +332,10 @@ public class SimpleAuthService
 
     private async Task<SecuritySettings?> GetSecuritySettingsAsync()
     {
-        var appSettings = await _db.AppSettings.FirstOrDefaultAsync();
+        // Not tracked, so each call reads the row again. A tracked row
+        // keeps the values of its first read, and the second look of the
+        // login would miss a save that another request made in between.
+        var appSettings = await _db.AppSettings.AsNoTracking().FirstOrDefaultAsync();
         if (appSettings == null || string.IsNullOrWhiteSpace(appSettings.SecuritySettings))
         {
             return null;
