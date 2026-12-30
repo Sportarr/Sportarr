@@ -1652,6 +1652,7 @@ public class RssSyncService : BackgroundService
                     Quality = release.Quality ?? "",
                     Size = release.Size,
                     DownloadId = downloadId,
+                    DownloadClientName = downloadClient.Name,
                 },
                 evt.League?.Tags);
         }

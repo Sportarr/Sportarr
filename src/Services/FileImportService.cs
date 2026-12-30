@@ -1320,6 +1320,7 @@ public class FileImportService : IFileImportService
                         // that produced it - the two previously shared no id.
                         Indexer = download.Indexer,
                         DownloadId = download.DownloadId,
+                        DownloadClientName = download.DownloadClient?.Name,
                         IsUpgrade = isUpgradeImport,
                         DeletedFiles = isUpgradeImport && upgradedFile != null
                             ? new List<NotificationFileData> { new() { Path = upgradedFile.FilePath, Quality = upgradedFile.Quality, Size = upgradedFile.Size } }

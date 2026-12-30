@@ -754,6 +754,7 @@ app.MapPost("/api/grab-history/{id:int}/regrab", async (
                     Quality = grabHistory.Quality ?? "",
                     Size = grabHistory.Size,
                     DownloadId = downloadId,
+                    DownloadClientName = downloadClient.Name,
                 },
                 grabHistory.Event?.League?.Tags);
         }

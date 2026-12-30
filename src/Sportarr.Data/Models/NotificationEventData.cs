@@ -82,7 +82,7 @@ public class NotificationEventData
     public string? PreviousVersion { get; set; }
     public string? NewVersion { get; set; }
 
-    // Manual interaction required
+    // Grab, Download/Upgrade, and Manual interaction required
     public string? DownloadTitle { get; set; }
     public string? DownloadClientName { get; set; }
     public int? Confidence { get; set; }
@@ -210,6 +210,9 @@ public class WebhookPayload
     public string? PreviousVersion { get; set; }
     public string? NewVersion { get; set; }
     public string? DownloadTitle { get; set; }
+    /// <summary>Name of the download client handling this release/download (v3 webhook field name).</summary>
+    public string? DownloadClient { get; set; }
+    /// <summary>Legacy alias for <see cref="DownloadClient"/>, kept for existing consumers.</summary>
     public string? DownloadClientName { get; set; }
     public int? Confidence { get; set; }
     public int? PendingCount { get; set; }

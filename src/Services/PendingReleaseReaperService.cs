@@ -577,6 +577,7 @@ public class PendingReleaseReaperService : BackgroundService
                     Quality = pending.Quality ?? "",
                     Size = pending.Size,
                     DownloadId = downloadId,
+                    DownloadClientName = downloadClient.Name,
                 },
                 evt.League?.Tags);
         }
