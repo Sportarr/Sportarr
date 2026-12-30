@@ -53,7 +53,7 @@ The web page works with the API key, so everybody who was signed in has seen it.
 
 **Also allow the username and password** makes a username and a password a second way in. The login page then shows the form under the button.
 
-Enter the username and the password when you turn this on, also when a password is stored from before. Sportarr does not carry that password over, because it cannot tell that the login page takes it or that you still have it. When a password is stored and single sign-on is not on yet, the box starts on, so the page asks for both. The username can have 100 characters at most, and a new password 6 to 256.
+Enter the username and the password when you turn this on, also when a password is stored from before. Sportarr does not carry that password over, because it cannot tell that the login page takes it or that you still have it. There is one exception. After a change from [LDAP](ldap.md) that had its own second way in on, the password stays in use. When a password is stored and the method is not single sign-on or LDAP yet, the box starts on, so the page asks for both. The username can have 100 characters at most, and a new password 6 to 256.
 
 A save that sets a username or a password signs everybody out, as a change of the password always does. After that, a save keeps the stored password when you leave the password field empty.
 

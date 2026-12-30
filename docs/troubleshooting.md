@@ -138,6 +138,14 @@ If single sign-on does not work and no password works, stop Sportarr, set `Authe
 **The test sign-in fails?**
 The settings page shows the reason under **Sign in to test**. When the provider reports another issuer, enter the issuer exactly as the message gives it. When the provider does not answer or the secure connection fails, **System > Logs** has the cause on a line with `[SSO]`.
 
+## LDAP
+
+**Locked out with LDAP?**
+If LDAP does not work and no password works, stop Sportarr, set `AuthenticationMethod` to `None` in `config.xml` and start it again. The [LDAP](features/ldap.md#locked-out) page has the steps.
+
+**The test sign-in fails?**
+The settings page shows the reason under **Test sign-in**. The reason names what to correct, for example an address that does not answer, a certificate the server does not pass, or a search account the directory refuses. Correct the value and choose **Test sign-in** again. When the directory server does not answer, check that it runs and that Sportarr can reach its address. **System > Logs** has the cause on a line with `[LDAP]`.
+
 ## Startup
 
 **Sportarr stops at startup and says config.xml could not be loaded?**
