@@ -2208,11 +2208,11 @@ public class ReleaseMatchScorer
 
     /// <summary>
     /// Whether one of the team's user aliases stands in the title as whole words.
-    /// A short Latin alias (under four characters) is left to the team code check,
+    /// The team code check handles a short Latin alias (under four characters),
     /// because it can be an ordinary word. Other scripts often name a team in two
-    /// or three characters, so those count from two. A longer name of the other
-    /// team that contains the alias is set aside first, so that one name in the
-    /// title cannot stand for both teams.
+    /// or three characters, so those count from two. The check first removes any
+    /// longer name of the other team that contains the alias, so that one name in
+    /// the title cannot stand for both teams.
     /// </summary>
     private bool NamesTeamByUserAlias(string normalizedRelease, Team? team, Team? other, string? otherName)
     {
