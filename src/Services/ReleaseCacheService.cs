@@ -83,28 +83,22 @@ public class ReleaseCacheService
                     existing.ExpiresAt = DateTime.UtcNow.Add(DefaultCacheTtl);
                     existing.SportPrefix = BasketballLeagueIdentity.Detect(existing.Title) ?? existing.SportPrefix;
 
-                    ParsedRelease? reparsed = null;
-                    if (existing.SportPrefix == null || existing.Month == null)
-                    {
-                        reparsed = ParseReleaseTitle(existing.Title);
-                        existing.SportPrefix ??= reparsed.SportPrefix;
-                    }
+                    // An indexer that keeps serving the same release refreshes
+                    // the TTL forever, so a row never expires into a reparse.
+                    // A field an older pattern mis-read would persist for good.
+                    // Re-parse on every touch and refresh the parsed fields.
+                    var reparsed = ParseReleaseTitle(existing.Title);
+                    existing.SportPrefix ??= reparsed.SportPrefix;
+                    existing.RoundNumber = reparsed.RoundNumber;
 
                     // Rows cached before the parser learned space-separated
-                    // dates carry no month and day, and an indexer that keeps
-                    // serving the same release refreshes the TTL forever, so
-                    // such a row never expired into a reparse. Re-read the
-                    // date so an old row cannot keep dodging the wrong-date
-                    // veto.
-                    if (existing.Month == null)
+                    // dates carry no month and day. Re-read the date so an old
+                    // row cannot keep dodging the wrong-date veto.
+                    if (existing.Month == null && reparsed.Month.HasValue)
                     {
-                        reparsed ??= ParseReleaseTitle(existing.Title);
-                        if (reparsed.Month.HasValue)
-                        {
-                            existing.Year = reparsed.Year;
-                            existing.Month = reparsed.Month;
-                            existing.Day = reparsed.Day;
-                        }
+                        existing.Year = reparsed.Year;
+                        existing.Month = reparsed.Month;
+                        existing.Day = reparsed.Day;
                     }
 
                     updatedCount++;
