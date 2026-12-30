@@ -83,7 +83,7 @@ public class IptvEpgRefreshService : BackgroundService
         _logger.LogInformation("[IPTV/EPG Refresh] Service stopped");
     }
 
-    private async Task RunRefreshPassAsync(CancellationToken cancellationToken)
+    internal async Task RunRefreshPassAsync(CancellationToken cancellationToken)
     {
         using var scope = _serviceProvider.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<SportarrDbContext>();
@@ -166,6 +166,20 @@ public class IptvEpgRefreshService : BackgroundService
                         _logger.LogWarning(ex, "[IPTV/EPG Refresh] Failed to refresh EPG source '{Name}'", source.Name);
                     }
                 }
+            }
+
+            try
+            {
+                var cleanupService = scope.ServiceProvider.GetRequiredService<EpgService>();
+                await cleanupService.CleanupOldProgramsAsync(1, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "[IPTV/EPG Refresh] Failed to clean up old EPG programs");
             }
         }
     }

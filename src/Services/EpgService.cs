@@ -1035,20 +1035,39 @@ public class EpgService
             .ToListAsync();
     }
 
+    // A single large delete held the SQLite write lock for 90 minutes and
+    // blocked every other write.
+    private const int CleanupBatchSize = 1000;
+
     /// <summary>
     /// Clean up old EPG programs
     /// </summary>
-    public async Task<int> CleanupOldProgramsAsync(int daysToKeep = 1)
+    public async Task<int> CleanupOldProgramsAsync(int daysToKeep = 1, CancellationToken cancellationToken = default)
     {
         var cutoff = DateTime.UtcNow.AddDays(-daysToKeep);
 
-        var deleted = await _db.EpgPrograms
-            .Where(p => p.EndTime < cutoff)
-            .ExecuteDeleteAsync();
+        var total = 0;
+        while (true)
+        {
+            var ids = await _db.EpgPrograms
+                .Where(p => p.EndTime < cutoff)
+                .OrderBy(p => p.Id)
+                .Select(p => p.Id)
+                .Take(CleanupBatchSize)
+                .ToListAsync(cancellationToken);
 
-        _logger.LogInformation("[EPG] Cleaned up {Count} old EPG programs", deleted);
+            if (ids.Count == 0) break;
 
-        return deleted;
+            total += await _db.EpgPrograms
+                .Where(p => ids.Contains(p.Id))
+                .ExecuteDeleteAsync(cancellationToken);
+
+            if (ids.Count < CleanupBatchSize) break;
+        }
+
+        _logger.LogInformation("[EPG] Cleaned up {Count} old EPG programs", total);
+
+        return total;
     }
 }
 

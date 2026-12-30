@@ -4,12 +4,14 @@ using Sportarr.Api.Services;
 using FluentAssertions;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Http;
 using Microsoft.Extensions.Configuration;
 using Moq;
 using Sportarr.Api.Services.Interfaces;
+using System.Data.Common;
 using System.Net;
 using System.Text;
 
@@ -148,11 +150,60 @@ public class EpgServiceTests : IDisposable
         }
     }
 
-    private SportarrDbContext CreateDb()
+    // Counts the DELETE statements a test runs, so a batched cleanup can be
+    // shown to delete in several small statements instead of one large one.
+    private sealed class DeleteCountingInterceptor : DbCommandInterceptor
     {
-        var db = new SportarrDbContext(new DbContextOptionsBuilder<SportarrDbContext>()
-            .UseSqlite(_connection)
-            .Options);
+        public int DeleteCount;
+
+        private void Count(DbCommand command)
+        {
+            if (command.CommandText.TrimStart().StartsWith("DELETE", StringComparison.OrdinalIgnoreCase))
+            {
+                Interlocked.Increment(ref DeleteCount);
+            }
+        }
+
+        public override InterceptionResult<int> NonQueryExecuting(
+            DbCommand command, CommandEventData eventData, InterceptionResult<int> result)
+        {
+            Count(command);
+            return result;
+        }
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            Count(command);
+            return ValueTask.FromResult(result);
+        }
+
+        public override InterceptionResult<DbDataReader> ReaderExecuting(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result)
+        {
+            Count(command);
+            return result;
+        }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            Count(command);
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    private SportarrDbContext CreateDb(DbCommandInterceptor? interceptor = null)
+    {
+        var optionsBuilder = new DbContextOptionsBuilder<SportarrDbContext>()
+            .UseSqlite(_connection);
+        if (interceptor != null)
+        {
+            optionsBuilder.AddInterceptors(interceptor);
+        }
+        var db = new SportarrDbContext(optionsBuilder.Options);
         db.Database.EnsureCreated();
         return db;
     }
@@ -899,5 +950,52 @@ public class EpgServiceTests : IDisposable
         (await db.EpgPrograms.Select(p => p.ChannelId).Distinct().ToListAsync())
             .Should().BeEquivalentTo(new[] { "espn.us", "cnn.us", "bbc1.uk", "fox.us" },
                 "every mapped id ends up with its programme");
+    }
+
+    // Issue #527: one large delete of the aged-out programmes held the
+    // SQLite write lock for 90 minutes. The cleanup now deletes in small
+    // batches, so 2,500 old programmes take three DELETE statements.
+    [Fact]
+    public async Task CleanupOldProgramsAsync_DeletesOldProgrammesInBatches()
+    {
+        var interceptor = new DeleteCountingInterceptor();
+        await using var db = CreateDb(interceptor);
+
+        var source = new EpgSource { Name = "Guide", Url = "http://example.com/epg.xml" };
+        db.EpgSources.Add(source);
+        await db.SaveChangesAsync();
+
+        var now = DateTime.UtcNow;
+        var oldProgrammes = Enumerable.Range(0, 2500).Select(i => new EpgProgram
+        {
+            EpgSourceId = source.Id,
+            ChannelId = "espn.us",
+            Title = "Old " + i,
+            StartTime = now.AddDays(-5).AddHours(-1),
+            EndTime = now.AddDays(-5)
+        });
+        var recentProgrammes = Enumerable.Range(0, 500).Select(i => new EpgProgram
+        {
+            EpgSourceId = source.Id,
+            ChannelId = "espn.us",
+            Title = "Recent " + i,
+            StartTime = now.AddHours(-3),
+            EndTime = now.AddHours(-2)
+        });
+        db.EpgPrograms.AddRange(oldProgrammes.Concat(recentProgrammes));
+        await db.SaveChangesAsync();
+
+        var service = CreateService(db);
+        var deleted = await service.CleanupOldProgramsAsync(1);
+
+        deleted.Should().Be(2500);
+        interceptor.DeleteCount.Should().Be(3,
+            "2,500 old programmes at 1,000 per batch take three DELETE statements");
+
+        await using var verifyDb = CreateDb();
+        (await verifyDb.EpgPrograms.CountAsync(p => p.EndTime < now.AddDays(-1))).Should().Be(0,
+            "every programme that ended more than a day ago is gone");
+        (await verifyDb.EpgPrograms.CountAsync(p => p.EndTime >= now.AddHours(-3))).Should().Be(500,
+            "the recent programmes are left alone");
     }
 }
