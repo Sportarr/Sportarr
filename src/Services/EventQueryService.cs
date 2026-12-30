@@ -21,7 +21,7 @@ public class EventQueryService
     /// <summary>
     /// Build a search query from a custom template.
     /// Supports tokens: {League}, {Year}, {Month}, {Day}, {Round}, {Round:00}, {Round:0}, {Week}, {EventTitle},
-    /// {EventName}, {Stage}, {Stage:00}, {Stage:0}, {HomeTeam}, {AwayTeam}, {vs}, {Season}, {Part}, {EventType}
+    /// {EventName}, {Stage}, {Stage:00}, {Stage:0}, {HomeTeam}, {AwayTeam}, {v}, {vs}, {Season}, {Part}, {EventType}
     ///
     /// Round format options:
     /// - {Round} or {Round:00} - Zero-padded to 2 digits (e.g., "01", "22") - default for compatibility
@@ -118,6 +118,7 @@ public class EventQueryService
         result = result.Replace("{HomeTeam}", homeTeamName ?? resolvedHome ?? "", StringComparison.OrdinalIgnoreCase);
         result = result.Replace("{AwayTeam}", awayTeamName ?? resolvedAway ?? "", StringComparison.OrdinalIgnoreCase);
         result = result.Replace("{vs}", "vs", StringComparison.OrdinalIgnoreCase);
+        result = result.Replace("{v}", "v", StringComparison.OrdinalIgnoreCase);
 
         // Season
         result = result.Replace("{Season}", evt.Season ?? "", StringComparison.OrdinalIgnoreCase);
@@ -1231,9 +1232,13 @@ public class EventQueryService
             // when both are absent.
             var fallbackHomeName = evt.HomeTeamName ?? evt.HomeTeam?.Name;
             var fallbackAwayName = evt.AwayTeamName ?? evt.AwayTeam?.Name;
+            string? pairHome = null;
+            string? pairAway = null;
             string? reversed = null;
             if (!string.IsNullOrWhiteSpace(fallbackHomeName) && !string.IsNullOrWhiteSpace(fallbackAwayName))
             {
+                pairHome = fallbackHomeName;
+                pairAway = fallbackAwayName;
                 reversed = $"{fallbackAwayName} vs {fallbackHomeName}";
             }
             else
@@ -1241,6 +1246,8 @@ public class EventQueryService
                 var parts = evt.Title?.Split(" vs ", 2, StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
                 if (parts is { Length: 2 })
                 {
+                    pairHome = parts[0];
+                    pairAway = parts[1];
                     reversed = $"{parts[1]} vs {parts[0]}";
                 }
             }
@@ -1250,8 +1257,24 @@ public class EventQueryService
                 queries.Add(reversed);
             }
 
-            // Release groups often use the short club name, so the indexer must also get that form.
             var sport = evt.Sport ?? evt.League?.Sport;
+
+            // Rugby releases spell the separator with a single "v" ("Bath Rugby v
+            // Bristol Bears"). An indexer that names them that way answers the
+            // "vs" queries with nothing, so rugby gets the "v" form by default.
+            // It uses the same pair the reversed query used, so an event with no
+            // team-name columns still gets it from the title split.
+            if (sport?.Contains("rugby", StringComparison.OrdinalIgnoreCase) == true &&
+                !string.IsNullOrWhiteSpace(pairHome) && !string.IsNullOrWhiteSpace(pairAway))
+            {
+                var vQuery = $"{pairHome} v {pairAway}";
+                if (!queries.Contains(vQuery, StringComparer.OrdinalIgnoreCase))
+                {
+                    queries.Add(vQuery);
+                }
+            }
+
+            // Release groups often use the short club name, so the indexer must also get that form.
             if (string.Equals(sport, "Soccer", StringComparison.OrdinalIgnoreCase))
             {
                 var homeShort = ShortTeamQueryName(fallbackHomeName);

@@ -50,7 +50,8 @@ public class CatalogFamily84SearchTests
         championship.League = new League { Name = "English RFL Championship", Sport = "Rugby" };
         Queries.BuildEventQueries(championship).Should().Equal(
             "Warrington Wolves vs Hull Kingston Rovers",
-            "Hull Kingston Rovers vs Warrington Wolves");
+            "Hull Kingston Rovers vs Warrington Wolves",
+            "Warrington Wolves v Hull Kingston Rovers");
     }
 
     [Theory]

@@ -965,6 +965,8 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
     { token: '{EventName}', description: 'Event title with fighter matchup or stage number stripped (e.g. "Tour de France")' },
     { token: '{HomeTeam}', description: 'Home team' },
     { token: '{AwayTeam}', description: 'Away team' },
+    { token: '{v}', description: 'Separator spelled with a single v' },
+    { token: '{vs}', description: 'Separator spelled vs' },
     { token: '{Season}', description: 'Season' },
     { token: '{Part}', description: 'Part being searched (Prelims, Main Card); empty for whole-event searches' },
     { token: '{EventType}', description: 'Detected event type (PPV, Fight Night, Contender Series, Weekly)' },
@@ -1854,7 +1856,7 @@ export default function AddLeagueModal({ league, isOpen, onClose, onAdd, isAddin
                         rows={Math.min(6, Math.max(2, searchQueryTemplate.split('\n').length + 1))}
                         value={searchQueryTemplate}
                         onChange={(e) => { setSearchQueryTemplate(e.target.value); setSearchTemplatePreview(null); }}
-                        placeholder={'One template per line, e.g.\n{League} {Year} {Month} {Day}\n{League} {Year} {HomeTeam} vs {AwayTeam}'}
+                        placeholder={'One template per line, e.g.\n{League} {Year} {Month} {Day}\n{League} {Year} {HomeTeam} {v} {AwayTeam}\n{League} {Year} {HomeTeam} {vs} {AwayTeam}'}
                         className="flex-1 px-3 py-2 bg-black border border-red-900/30 rounded-lg text-white placeholder-gray-600 text-sm focus:outline-none focus:border-red-600 focus:ring-1 focus:ring-red-600 font-mono resize-y"
                       />
                       {editMode && leagueId && (

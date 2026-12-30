@@ -1988,6 +1988,7 @@ app.MapGet("/api/search/available-tokens", (ILogger<Program> logger) =>
         new { token = "{HomeTeam}", description = "Home team name", example = "Chiefs, Lakers" },
         new { token = "{AwayTeam}", description = "Away team name", example = "Raiders, Celtics" },
         new { token = "{vs}", description = "Versus separator", example = "vs" },
+        new { token = "{v}", description = "Versus separator spelled with a single letter v", example = "v" },
         new { token = "{Season}", description = "Season identifier", example = "2024-25, 2025" }
     };
 
