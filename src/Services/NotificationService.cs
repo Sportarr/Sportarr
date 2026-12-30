@@ -1096,6 +1096,7 @@ public class NotificationService : INotificationService
             PreviousVersion = data?.PreviousVersion,
             NewVersion = data?.NewVersion,
             DownloadTitle = data?.DownloadTitle,
+            DownloadClient = data?.DownloadClientName,
             DownloadClientName = data?.DownloadClientName,
             Confidence = data?.Confidence,
             PendingCount = data?.PendingCount,

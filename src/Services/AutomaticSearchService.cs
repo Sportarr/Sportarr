@@ -1925,6 +1925,7 @@ public class AutomaticSearchService : IAutomaticSearchService
                         Quality = bestRelease.Quality ?? "",
                         Size = bestRelease.Size,
                         DownloadId = downloadId,
+                        DownloadClientName = downloadClient.Name,
                     },
                     evt.League?.Tags);
             }

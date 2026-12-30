@@ -530,6 +530,7 @@ app.MapPost("/api/release/grab", async (
                     Quality = release.Quality ?? "",
                     Size = release.Size,
                     DownloadId = downloadId,
+                    DownloadClientName = downloadClient.Name,
                 },
                 packEvent.League?.Tags);
         }

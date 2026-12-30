@@ -367,4 +367,42 @@ public class NotificationServiceWebhookPayloadTests
         values["autoMappedChannelCount"].Should().Be(8);
         values["completedAt"].Should().Be("2026-09-15T12:34:56.0000000Z");
     }
+
+    [Theory]
+    [InlineData(NotificationTrigger.OnGrab)]
+    [InlineData(NotificationTrigger.OnDownload)]
+    [InlineData(NotificationTrigger.OnUpgrade)]
+    [InlineData(NotificationTrigger.OnManualInteractionRequired)]
+    public void DownloadClient_IsPopulatedWithClientName_AndKeepsLegacyField(NotificationTrigger trigger)
+    {
+        var data = new NotificationEventData
+        {
+            EventId = 42,
+            EventTitle = "UFC 300",
+            DownloadId = "abc123",
+            DownloadClientName = "qBittorrent",
+        };
+
+        var payload = NotificationService.BuildWebhookPayload("title", "message", trigger, data, "Sportarr");
+        var json = SerializeToJson(payload);
+
+        json.GetProperty("downloadClient").GetString().Should().Be("qBittorrent");
+        json.GetProperty("downloadClientName").GetString().Should().Be("qBittorrent");
+    }
+
+    [Fact]
+    public void DownloadClient_IsOmitted_WhenClientNameIsNull()
+    {
+        var data = new NotificationEventData
+        {
+            EventId = 42,
+            EventTitle = "UFC 300",
+        };
+
+        var payload = NotificationService.BuildWebhookPayload("title", "message", NotificationTrigger.OnDownload, data, "Sportarr");
+        var json = SerializeToJson(payload);
+
+        json.TryGetProperty("downloadClient", out _).Should().BeFalse();
+        json.TryGetProperty("downloadClientName", out _).Should().BeFalse();
+    }
 }
