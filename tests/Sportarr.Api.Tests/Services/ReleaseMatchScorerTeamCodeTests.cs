@@ -76,6 +76,21 @@ public class ReleaseMatchScorerTeamCodeTests
             .Should().BeGreaterThanOrEqualTo(ReleaseMatchScorer.AutoGrabMatchScore);
     }
 
+    /// <summary>
+    /// Some NHL posts write both team codes as one word (issue 515).
+    /// </summary>
+    [Fact]
+    public void JoinedCodes_ScoreTheSameAsSeparateCodes()
+    {
+        var evt = Game(Nhl, "Detroit Red Wings", "Toronto Maple Leafs", new DateTime(2026, 12, 22));
+        var separate = _scorer.CalculateMatchScore("NHL-2026-12-22_TOR@DET_SN", evt);
+
+        _scorer.CalculateMatchScore("NHL-2026-12-22_TORDET_SN", evt)
+            .Should().Be(separate).And.BeGreaterThanOrEqualTo(ReleaseMatchScorer.AutoGrabMatchScore);
+        _scorer.CalculateMatchScore("NHL-2026-12-22_TORMTL_SN", evt)
+            .Should().BeLessThan(ReleaseMatchScorer.AutoGrabMatchScore);
+    }
+
     [Fact]
     public void CodesNeverOutscoreFullNames()
     {
