@@ -1648,18 +1648,19 @@ public static class SearchNormalizationService
         // location-variation bonus against ANY sprint event - a
         // "MotoGP.2026.Hungary.Sprint.Race" release scored it against
         // "Catalonia Sprint Race" purely on the word "sprint" (issue #156).
+        // Numbers, weeks and seasons name a slot in the series, not the series.
         var commonWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "the", "a", "an", "of", "at", "in", "on", "for", "to", "and", "or",
             "grand", "prix", "race", "event", "championship", "cup", "series",
             "sprint", "qualifying", "quali", "practice", "free", "session",
             "shootout", "testing", "warmup", "fp1", "fp2", "fp3", "gp",
-            "round", "day"
+            "round", "day", "week", "season"
         };
 
         var terms = normalized
             .Split(new[] { ' ', '-', '_', '.' }, StringSplitOptions.RemoveEmptyEntries)
-            .Where(w => w.Length > 1 && !commonWords.Contains(w))
+            .Where(w => w.Length > 1 && !w.All(char.IsDigit) && !commonWords.Contains(w))
             .Select(w => w.ToLowerInvariant())
             .Distinct()
             .ToList();

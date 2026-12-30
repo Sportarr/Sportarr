@@ -45,6 +45,7 @@ public class WrongSportReleaseMatchingTests
             4 => ("38", new DateTime(2026, 9, 1, 23, 0, 0, DateTimeKind.Utc)),
             5 => ("40", new DateTime(2026, 9, 9, 0, 0, 0, DateTimeKind.Utc)),
             8 => ("46", new DateTime(2026, 9, 30, 0, 0, 0, DateTimeKind.Utc)),
+            10 => ("50", new DateTime(2026, 10, 13, 0, 0, 0, DateTimeKind.Utc)),
             _ => throw new ArgumentOutOfRangeException(nameof(week)),
         };
         return new Event
@@ -97,6 +98,37 @@ public class WrongSportReleaseMatchingTests
 
         result.IsMatch.Should().BeFalse();
         result.IsHardRejection.Should().BeTrue();
+    }
+
+    // Field report, December 2026 (issue #526): "Week 10" and "Round 10"
+    // bundles of NBA, NHL and WNBL games were grabbed for Contender Series
+    // "Week 10". A week or round number names a slot, so only a UFC, Dana,
+    // Whites or Contender name gives such a release league identity.
+    [Theory]
+    [InlineData(10, "WNBL.2026-27.Round.10.Townsville.Fire.vs.Sydney.Flames.1080p.HDTV.H264-DARKSPORT")]
+    [InlineData(10, "NBA.2026.Week.10.Lakers.vs.Celtics.1080p.WEB.h264-VERUM")]
+    [InlineData(10, "NHL.2026.Week.10.Rangers.vs.Bruins.1080p.WEB.h264-VERUM")]
+    [InlineData(4, "NBA.2026.Week.04.Lakers.vs.Celtics.1080p.WEB.h264-VERUM")]
+    [InlineData(10, "NHL.2026-27.Regular.Season.Week.10.Rangers.vs.Bruins.1080p.WEB.h264-VERUM")]
+    public void AWeekOrRoundNumberFromAnotherSportIsNotTheContenderSeriesWeek(int week, string release)
+    {
+        var result = _matchingSvc.ValidateRelease(Rel(release), DwcsWeek(week));
+
+        result.IsMatch.Should().BeFalse();
+        result.IsHardRejection.Should().BeTrue();
+        result.Rejections.Should().Contain(r => r.StartsWith("No league identity"));
+    }
+
+    // The leak behind issue #526. IsReleaseMatch reads the event's key terms,
+    // and "Location/naming variation match" counts as league identity. Week,
+    // season and slot numbers used to be key terms, so any release echoing the
+    // event's slot earned identity. Only the show's own names stay.
+    [Fact]
+    public void AWeekSeasonOrSlotNumberIsNotKeyTermEvidence()
+    {
+        SearchNormalizationService
+            .ExtractKeyTerms("Dana Whites Contender Series season 10 Week 10")
+            .Should().BeEquivalentTo("dana", "whites", "contender");
     }
 
     [Fact]
@@ -303,26 +335,33 @@ public class WrongSportReleaseMatchingTests
     }
 
     // RSS sync never grabbed a real Contender Series release. Its name carries
-    // a season and week such as S10W04, but no card number or year.
+    // a season and week such as S10W04, but no card number or year. Week 10 is
+    // the event from the issue #526 field report.
     [Theory]
-    [InlineData("UFC.Tuesday.Night.Contender.Series.S10W04.1080p.WEB.h264-VERUM")]
-    [InlineData("Dana.Whites.Contender.Series.S10W04.1080p.WEB.h264-VERUM")]
-    [InlineData("Dana.Whites.Contender.Series.S10E04.1080p.WEB.h264-VERUM")]
-    [InlineData("DWCS.S10W04.1080p.WEB.h264-VERUM")]
-    public void AContenderSeriesReleaseForTheWeekMatches(string release)
+    [InlineData(4, "UFC.Tuesday.Night.Contender.Series.S10W04.1080p.WEB.h264-VERUM")]
+    [InlineData(4, "Dana.Whites.Contender.Series.S10W04.1080p.WEB.h264-VERUM")]
+    [InlineData(4, "Dana.Whites.Contender.Series.S10E04.1080p.WEB.h264-VERUM")]
+    [InlineData(4, "DWCS.S10W04.1080p.WEB.h264-VERUM")]
+    [InlineData(10, "UFC.Tuesday.Night.Contender.Series.S10W10.1080p.WEB.h264-VERUM")]
+    [InlineData(10, "Dana.Whites.Contender.Series.S10W10.1080p.WEB.h264-VERUM")]
+    [InlineData(10, "Dana.Whites.Contender.Series.S10E10.1080p.WEB.h264-VERUM")]
+    [InlineData(10, "DWCS.S10W10.1080p.WEB.h264-VERUM")]
+    public void AContenderSeriesReleaseForTheWeekMatches(int week, string release)
     {
-        var result = _matchingSvc.ValidateRelease(Rel(release), DwcsWeek(4));
+        var result = _matchingSvc.ValidateRelease(Rel(release), DwcsWeek(week));
 
         result.IsHardRejection.Should().BeFalse();
         result.IsMatch.Should().BeTrue();
     }
 
     [Theory]
-    [InlineData("UFC.Tuesday.Night.Contender.Series.S10W05.1080p.WEB.h264-VERUM")]
-    [InlineData("Dana.Whites.Contender.Series.S09W04.1080p.WEB.h264-VERUM")]
-    public void AContenderSeriesReleaseForAnotherWeekOrSeasonIsRejected(string release)
+    [InlineData(4, "UFC.Tuesday.Night.Contender.Series.S10W05.1080p.WEB.h264-VERUM")]
+    [InlineData(4, "Dana.Whites.Contender.Series.S09W04.1080p.WEB.h264-VERUM")]
+    [InlineData(10, "Dana.Whites.Contender.Series.S10W09.1080p.WEB.h264-VERUM")]
+    [InlineData(10, "Dana.Whites.Contender.Series.S09W10.1080p.WEB.h264-VERUM")]
+    public void AContenderSeriesReleaseForAnotherWeekOrSeasonIsRejected(int week, string release)
     {
-        var result = _matchingSvc.ValidateRelease(Rel(release), DwcsWeek(4));
+        var result = _matchingSvc.ValidateRelease(Rel(release), DwcsWeek(week));
 
         result.IsMatch.Should().BeFalse();
         result.Rejections.Should().Contain("Contender Series season or week differs from the event");
