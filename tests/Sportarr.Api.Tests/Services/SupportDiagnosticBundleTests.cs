@@ -30,6 +30,26 @@ public class SupportDiagnosticBundleTests
         files[0].Content.Should().Contain("[INF] Next line");
     }
 
+    [Theory]
+    [InlineData("bind_password")]
+    [InlineData("bind-password")]
+    [InlineData("bindpassword")]
+    [InlineData("Bind_Password")]
+    [InlineData("BINDPASSWORD")]
+    public void Build_RedactsTheBindPasswordInEverySpellingAndTheClientSecretAlike(string name)
+    {
+        // The test above proves the rule for client_secret. The same rule
+        // covers the bind password, in every spelling and in any letter
+        // case. Both names go in one bundle and both values are gone.
+        var files = SupportDiagnosticBundle.Build(
+            $"[ERR] Response: \"client_secret\":\n\"client-canary\"\n[ERR] \"{name}\":\n\"bind-canary-7731\"\n[INF] Next line\n",
+            "sportarr.txt", "4.1.8", "Linux", false);
+
+        files[0].Content.Should().NotContain("client-canary");
+        files[0].Content.Should().NotContain("bind-canary-7731");
+        files[0].Content.Should().Contain("[INF] Next line");
+    }
+
     [Fact]
     public void Build_MasksAccountNameAndPublicIpButKeepsPrivateIp()
     {

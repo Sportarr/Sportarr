@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using System.Text.Json;
 using Sportarr.Api.Data;
 using Sportarr.Api.Models;
+using Sportarr.Api.Services.SingleSignOn;
 
 namespace Sportarr.Api.Middleware;
 
@@ -159,9 +160,10 @@ public class DynamicAuthenticationMiddleware
             return;
         }
 
-        // Check if authentication should be enforced. Single sign-on is
-        // always required. It has no rule for local addresses.
-        bool shouldEnforceAuth = authMethod == "sso" ||
+        // Check if authentication should be enforced. The delegated methods
+        // (single sign-on and LDAP) are always required. They have no rule
+        // for local addresses.
+        bool shouldEnforceAuth = SecondWayIn.IsDelegated(authMethod) ||
                                  (authMethod != "none" &&
                                   (authRequired == "enabled" ||
                                    (authRequired == "disabledforlocaladdresses" && !IsLocalAddress(context))));
@@ -264,7 +266,7 @@ public class DynamicAuthenticationMiddleware
             // This triggers browser's built-in Basic Auth dialog
             await context.ChallengeAsync("Basic");
         }
-        else if (authMethod == "forms" || authMethod == "sso")
+        else if (authMethod == "forms" || SecondWayIn.IsDelegated(authMethod))
         {
             // Check if this is an API request (returns JSON)
             if (context.Request.Path.StartsWithSegments("/api"))

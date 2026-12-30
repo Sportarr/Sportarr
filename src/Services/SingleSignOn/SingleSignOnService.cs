@@ -237,7 +237,7 @@ public sealed class SingleSignOnService
                 throw refusal;
             }
 
-            var sessionId = await _sessions.CreateSingleSignOnSessionAsync(identity.Label, request.IpAddress, request.UserAgent);
+            var sessionId = await _sessions.CreateSessionForMethodAsync(SecondWayIn.Sso, identity.Label, request.IpAddress, request.UserAgent, rememberMe: false);
             if (sessionId == null)
             {
                 // The file config.xml has single sign-on, and the gate does

@@ -14,6 +14,7 @@ public class SecretRedactorTests
     [InlineData("http://idx/api?t=search&apikey=abc123", "http://idx/api?t=search&apikey=***")]
     [InlineData("http://idx/dl?passkey=deadbeef&id=7", "http://idx/dl?passkey=***&id=7")]
     [InlineData("http://idx/rss?rsskey=zzz", "http://idx/rss?rsskey=***")]
+    [InlineData("http://idx/search?bind_password=abc123", "http://idx/search?bind_password=***")]
     [InlineData("http://user:hunter2@nzbget:6789/jsonrpc", "http://***@nzbget:6789/jsonrpc")]
     [InlineData("https://tv.example/live/viewer/shortpass/42.ts", "https://tv.example/live/***/***/42.ts")]
     [InlineData("https://tv.example/timeshift/viewer/shortpass/60/2026-10-06:12-00/42.ts", "https://tv.example/timeshift/***/***/60/2026-10-06:12-00/42.ts")]

@@ -31,9 +31,9 @@ public class SessionService
         await CreateSessionAsync(await CurrentGenerationAsync(), username, ipAddress, userAgent, rememberMe);
 
     /// <summary>
-    /// Makes the session of a single sign-on. Returns null when the copy
-    /// of the security settings that the gate reads does not have single
-    /// sign-on as the method, or has no generation yet.
+    /// Makes the session of a delegated method: single sign-on or LDAP.
+    /// Returns null when the copy of the security settings that the gate
+    /// reads does not name exactly that method, or has no generation yet.
     ///
     /// The sign-in itself works with config.xml, and the copy is behind
     /// that file after a save that failed half way. A session from that
@@ -41,18 +41,19 @@ public class SessionService
     /// no later change would end it.
     ///
     /// The method and the generation come from one read of the copy. A
-    /// save that turns single sign-on off after this read moves the gate
+    /// save that turns the method off after this read moves the gate
     /// to the next generation, so it ends this session too.
     /// </summary>
-    public async Task<string?> CreateSingleSignOnSessionAsync(string username, string ipAddress, string userAgent)
+    public async Task<string?> CreateSessionForMethodAsync(string method, string username, string ipAddress, string userAgent, bool rememberMe)
     {
         var copy = SsoGateCopy.Read(await CopyAsync());
-        if (copy == null || !SingleSignOnService.IsMethod(copy.AuthenticationMethod) || copy.SessionGeneration == 0)
+        if (copy == null || copy.SessionGeneration == 0 ||
+            !string.Equals(copy.AuthenticationMethod, method, StringComparison.OrdinalIgnoreCase))
         {
             return null;
         }
 
-        return await CreateSessionAsync(copy.SessionGeneration, username, ipAddress, userAgent, rememberMe: false);
+        return await CreateSessionAsync(copy.SessionGeneration, username, ipAddress, userAgent, rememberMe);
     }
 
     private async Task<string> CreateSessionAsync(int generation, string username, string ipAddress, string userAgent, bool rememberMe)

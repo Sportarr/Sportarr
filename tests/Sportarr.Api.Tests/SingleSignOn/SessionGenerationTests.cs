@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.Data.Sqlite;
@@ -509,6 +510,24 @@ public class SessionGenerationTests : IDisposable
         (await IsValidAsync(madeByTheReleaseBefore)).Should().BeFalse();
     }
 
+    [Fact]
+    public async Task An_install_with_single_sign_on_keeps_its_sessions_when_the_copy_has_no_version()
+    {
+        // The copy as the build without LDAP writes it: the method, the
+        // generation, and no version.
+        await StoreCopyAsync(new SecuritySettings { AuthenticationMethod = "sso", SessionGeneration = 5 });
+        var session = await SingleSignOnAsync();
+        session.Should().StartWith("5.");
+
+        (await StartAsync(FileWithSingleSignOn(allowPassword: true, "subject-jane"))).Should().Be(0);
+
+        var copy = await CopyAsync();
+        copy.SessionGeneration.Should().Be(5, "the rule of LDAP does not touch single sign-on");
+        copy.CopyVersion.Should().Be(SsoGateCopy.CurrentCopyVersion, "the copy gets the version of this build");
+        (await IsValidAsync(session!)).Should().BeTrue();
+        (await SessionRowsAsync()).Should().Be(1);
+    }
+
     // ---- The whole startup step, with config.xml on disk ----
 
     private ConfigService FileService() => new(
@@ -614,7 +633,7 @@ public class SessionGenerationTests : IDisposable
     private async Task<string?> SingleSignOnAsync()
     {
         await using var db = NewContext();
-        return await Sessions(db).CreateSingleSignOnSessionAsync("Jane Example", Ip, Agent);
+        return await Sessions(db).CreateSessionForMethodAsync(SecondWayIn.Sso, "Jane Example", Ip, Agent, rememberMe: false);
     }
 
     [Fact]
@@ -727,5 +746,99 @@ public class SessionGenerationTests : IDisposable
             (await scope.ServiceProvider.GetRequiredService<SessionService>().ValidateSessionAsync(session, Ip, Agent)).IsValid.Should().BeFalse();
             (await db.AuthSessions.CountAsync()).Should().Be(0);
         }
+    }
+
+    [Fact]
+    public async Task A_save_that_removes_an_account_the_copy_never_keyed_moves_the_generation()
+    {
+        // The file holds Jane and Bob by hand. The copy from before holds
+        // only the key of Jane, as a hand edit of the file or a save that
+        // failed half way leaves it.
+        var stored = FileWithSingleSignOn(allowPassword: true, "subject-jane", "subject-bob");
+        var keyJane = SsoGateCopy.AccountKeys(FileWithSingleSignOn(allowPassword: true, "subject-jane")).Single();
+        var before = new SecuritySettings
+        {
+            AuthenticationMethod = "sso",
+            SessionGeneration = 7,
+            SsoAccountKeys = [keyJane],
+            SsoAllowPassword = true,
+        };
+
+        // A passed test for the values, and the save names only Jane. Its
+        // decision says that every session ends, because an account left
+        // the list. The block keeps the stored values, as the page does
+        // when it removes one account from the list.
+        var block = new SsoSettingsBlock
+        {
+            Accounts = [new SsoAccount { ProviderKey = "https://id.test/", Subject = "subject-jane" }],
+        };
+        var pending = new SsoPendingStore();
+        var prepared = pending.PrepareTest(SsoProviderSettings.FromBlock(block, stored, null, "••••••••"), freshSignIn: false)!;
+        pending.StartTest(prepared.Id);
+        pending.PassTest(prepared.Id, "subject-jane", "Jane Example");
+        block.TestId = prepared.Id;
+
+        var (decision, error) = SsoSettingsSave.Check(stored,
+            new SecuritySettings { AuthenticationMethod = "sso", CertificateValidation = stored.CertificateValidation, Sso = block, Username = "owner", Password = "correct horse" },
+            host: null, "••••••••", pending);
+
+        error.Should().BeNull();
+        decision!.EndSessions.Should().BeTrue("an account left the list");
+        decision.ApplyTo(stored);
+
+        // The write of the copy passes the decision on. The generation
+        // moves with it, also when the keys show no account that left.
+        var next = SsoGateCopy.FromConfig(stored);
+        SsoGateCopy.Stamp(JsonSerializer.Serialize(before), next, stored, decision.EndSessions).Should().BeTrue();
+        next.SessionGeneration.Should().Be(8);
+    }
+
+    [Fact]
+    public async Task A_save_of_another_settings_page_brings_the_copy_in_line_when_it_names_single_sign_on()
+    {
+        var provider = new FakeProvider();
+        await using var server = await SsoTestServer.StartAsync(config =>
+        {
+            SsoTestServer.Oidc(provider)(config);
+            config.SsoAllowPassword = true;
+            config.Username = "owner";
+            SsoSignInTests.WithPassword(config, "owner", "correct horse");
+        });
+
+        var generation = (await server.StoredSecurityAsync()).SessionGeneration;
+        var session = server.AddSession("owner");
+        session.Should().StartWith($"{generation}.");
+
+        // A save to Forms fails at the write of the copy. config.xml says
+        // Forms and the copy still says sso.
+        var failed = false;
+        server.OnSavingChanges = context =>
+        {
+            if (!failed && context.ChangeTracker.Entries<AppSettings>().Any(entry => entry.State is EntityState.Added or EntityState.Modified))
+            {
+                failed = true;
+                throw new InvalidOperationException("The database is locked.");
+            }
+        };
+        using var first = await server.SaveAsync(security => security["authenticationMethod"] = "forms");
+
+        first.StatusCode.Should().Be(HttpStatusCode.InternalServerError);
+        failed.Should().BeTrue();
+        (await server.ConfigAsync()).AuthenticationMethod.Should().Be("forms");
+        (await server.StoredSecurityAsync()).AuthenticationMethod.Should().Be("sso");
+        (await server.IsSessionValidAsync(session)).Should().BeTrue("the gate works with the copy from before");
+
+        // A save of another settings page, with no security block. The
+        // copy names a delegated method, so the write runs and brings the
+        // copy in line.
+        server.OnSavingChanges = null;
+        using var second = await server.SaveSettingsAsync(settings => settings["securitySettings"] = "null");
+
+        second.StatusCode.Should().Be(HttpStatusCode.OK, await second.Content.ReadAsStringAsync());
+        var copy = await server.StoredSecurityAsync();
+        copy.AuthenticationMethod.Should().Be("forms");
+        copy.SessionGeneration.Should().Be(generation + 1);
+        (await server.IsSessionValidAsync(session)).Should().BeFalse();
+        (await server.SessionsAsync()).Should().BeEmpty();
     }
 }

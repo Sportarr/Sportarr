@@ -327,6 +327,13 @@ public class SimpleAuthService
         SingleSignOn.SsoSettingsSave.IsPasswordOff(await GetSecuritySettingsAsync());
 
     /// <summary>
+    /// The gate's copy of the security settings, read again from the row.
+    /// The login route reads the method and the second way in flag from
+    /// it. Null when there is no copy that can be read.
+    /// </summary>
+    public Task<SecuritySettings?> GetGateCopyAsync() => GetSecuritySettingsAsync();
+
+    /// <summary>
     /// Check if credentials have been configured (username and password hash exist)
     /// </summary>
     public async Task<bool> HasCredentialsAsync()

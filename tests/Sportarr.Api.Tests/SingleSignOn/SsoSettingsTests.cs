@@ -2046,7 +2046,9 @@ public class SsoSettingsTests
     // ---- The method ----
 
     [Theory]
-    [InlineData("ldap")]
+    // "ldap" is a known method now. LdapSettingsSaveTests carries the row
+    // that a method name Sportarr does not know is refused, and that ldap
+    // is known.
     [InlineData("sso2")]
     [InlineData("")]
     // The gate takes no space off the name, so a name with a space is not a method.

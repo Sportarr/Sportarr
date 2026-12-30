@@ -215,16 +215,25 @@ public static partial class SsoSettingsRules
     /// True for a host on the own network, false for a host with a public
     /// address, and null when the name could not be looked up.
     /// </summary>
-    internal static async Task<bool?> IsOwnNetworkHostAsync(Uri uri, HostResolver? resolve, CancellationToken cancellationToken)
+    internal static Task<bool?> IsOwnNetworkHostAsync(Uri uri, HostResolver? resolve, CancellationToken cancellationToken) =>
+        IsOwnNetworkHostAsync(uri.DnsSafeHost, resolve, cancellationToken);
+
+    /// <summary>
+    /// True for a host on the own network, false for a host with a public
+    /// address, and null when the name could not be looked up. The LDAP
+    /// rules run the same test for a host with no encryption.
+    /// </summary>
+    internal static async Task<bool?> IsOwnNetworkHostAsync(string host, HostResolver? resolve,
+        CancellationToken cancellationToken)
     {
         // The name localhost is this computer. No lookup is needed for it.
-        if (string.Equals(uri.DnsSafeHost, "localhost", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
 
         IPAddress[] addresses;
-        if (IPAddress.TryParse(uri.DnsSafeHost, out var literal))
+        if (IPAddress.TryParse(host, out var literal))
         {
             addresses = [literal];
         }
@@ -232,7 +241,7 @@ public static partial class SsoSettingsRules
         {
             try
             {
-                addresses = await (resolve ?? Dns.GetHostAddressesAsync)(uri.DnsSafeHost, cancellationToken);
+                addresses = await (resolve ?? Dns.GetHostAddressesAsync)(host, cancellationToken);
             }
             catch (Exception ex) when (ex is System.Net.Sockets.SocketException or ArgumentException)
             {

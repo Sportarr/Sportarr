@@ -14,6 +14,7 @@ using Sportarr.Api.Middleware;
 using Sportarr.Api.Services;
 using Sportarr.Api.Services.MotorsportLive;
 using Sportarr.Api.Services.Interfaces;
+using Sportarr.Api.Services.Ldap;
 using Sportarr.Api.Services.SingleSignOn;
 using Sportarr.Api.Validators;
 using System.Net.Http;
@@ -514,6 +515,20 @@ public static class ServiceCollectionExtensions
         return services;
     }
 
+    /// <summary>
+    /// The LDAP sign-in. The directory is the one seam that talks to a
+    /// directory server, so the tests can replace it. The sign-in service
+    /// is scoped like the other sign-in services.
+    /// </summary>
+    public static IServiceCollection AddSportarrLdap(this IServiceCollection services)
+    {
+        services.AddSingleton<ILdapDirectory, NovellLdapDirectory>();
+        services.AddSingleton<LdapTestStore>();
+        services.AddScoped<LdapSignInService>();
+
+        return services;
+    }
+
     public static IServiceCollection AddSportarrCoreServices(this IServiceCollection services)
     {
         services.AddMemoryCache();
@@ -536,6 +551,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<SimpleAuthService>();
         services.AddScoped<SessionService>();
         services.AddSportarrSingleSignOn();
+        services.AddSportarrLdap();
 
         services.AddSingleton<DiskSpaceService>();
         services.AddScoped<HealthCheckService>();

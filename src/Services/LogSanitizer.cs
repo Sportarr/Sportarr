@@ -12,6 +12,18 @@ public static class LogSanitizer
     // Patterns for sensitive data detection
     private static readonly List<SanitizationPattern> Patterns = new()
     {
+        // A credential in a quoted JSON value can hold spaces, commas or
+        // escaped quotes, and the whole quoted value goes. This pattern
+        // runs before the partial ones below. The generic password pattern
+        // matches the Password inside bindPassword and would consume the
+        // escape of the value, and the partial patterns stop at the first
+        // space, comma or quote.
+        new SanitizationPattern(
+            @"([""']?)(client_secret|clientSecret|bind_password|bindPassword|code_verifier)([""']?\s*:\s*)""(?:[^""\\]|\\.)*""",
+            "$1$2$3\"***REDACTED***\"",
+            RegexOptions.IgnoreCase
+        ),
+
         // API keys in URLs (apikey=xxx, api_key=xxx, x-api-key=xxx)
         new SanitizationPattern(
             @"([?&])(apikey|api_key|x-api-key)=([^&\s]+)",
@@ -70,10 +82,11 @@ public static class LogSanitizer
             RegexOptions.IgnoreCase
         ),
 
-        // The client secret and the code verifier of single sign-on, in JSON
-        // or as the first value of form text ("client_secret": "xxx", client_secret=xxx)
+        // The client secret and the bind password, and the code verifier of
+        // single sign-on, in JSON or as the first value of form text
+        // ("client_secret": "xxx", bindPassword=xxx)
         new SanitizationPattern(
-            @"([""']?)(client_secret|clientSecret|code_verifier)([""']?\s*[:=]\s*[""']?)([^""',<>&\s]+)",
+            @"([""']?)(client_secret|clientSecret|bind_password|bindPassword|code_verifier)([""']?\s*[:=]\s*[""']?)([^""',<>&\s]+)",
             "$1$2$3***REDACTED***",
             RegexOptions.IgnoreCase
         ),

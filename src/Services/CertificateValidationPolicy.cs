@@ -124,7 +124,9 @@ internal sealed class CertificateValidationPolicy(ConfigService? configService, 
         }
     }
 
-    private static bool IsLoopbackHost(string host) =>
+    // The LDAP connection reads a host the same way, through this method,
+    // so the two never disagree on what localhost or a loopback address is.
+    internal static bool IsLoopbackHost(string host) =>
         string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase) ||
         IPAddress.TryParse(host, out var address) && IPAddress.IsLoopback(address);
 

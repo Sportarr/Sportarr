@@ -1076,6 +1076,7 @@ app.MapGet("/ping", () => Results.Ok("pong"));
 
 app.MapAuthEndpoints();
 app.MapSingleSignOnEndpoints();
+app.MapLdapEndpoints();
 
 // API: System Status
 app.MapGet("/api/system/status", async (Sportarr.Api.Services.ConfigService configService, SportarrDbContext db) =>

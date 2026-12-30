@@ -118,6 +118,9 @@
     <!-- Reads the OpenID Connect configuration of a single sign-on provider
          and checks the signature and the claims of an ID token. -->
     <PackageReference Include="Microsoft.IdentityModel.Protocols.OpenIdConnect" Version="8.26.0" />
+    <!-- Searches the directory server for the account of an LDAP sign-in
+         and binds with the typed password. -->
+    <PackageReference Include="Novell.Directory.Ldap.NETStandard" Version="4.1.0" />
   </ItemGroup>
 
   <!-- Local agent worktrees may exist under src/Data/agents for experimentation.

@@ -20,7 +20,7 @@ public class Config
 
     // Security
     public string ApiKey { get; set; } = Guid.NewGuid().ToString("N");
-    public string AuthenticationMethod { get; set; } = "None"; // None, Basic, Forms, External, Sso
+    public string AuthenticationMethod { get; set; } = "None"; // None, Basic, Forms, External, Sso, Ldap
     public string AuthenticationRequired { get; set; } = "DisabledForLocalAddresses";
     public bool AuthenticationEnabled { get; set; } = false;
 
@@ -93,6 +93,27 @@ public class Config
     /// The accounts that may sign in. A test sign-in adds an account.
     /// </summary>
     public List<SsoAccount> SsoAccounts { get; set; } = new();
+
+    // LDAP sign-in. The value of AuthenticationMethod is "ldap".
+    public string LdapHost { get; set; } = "";
+    public int LdapPort { get; set; } = 636;
+    public string LdapEncryption { get; set; } = "ldaps"; // ldaps, starttls or none
+    public string LdapBindDn { get; set; } = "";
+    public string LdapBindPassword { get; set; } = "";
+    public string LdapBaseDn { get; set; } = "";
+    public string LdapUserFilter { get; set; } = "(uid={username})";
+    public string LdapIdAttribute { get; set; } = "entryUUID";
+
+    /// <summary>
+    /// The username and password also sign in while LDAP is on.
+    /// </summary>
+    public bool LdapAllowPassword { get; set; } = false;
+
+    /// <summary>
+    /// The accounts that may sign in. A test sign-in adds an account.
+    /// ProviderKey is the directory key of the account's directory.
+    /// </summary>
+    public List<SsoAccount> LdapAccounts { get; set; } = new();
 
     // Host
     public string BindAddress { get; set; } = "*";

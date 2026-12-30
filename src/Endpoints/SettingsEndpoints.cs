@@ -7,6 +7,7 @@ using Microsoft.Extensions.Logging;
 using Sportarr.Api.Data;
 using Sportarr.Api.Models;
 using Sportarr.Api.Services;
+using Sportarr.Api.Services.Ldap;
 using Sportarr.Api.Services.SingleSignOn;
 using Sportarr.Api.Validators;
 using System.Text.Json;
@@ -84,6 +85,35 @@ public static class SettingsEndpoints
             AllowPassword = SsoSettingsSave.DefaultAllowPassword(config),
             Accounts = config.SsoAccounts.Where(account => account.ProviderKey == providerKey).ToList(),
             PasswordSet = SsoSettingsSave.PasswordInUse(config),
+        };
+    }
+
+    /// <summary>
+    /// The LDAP values for the settings page. The bind password is masked.
+    /// Only the accounts of the directory in use are shown, because an
+    /// account of another directory cannot sign in.
+    /// </summary>
+    private static LdapSettingsBlock LdapBlockFor(Config config)
+    {
+        var directoryKey = LdapSettings.FromConfig(config).DirectoryKey;
+        return new LdapSettingsBlock
+        {
+            Host = config.LdapHost,
+            Port = config.LdapPort,
+            Encryption = config.LdapEncryption,
+            BindDn = config.LdapBindDn,
+            BindPassword = string.IsNullOrEmpty(config.LdapBindPassword) ? "" : MaskedSecret,
+            BaseDn = config.LdapBaseDn,
+            UserFilter = config.LdapUserFilter,
+            IdAttribute = config.LdapIdAttribute,
+            // While LDAP is the method the block shows the stored choice.
+            // Before that it is on when a password is stored, as the single
+            // sign-on read shows it.
+            AllowPassword = SecondWayIn.IsLdap(config.AuthenticationMethod)
+                ? config.LdapAllowPassword
+                : SecondWayIn.DefaultAllowPassword(config),
+            Accounts = (config.LdapAccounts ?? []).Where(account => account.ProviderKey == directoryKey).ToList(),
+            PasswordSet = SecondWayIn.PasswordInUse(config),
         };
     }
 
@@ -207,6 +237,8 @@ app.MapGet("/api/settings", async (ConfigService configService, SportarrDbContex
             LegacyProxyTrust = config.ExternalAuthLegacyProxyTrust,
             Sso = SsoBlockFor(config),
             SsoAllowPassword = config.SsoAllowPassword,
+            Ldap = LdapBlockFor(config),
+            LdapAllowPassword = config.LdapAllowPassword,
             // Never echo the stored hash/salt/iterations to the browser.
             // Echoing them back caused a round-trip bug where the frontend
             // would re-submit the old hash on every save, and the PUT
@@ -441,12 +473,12 @@ app.MapPut("/api/settings", async (AppSettings updatedSettings, ConfigService co
         var authMethod = securitySettings.AuthenticationMethod?.ToLower() ?? "none";
         if (authMethod == "forms" || authMethod == "basic")
         {
-            // Check if credentials already exist in config. After single
-            // sign-on, the stored password counts only when it was the
-            // second way in. Any other stored password is from before
-            // single sign-on, and nothing shows that the person still has it.
-            var hasExistingCredentials = SingleSignOnService.IsMethod(config.AuthenticationMethod)
-                ? SsoSettingsSave.PasswordInUse(config)
+            // Check if credentials already exist in config. After a
+            // delegated method, the stored password counts only when it
+            // was the second way in. Any other stored password is from
+            // before, and nothing shows that the person still has it.
+            var hasExistingCredentials = SecondWayIn.IsDelegated(config.AuthenticationMethod)
+                ? SecondWayIn.PasswordInUse(config)
                 : !string.IsNullOrWhiteSpace(config.Username) && !string.IsNullOrWhiteSpace(config.PasswordHash);
 
             // Check if user is providing new credentials
@@ -538,6 +570,18 @@ app.MapPut("/api/settings", async (AppSettings updatedSettings, ConfigService co
         return Results.BadRequest(new { error = ssoError });
     }
 
+    // LDAP follows the same rule as single sign-on. A change is saved only
+    // after a test sign-in with the same values has passed. The rules also
+    // run for a save with no security block, because a stored value can
+    // change by hand.
+    var (ldapSave, ldapError) = LdapSettingsSave.Check(config, securitySettings, MaskedSecret,
+        httpContext.RequestServices.GetService<LdapTestStore>());
+    if (ldapError != null)
+    {
+        logger.LogWarning("[CONFIG] Rejected: {Reason}", ldapError);
+        return Results.BadRequest(new { error = ldapError });
+    }
+
     // Handle password hashing if needed
     // Only call SetCredentialsAsync when BOTH username AND password are provided (user is setting new credentials)
     // If only username is provided (no password), it's just a settings save - credentials are managed via config.xml
@@ -600,16 +644,16 @@ app.MapPut("/api/settings", async (AppSettings updatedSettings, ConfigService co
         }
     }
 
-    if (ssoSave is { EndSessions: true })
+    if (ssoSave is { EndSessions: true } || ldapSave is { EndSessions: true })
     {
-        // A session of an account that leaves the list, or one from the
-        // password that is turned off, must not stay signed in. The
-        // sessions end here, before the settings are written. The write of
-        // the copy for the gate ends them for good, but a save that fails
-        // between the two writes would leave them signed in until the
-        // next save or start.
+        // A session of an account that leaves the list, of the directory
+        // from before, or one from the password that is turned off, must
+        // not stay signed in. The sessions end here, before the settings
+        // are written. The write of the copy for the gate ends them for
+        // good, but a save that fails between the two writes would leave
+        // them signed in until the next save or start.
         var ended = await EndAllSessionsAsync();
-        logger.LogInformation("[AUTH] Ended {Count} session(s) because the single sign-on settings change", ended);
+        logger.LogInformation("[AUTH] Ended {Count} session(s) because the sign-in settings change", ended);
     }
 
     // Update config.xml with all settings
@@ -657,6 +701,7 @@ app.MapPut("/api/settings", async (AppSettings updatedSettings, ConfigService co
             }
 
             ssoSave?.ApplyTo(config);
+            ldapSave?.ApplyTo(config);
 
             // Don't overwrite API key from frontend (it's read-only, managed by regenerate endpoint)
 
@@ -830,14 +875,19 @@ app.MapPut("/api/settings", async (AppSettings updatedSettings, ConfigService co
     // (AppSettings.SecuritySettings), not from config.xml. This block
     // writes that copy. It runs right after the file write. A later step
     // of the save can fail, and the gate must not go on with the settings
-    // from before. With single sign-on on, every save writes the copy,
-    // because an earlier save that failed here leaves it behind config.xml.
+    // from before. With a delegated method on, every save through this
+    // route writes the copy, because an earlier save that failed here
+    // leaves it behind config.xml. The copy that is replaced names the
+    // method the gate works with now, so it decides too when the request
+    // holds no security block and no decision.
     var sessionsMustEnd = false;
-    if (securitySettings != null || ssoSave != null)
+    var gateSettings = await db.AppSettings.FirstOrDefaultAsync();
+    var copyNamesDelegated = SecondWayIn.IsDelegated(SsoGateCopy.Read(gateSettings?.SecuritySettings)?.AuthenticationMethod);
+    if (securitySettings != null || ssoSave != null || ldapSave != null || copyNamesDelegated)
     {
         logger.LogInformation("[CONFIG] Syncing SecuritySettings to database for authentication middleware");
 
-        var appSettings = await db.AppSettings.FirstOrDefaultAsync();
+        var appSettings = gateSettings;
         if (appSettings == null)
         {
             appSettings = new AppSettings { Id = 1 };
@@ -852,12 +902,17 @@ app.MapPut("/api/settings", async (AppSettings updatedSettings, ConfigService co
 
         // The copy that is replaced here is what the gate worked with
         // until now. The comparison with it says whether a way in goes
-        // away. The new copy then gets the next generation, and this one
-        // write ends every session of the generation before. A save that
-        // failed at this write left config.xml ahead of the copy. The save
-        // that is sent again finds no change in config.xml, but it still
-        // finds the old copy here.
-        sessionsMustEnd = SsoGateCopy.Stamp(appSettings.SecuritySettings, dbSecuritySettings, freshConfig);
+        // away, and the decision of the save joins it. A save that ended
+        // the sessions before the settings were written ends them with
+        // this write too, also when the copy from before never held the
+        // key of the account that leaves. The new copy then gets the next
+        // generation, and this one write ends every session of the
+        // generation before. A save that failed at this write left
+        // config.xml ahead of the copy. The save that is sent again
+        // finds no change in config.xml, but it still finds the old copy
+        // here.
+        sessionsMustEnd = SsoGateCopy.Stamp(appSettings.SecuritySettings, dbSecuritySettings, freshConfig,
+            ssoSave?.EndSessions == true || ldapSave?.EndSessions == true);
         appSettings.SecuritySettings = System.Text.Json.JsonSerializer.Serialize(dbSecuritySettings);
         await db.SaveChangesAsync();
 
@@ -1063,13 +1118,20 @@ app.MapPut("/api/settings", async (AppSettings updatedSettings, ConfigService co
             ? null
             : System.Text.Json.JsonSerializer.Deserialize<SecuritySettings>(updatedSettings.SecuritySettings, jsonOptions);
         var echoesSsoSecret = echoedSecurity?.Sso != null && !string.IsNullOrEmpty(echoedSecurity.Sso.ClientSecret);
-        if (echoedSecurity != null && (!string.IsNullOrEmpty(echoedSecurity.Password) || echoesSsoSecret))
+        var echoesLdapSecret = echoedSecurity?.Ldap != null && !string.IsNullOrEmpty(echoedSecurity.Ldap.BindPassword);
+        if (echoedSecurity != null && (!string.IsNullOrEmpty(echoedSecurity.Password) || echoesSsoSecret || echoesLdapSecret))
         {
             echoedSecurity.Password = "";
             if (echoesSsoSecret)
             {
                 // The same reason as for the password. The mask goes back.
                 echoedSecurity.Sso!.ClientSecret = MaskedSecret;
+            }
+
+            if (echoesLdapSecret)
+            {
+                // The same reason as for the password. The mask goes back.
+                echoedSecurity.Ldap!.BindPassword = MaskedSecret;
             }
 
             updatedSettings.SecuritySettings = System.Text.Json.JsonSerializer.Serialize(echoedSecurity, jsonOptions);
