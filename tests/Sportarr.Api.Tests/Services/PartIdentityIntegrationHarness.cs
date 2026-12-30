@@ -86,7 +86,7 @@ internal sealed class PartIdentityIntegrationHarness : IAsyncDisposable
             typeof(ConfigService), typeof(DownloadClientService), typeof(NotificationService), typeof(SportarrApiClient),
             typeof(MediaFileParser), typeof(SportsFileNameParser), typeof(FileNamingService), typeof(EventPartDetector),
             typeof(DiskSpaceService), typeof(ImportFileSuppressionService), typeof(CustomFormatService),
-            typeof(CustomFormatMatchCache), typeof(ReleaseEvaluator), typeof(EpisodeNumberResolver), typeof(PackImportService), typeof(FileImportService), typeof(LibraryImportService),
+            typeof(CustomFormatMatchCache), typeof(ReleaseEvaluator), typeof(EpisodeNumberResolver), typeof(PackImportService), typeof(FileImportService), typeof(VideoIntegrityVerifier), typeof(FFmpegRecorderService), typeof(LibraryImportService),
             typeof(EventQueryService), typeof(DelayProfileService), typeof(ReleaseMatchingService), typeof(ReleaseCacheService),
             typeof(ReleaseMatchScorer), typeof(SearchResultCache), typeof(ReleaseProfileService), typeof(QualityDetectionService),
             typeof(IndexerStatusService), typeof(IndexerSearchService), typeof(AutomaticSearchService),
@@ -209,6 +209,12 @@ internal sealed class PartIdentityIntegrationHarness : IAsyncDisposable
         public string? FailMessage { get; set; }
         public string? RssResponse { get; set; }
         public IEnumerable<ReleaseSearchResult>? SearchResults { get; set; }
+
+        /// <summary>
+        /// NZBGet history list result. A test sets it to answer /jsonrpc
+        /// history calls; without it the queue is empty and history empty.
+        /// </summary>
+        public string? NzbGetHistoryJson { get; set; }
         public System.Collections.Concurrent.ConcurrentQueue<Uri> SourceRequests { get; } = new();
         public List<string> UnexpectedRequests { get; } = new();
         public System.Collections.Concurrent.ConcurrentQueue<string> ReleaseChoiceBodies { get; } = new();
@@ -273,6 +279,21 @@ internal sealed class PartIdentityIntegrationHarness : IAsyncDisposable
             }
             if (uri.Host == "part-source.invalid") return new HttpResponseMessage(HttpStatusCode.OK) {
                 Content = new StringContent("<?xml version=\"1.0\"?><nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\"><file poster=\"fixture\" subject=\"fixture\" date=\"1599004800\"><groups><group>alt.test</group></groups><segments><segment bytes=\"4096\" number=\"1\">fixture@invalid</segment></segments></file></nzb>", Encoding.UTF8, "application/x-nzb") };
+            if (uri.Host == "part-client.invalid" && uri.AbsolutePath == "/jsonrpc")
+            {
+                var body = await request.Content!.ReadAsStringAsync();
+                var method = "";
+                try
+                {
+                    method = System.Text.Json.JsonDocument.Parse(body).RootElement.GetProperty("method").GetString() ?? "";
+                }
+                catch (Exception) { /* an unreadable body reads as an empty client */ }
+                var result = method == "history" && NzbGetHistoryJson != null ? NzbGetHistoryJson : "[]";
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"jsonrpc\":\"2.0\",\"result\":" + result + "}", Encoding.UTF8, "application/json")
+                };
+            }
             if (uri.Host == "part-client.invalid" && uri.Query.Contains("mode=history") &&
                 uri.Query.Contains("nzo_ids=") && FailedDownloadId != null)
             {

@@ -103,8 +103,15 @@ public class FileImportService : IFileImportService
     private readonly IRemotePathMappingService _pathMappingService;
     private readonly IMetadataWriterService _metadataWriterService;
     private readonly ILogger<FileImportService> _logger;
+    private readonly VideoIntegrityVerifier _videoIntegrityVerifier;
     private readonly ReleaseChoiceReporter? _releaseChoiceReporter;
     private readonly ReleaseMatchScorer? _releaseMatchScorer;
+
+    /// <summary>
+    /// Test seam: replaces the ffmpeg decode check for client-flagged
+    /// missing-articles downloads.
+    /// </summary>
+    internal Func<string, Task<VideoIntegrityOutcome>>? VideoIntegrityCheck { get; set; }
 
     private static readonly string[] VideoExtensions = SupportedExtensions.Video;
 
@@ -155,6 +162,47 @@ public class FileImportService : IFileImportService
         download.ErrorMessage = null;
     }
 
+    /// <summary>
+    /// Decode-checks the video when the download client flagged missing
+    /// articles. The check runs in the background (VideoIntegrityVerifier):
+    /// while it runs the import throws FileNotReadyException, so the monitor
+    /// holds the row as ImportPending and polls again instead of stalling the
+    /// download loop on a full ffmpeg decode, and a retry after a later
+    /// import error reuses the cached result. Damaged throws
+    /// DownloadFailedException: the monitor pins the row to Failed and
+    /// blocklists the release instead of transferring a video with a hole in
+    /// it. Verified, TimedOut and Unavailable let the import through, the
+    /// checker having logged the unfinished or unrunnable check: a timeout,
+    /// a missing ffmpeg or a missing video stream does not prove the file
+    /// is damaged, and failing the download on any of them would blocklist
+    /// a healthy release (issue #517).
+    /// </summary>
+    internal async Task VerifyVideoIntegrityAsync(string sourceFile, bool videoIntegrityUnverified)
+    {
+        if (!videoIntegrityUnverified) return;
+
+        VideoIntegrityOutcome outcome;
+        if (VideoIntegrityCheck != null)
+        {
+            // Test seam: run the check inline.
+            outcome = await VideoIntegrityCheck(sourceFile);
+        }
+        else
+        {
+            var pending = _videoIntegrityVerifier.GetOrStart(sourceFile);
+            if (pending == null)
+                throw new FileNotReadyException(
+                    $"Verifying video integrity (the download client reported missing articles): {sourceFile}");
+            outcome = pending.Value;
+        }
+
+        if (outcome == VideoIntegrityOutcome.Damaged)
+        {
+            throw new DownloadFailedException(
+                $"Video file did not pass the integrity check (the download client reported missing articles): {sourceFile}");
+        }
+    }
+
     public FileImportService(
         SportarrDbContext db,
         MediaFileParser parser,
@@ -170,6 +218,7 @@ public class FileImportService : IFileImportService
         IRemotePathMappingService pathMappingService,
         IMetadataWriterService metadataWriterService,
         ILogger<FileImportService> logger,
+        VideoIntegrityVerifier videoIntegrityVerifier,
         ReleaseChoiceReporter? releaseChoiceReporter = null,
         ReleaseMatchScorer? releaseMatchScorer = null)
     {
@@ -187,6 +236,7 @@ public class FileImportService : IFileImportService
         _pathMappingService = pathMappingService;
         _metadataWriterService = metadataWriterService;
         _logger = logger;
+        _videoIntegrityVerifier = videoIntegrityVerifier;
         _releaseChoiceReporter = releaseChoiceReporter;
         _releaseMatchScorer = releaseMatchScorer;
     }
@@ -269,7 +319,7 @@ public class FileImportService : IFileImportService
 
     public async Task<IReadOnlyList<ImportVideoCandidate>> ListVideoCandidatesAsync(DownloadQueueItem download)
     {
-        var path = await GetDownloadPathAsync(download, allowSavedPath: true);
+        var (path, _) = await GetDownloadPathAsync(download, allowSavedPath: true);
         return ListVideoCandidatesAtPath(path);
     }
 
@@ -427,10 +477,19 @@ public class FileImportService : IFileImportService
                 _logger.LogWarning("[Import] CopyFiles is enabled - RemoveCompletedDownloads will be ignored to preserve source files for seeding");
             }
 
-            // Get download path - use override if provided (manual import), otherwise query download client
-            var downloadPath = !string.IsNullOrEmpty(overridePath)
-                ? overridePath
-                : await GetDownloadPathAsync(download, allowSavedPath);
+            // Get download path - use override if provided (manual import), otherwise query download client.
+            // A manual import names its own file, so the integrity flag stays off there.
+            string downloadPath;
+            bool videoIntegrityUnverified;
+            if (!string.IsNullOrEmpty(overridePath))
+            {
+                downloadPath = overridePath;
+                videoIntegrityUnverified = false;
+            }
+            else
+            {
+                (downloadPath, videoIntegrityUnverified) = await GetDownloadPathAsync(download, allowSavedPath);
+            }
 
             if (!string.IsNullOrEmpty(overridePath))
             {
@@ -629,6 +688,16 @@ public class FileImportService : IFileImportService
             }
 
             await EnsureFileSizeStableAsync(sourceFile, actualFileSize);
+
+            // The client called this download complete with missing articles.
+            // Size and stability do not prove the video is whole: NZBGet
+            // pre-allocates the file at its full expected size, so a missing
+            // video article hides behind a full-size file. The decode runs in
+            // the background; while it runs the import waits and the monitor
+            // holds the row as ImportPending, so one slow decode never blocks
+            // the download loop. A whole video imports, a holed one is
+            // blocklisted.
+            await VerifyVideoIntegrityAsync(sourceFile, videoIntegrityUnverified);
 
             // Parse filename, augmenting with ffprobe inspection when the filename
             // alone doesn't yield a Resolution+Source pair. download.Quality (the
@@ -2625,9 +2694,11 @@ public class FileImportService : IFileImportService
     }
 
     /// <summary>
-    /// Get download path from download client
+    /// Get download path from download client. The bool reports that the
+    /// client called the download complete while articles were missing, so
+    /// the caller decode-checks the video before it transfers it.
     /// </summary>
-    private async Task<string> GetDownloadPathAsync(DownloadQueueItem download, bool allowSavedPath)
+    private async Task<(string Path, bool VideoIntegrityUnverified)> GetDownloadPathAsync(DownloadQueueItem download, bool allowSavedPath)
     {
         // Load download client if not already loaded (defensive - some callers may not include it)
         var downloadClient = download.DownloadClient;
@@ -2667,17 +2738,18 @@ public class FileImportService : IFileImportService
 
             _logger.LogInformation("[PathMapping] Final path for import: '{LocalPath}'", localPath);
             _logger.LogInformation("[PathMapping] ========== PATH TRANSLATION END ==========");
-            return localPath;
+            return (localPath, status.VideoIntegrityUnverified);
         }
 
         if (allowSavedPath && !string.IsNullOrWhiteSpace(download.OutputPath))
         {
-            return await _pathMappingService.RemapRemoteToLocalAsync(downloadClient.Host, download.OutputPath);
+            return (await _pathMappingService.RemapRemoteToLocalAsync(downloadClient.Host, download.OutputPath),
+                status?.VideoIntegrityUnverified ?? false);
         }
 
         // Fallback to default path if status doesn't include it
         _logger.LogWarning("[PathMapping] Could not get save path from download client status, using fallback path");
-        return Path.Combine(Path.GetTempPath(), "downloads", download.DownloadId);
+        return (Path.Combine(Path.GetTempPath(), "downloads", download.DownloadId), status?.VideoIntegrityUnverified ?? false);
     }
 
     /// <summary>

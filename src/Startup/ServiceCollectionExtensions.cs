@@ -615,6 +615,9 @@ public static class ServiceCollectionExtensions
         services.AddScoped<FileRenameService>();
         services.AddScoped<EventPartDetector>();
         services.AddScoped<FileFormatManager>();
+        // Singleton: the decode checks run in the background, outside any
+        // import scope, and every scope must share one cache of outcomes.
+        services.AddSingleton<VideoIntegrityVerifier>();
         services.AddScoped<FileImportService>();
         services.AddScoped<ReleaseChoiceReporter>();
         services.AddScoped<ImportMatchingService>();

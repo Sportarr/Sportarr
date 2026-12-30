@@ -708,7 +708,7 @@ public class PendingImportWiringTests
                 typeof(ConfigService), typeof(SportarrApiClient), typeof(MediaFileParser), typeof(SportsFileNameParser),
                 typeof(FileNamingService), typeof(EventPartDetector), typeof(DiskSpaceService), typeof(CustomFormatService),
                 typeof(EpisodeNumberResolver), typeof(NotificationService), typeof(ImportFileSuppressionService),
-                typeof(LibraryImportService),
+                typeof(LibraryImportService), typeof(VideoIntegrityVerifier), typeof(FFmpegRecorderService),
             }) services.AddSingleton(type);
             // The disk accept never moves a download, so it needs no download client.
             services.AddSingleton(sp => new FileImportService(
@@ -718,7 +718,8 @@ public class PendingImportWiringTests
                 sp.GetRequiredService<DiskSpaceService>(), sp.GetRequiredService<EpisodeNumberResolver>(),
                 sp.GetRequiredService<NotificationService>(), sp.GetRequiredService<CustomFormatService>(),
                 sp.GetRequiredService<IRemotePathMappingService>(), sp.GetRequiredService<IMetadataWriterService>(),
-                sp.GetRequiredService<ILogger<FileImportService>>()));
+                sp.GetRequiredService<ILogger<FileImportService>>(),
+                sp.GetRequiredService<VideoIntegrityVerifier>()));
             // The sibling routes must resolve as services. They never run here.
             services.AddSingleton<DownloadClientService>(_ => throw new InvalidOperationException("Unexpected download client route"));
             services.AddSingleton<PackImportService>(_ => throw new InvalidOperationException("Unexpected pack route"));

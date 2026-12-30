@@ -1290,6 +1290,15 @@ public class DownloadClientStatus
     /// <summary>True only when the adapter identified this job's file or folder, rather than a shared root.</summary>
     public bool SavePathIsJobSpecific { get; set; }
 
+    /// <summary>
+    /// True when the client called the download complete but some articles
+    /// were missing (NZBGet FAILURE/HEALTH with no par or unpack result).
+    /// The video file can still be full size: NZBGet pre-allocates it with
+    /// DirectWrite, so a missing video article hides behind the right size.
+    /// The import decode-checks the video before it transfers it.
+    /// </summary>
+    public bool VideoIntegrityUnverified { get; set; }
+
     // Seed tracking fields for torrent clients
     public double? Ratio { get; set; } // Current upload/download ratio
     public DateTime? CompletedAt { get; set; } // When the download completed

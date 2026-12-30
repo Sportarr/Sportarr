@@ -188,7 +188,7 @@ public sealed class CatalogFamily55PackHttpTests
                 typeof(MediaFileParser), typeof(SportsFileNameParser), typeof(FileNamingService), typeof(EventPartDetector),
                 typeof(DiskSpaceService), typeof(ImportFileSuppressionService), typeof(CustomFormatService),
                 typeof(CustomFormatMatchCache), typeof(ReleaseEvaluator), typeof(EpisodeNumberResolver),
-                typeof(PackImportService), typeof(FileImportService), typeof(EventQueryService), typeof(DelayProfileService),
+                typeof(PackImportService), typeof(FileImportService), typeof(VideoIntegrityVerifier), typeof(FFmpegRecorderService), typeof(EventQueryService), typeof(DelayProfileService),
                 typeof(ReleaseMatchingService), typeof(ReleaseCacheService), typeof(ReleaseMatchScorer),
                 typeof(ReleaseProfileService), typeof(QualityDetectionService), typeof(IndexerStatusService),
                 typeof(IndexerSearchService), typeof(AutomaticSearchService)

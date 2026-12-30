@@ -422,7 +422,10 @@ public class NzbGetClient
             }
         }
 
-        // History (completed/failed downloads)
+        // History. External adoption only takes clean successes. An item
+        // added directly in NZBGet is adopted on a plain "SUCCESS/ALL"
+        // status. A health-only failure or a warning is left for the client,
+        // because the external import path runs no video integrity check.
         var history = await GetHistoryAsync(config);
         if (history != null)
         {
@@ -609,7 +612,7 @@ public class NzbGetClient
 
             if (historyItem != null)
             {
-                var status = MapHistoryStatus(historyItem.Status);
+                var status = MapHistoryStatus(historyItem);
 
                 if (status == null)
                 {
@@ -628,6 +631,13 @@ public class NzbGetClient
 
                 var totalSize = ((long)historyItem.FileSizeHi << 32) | historyItem.FileSizeLo;
 
+                // NZBGet pre-allocates the video at its full expected size
+                // (DirectWrite), so a missing video article is invisible in the
+                // history fields. Flag the status so the import decodes the
+                // video before it transfers it.
+                var healthOnlyFailure = status == "completed" &&
+                    IsHealthOnlyFailure((historyItem.Status ?? string.Empty).Trim(), historyItem);
+
                 return new DownloadClientStatus
                 {
                     Status = status,
@@ -637,7 +647,8 @@ public class NzbGetClient
                     TimeRemaining = null,
                     SavePath = historyItem.DestDir,
                     SavePathIsJobSpecific = !string.IsNullOrWhiteSpace(historyItem.DestDir),
-                    ErrorMessage = status == "failed" ? $"Download failed: {historyItem.Status}" : null
+                    ErrorMessage = status == "failed" ? $"Download failed: {historyItem.Status}" : null,
+                    VideoIntegrityUnverified = healthOnlyFailure
                 };
             }
 
@@ -652,22 +663,23 @@ public class NzbGetClient
     }
 
     /// <summary>
-    /// Map an NZBGet history Status string to a Sportarr download status.
+    /// Map an NZBGet history item to a Sportarr download status.
     /// NZBGet statuses are "CATEGORY/DETAIL" (e.g. SUCCESS/ALL, SUCCESS/UNPACK,
-    /// FAILURE/PAR, FAILURE/MOVE, DELETED/COPY, DELETED/DUPE, WARNING/HEALTH); only the
-    /// category matters here. Returns "completed", "failed", or null. Null means the
-    /// item was removed/refused (DELETED/*) and has nothing to import - callers should
-    /// treat it as no longer present in the client. The previous code matched only a few
-    /// exact strings and defaulted everything else (including DELETED/COPY duplicates) to
-    /// "completed", which made Sportarr import the unfinished intermediate directory.
+    /// FAILURE/PAR, FAILURE/MOVE, DELETED/COPY, DELETED/DUPE, WARNING/HEALTH).
+    /// Returns "completed", "failed", or null. Null means the item was
+    /// removed/refused (DELETED/*) and has nothing to import - callers should
+    /// treat it as no longer present in the client. A FAILURE/HEALTH with no
+    /// par, unpack, move, script or delete failure counts as completed; see
+    /// IsHealthOnlyFailure.
     /// </summary>
-    public static string? MapHistoryStatus(string? rawStatus)
+    public static string? MapHistoryStatus(NzbGetHistoryItem item)
     {
-        var status = (rawStatus ?? string.Empty).Trim();
+        var status = (item.Status ?? string.Empty).Trim();
 
         if (status.StartsWith("DELETED", StringComparison.OrdinalIgnoreCase))
             return null;
-        if (status.StartsWith("FAILURE", StringComparison.OrdinalIgnoreCase))
+        if (status.StartsWith("FAILURE", StringComparison.OrdinalIgnoreCase) &&
+            !IsHealthOnlyFailure(status, item))
             return "failed";
 
         // SUCCESS/* (finished), WARNING/* (finished with non-fatal warnings, files
@@ -675,6 +687,33 @@ public class NzbGetClient
         // validate the actual files.
         return "completed";
     }
+
+    // NZBGet needs 100% health when a post has no par2 files, so one missing
+    // article, often a small .nfo the servers never held, ends a whole video as
+    // FAILURE/HEALTH (issue #517). With no par or unpack result the files are on
+    // disk, so the item counts as completed. The other stages must show no
+    // failure: a failed move or script broke post-processing, and a delete
+    // status other than NONE means NZBGet deleted or parked the job for health,
+    // so the files may be gone or heavily incomplete.
+    private static bool IsHealthOnlyFailure(string status, NzbGetHistoryItem item) =>
+        status.StartsWith("FAILURE", StringComparison.OrdinalIgnoreCase) &&
+        status.EndsWith("/HEALTH", StringComparison.OrdinalIgnoreCase) &&
+        IsStageResultNone(item.ParStatus) &&
+        IsStageResultNone(item.UnpackStatus) &&
+        IsStageResultNoneOrSuccess(item.MoveStatus) &&
+        IsStageResultNoneOrSuccess(item.ScriptStatus) &&
+        IsStageResultNone(item.DeleteStatus);
+
+    private static bool IsStageResultNone(string? stage) =>
+        string.IsNullOrWhiteSpace(stage) ||
+        string.Equals(stage.Trim(), "NONE", StringComparison.OrdinalIgnoreCase);
+
+    // A successful move or script is not a failure. NZBGet runs the script
+    // stage even when health is below 100%, so a working post-script would
+    // otherwise send the .nfo case back to "failed".
+    private static bool IsStageResultNoneOrSuccess(string? stage) =>
+        IsStageResultNone(stage) ||
+        string.Equals(stage?.Trim(), "SUCCESS", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Delete download
@@ -868,6 +907,8 @@ public class NzbGetHistoryItem
     public string? DeleteStatus { get; set; }
     public string? ParStatus { get; set; }
     public string? UnpackStatus { get; set; }
+    public string? MoveStatus { get; set; }
+    public string? ScriptStatus { get; set; }
     public string DestDir { get; set; } = "";
     public string Category { get; set; } = "";
     public long FileSizeLo { get; set; }
