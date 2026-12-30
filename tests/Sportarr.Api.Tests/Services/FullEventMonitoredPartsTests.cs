@@ -594,7 +594,7 @@ public class FullEventMonitoredPartsTests
     private static async Task<AutomaticSearchResult> FullEventAutoAsync(
         PartIdentityIntegrationHarness rig, ReleaseSearchResult release)
     {
-        await PrimeAutomaticCacheAsync(rig, release, manual: true);
+        await PrimeAutomaticCacheAsync(rig, release);
         return await rig.Services.GetRequiredService<AutomaticSearchService>()
             .SearchAndDownloadEventAsync(rig.Event.Id, null, "Full Event", isManualSearch: true);
     }
@@ -610,12 +610,12 @@ public class FullEventMonitoredPartsTests
     }
 
     private static async Task PrimeAutomaticCacheAsync(
-        PartIdentityIntegrationHarness rig, ReleaseSearchResult release, bool manual = false)
+        PartIdentityIntegrationHarness rig, ReleaseSearchResult release)
     {
         var queries = rig.Services.GetRequiredService<EventQueryService>()
             .BuildEventQueries(rig.Event, null, rig.Event.League?.SearchQueryTemplate);
         var search = rig.Services.GetRequiredService<IndexerSearchService>();
-        var fingerprint = await search.GetSearchSourceFingerprintAsync(manual, rig.Event.League?.Tags);
+        var fingerprint = await search.GetSearchSourceFingerprintAsync(false, rig.Event.League?.Tags);
         var key = SearchResultCache.RequestKey(queries, rig.Event.League?.Tags ?? new List<int>(),
             100, true, Sportarr.Api.Helpers.SportarrIdToken.Normalize(rig.Event.ExternalId), fingerprint);
         rig.Services.GetRequiredService<SearchResultCache>().Store(key, new[] { release });

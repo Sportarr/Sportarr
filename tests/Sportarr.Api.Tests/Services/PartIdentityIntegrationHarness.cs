@@ -170,7 +170,8 @@ internal sealed class PartIdentityIntegrationHarness : IAsyncDisposable
     {
         var queries = Services.GetRequiredService<EventQueryService>().BuildEventQueries(Event, requestedPart, Event.League?.SearchQueryTemplate);
         var search = Services.GetRequiredService<IndexerSearchService>();
-        var fingerprint = await search.GetSearchSourceFingerprintAsync(manual, Event.League?.Tags);
+        // AutomaticSearchService keys its source request to the automatic indexers, manual flag or not.
+        var fingerprint = await search.GetSearchSourceFingerprintAsync(false, Event.League?.Tags);
         var key = SearchResultCache.RequestKey(queries, Event.League?.Tags ?? new List<int>(),
             100, true, Sportarr.Api.Helpers.SportarrIdToken.Normalize(Event.ExternalId), fingerprint);
         Services.GetRequiredService<SearchResultCache>().Store(key, releases);

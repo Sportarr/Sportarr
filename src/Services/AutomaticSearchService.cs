@@ -419,7 +419,8 @@ public class AutomaticSearchService : IAutomaticSearchService
             DateTimeOffset? cacheExpiresAt = null;
             var sportarrId = Helpers.SportarrIdToken.Normalize(evt.ExternalId);
             var leagueTags = evt.League?.Tags ?? new List<int>();
-            var sourceFingerprint = await _indexerSearchService.GetSearchSourceFingerprintAsync(isManualSearch, leagueTags);
+            // This search grabs without a user choice, so it uses only indexers with automatic search on.
+            var sourceFingerprint = await _indexerSearchService.GetSearchSourceFingerprintAsync(false, leagueTags);
 
             // The merged answer belongs to the complete source request.
             var eventCacheScope = sportarrId == null && EventQueryService.MayUseOverflowFallback(evt, customTemplate)
@@ -481,7 +482,7 @@ public class AutomaticSearchService : IAutomaticSearchService
                     var outcome = await _indexerSearchService.SearchAllIndexersDetailedAsync(query, maxResultsPerIndexer: 100, qualityProfileId, part, evt.Sport, usesParts, evt.Title, leagueTags,
                         allowHighlights: evt.League?.AllowHighlights ?? false,
                         sportarrId: sportarrId,
-                        interactiveSearch: isManualSearch,
+                        interactiveSearch: false,
                         cacheSuccessfulSources: true,
                         leagueName: evt.League?.Name,
                         monitoredParts: evt.MonitoredParts ?? evt.League?.MonitoredParts);
@@ -971,7 +972,7 @@ public class AutomaticSearchService : IAutomaticSearchService
                             maxResultsPerIndexer: 100, qualityProfileId, part, evt.Sport, usesParts,
                             evt.Title, leagueTags, allowHighlights: evt.League?.AllowHighlights ?? false,
                             sportarrId: sportarrId,
-                            interactiveSearch: isManualSearch,
+                            interactiveSearch: false,
                             cacheSuccessfulSources: true,
                             leagueName: evt.League?.Name,
                             monitoredParts: evt.MonitoredParts ?? evt.League?.MonitoredParts);
@@ -1773,8 +1774,7 @@ public class AutomaticSearchService : IAutomaticSearchService
             // Look up the indexer record first - its assigned download client
             // (if any) takes precedence over priority/tag-based selection, and
             // its seed settings are passed along with the grab.
-            var enabledIndexers = _db.Indexers.Where(i => i.Enabled &&
-                (isManualSearch ? i.EnableInteractiveSearch : i.EnableAutomaticSearch));
+            var enabledIndexers = _db.Indexers.Where(i => i.Enabled && i.EnableAutomaticSearch);
             var indexerRecord = bestRelease.IndexerId.HasValue
                 ? await enabledIndexers.FirstOrDefaultAsync(i => i.Id == bestRelease.IndexerId.Value)
                 : await enabledIndexers.FirstOrDefaultAsync(i => i.Name == bestRelease.Indexer);

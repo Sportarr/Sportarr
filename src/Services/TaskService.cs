@@ -14,7 +14,7 @@ namespace Sportarr.Api.Services;
 public class TaskService : ITaskService
 {
     internal static Expression<Func<Indexer, bool>> EventSearchIndexerFilter =>
-        indexer => indexer.Enabled && indexer.EnableInteractiveSearch;
+        indexer => indexer.Enabled && indexer.EnableAutomaticSearch;
 
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ILogger<TaskService> _logger;

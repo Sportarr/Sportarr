@@ -73,7 +73,7 @@ public class GrabHistorySourceTests
         var queries = rig.Services.GetRequiredService<EventQueryService>()
             .BuildEventQueries(rig.Event, null, rig.Event.League?.SearchQueryTemplate);
         var fingerprint = await rig.Services.GetRequiredService<IndexerSearchService>()
-            .GetSearchSourceFingerprintAsync(manual, rig.Event.League?.Tags);
+            .GetSearchSourceFingerprintAsync(false, rig.Event.League?.Tags);
         var key = SearchResultCache.RequestKey(queries, rig.Event.League?.Tags ?? new List<int>(),
             100, true, Sportarr.Api.Helpers.SportarrIdToken.Normalize(rig.Event.ExternalId), fingerprint);
         rig.Services.GetRequiredService<SearchResultCache>().Store(key, new[] { release });

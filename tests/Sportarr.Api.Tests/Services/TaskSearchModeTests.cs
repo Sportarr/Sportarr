@@ -6,7 +6,7 @@ namespace Sportarr.Api.Tests.Services;
 public class TaskSearchModeTests
 {
     [Fact]
-    public void UserStartedEventSearchCountsInteractiveRows()
+    public void UserStartedEventSearchCountsAutomaticRows()
     {
         var interactive = new Indexer { Name = "Interactive", Type = IndexerType.Torznab, Url = "http://interactive.invalid",
             Enabled = true, EnableInteractiveSearch = true, EnableAutomaticSearch = false };
@@ -14,7 +14,7 @@ public class TaskSearchModeTests
             Enabled = true, EnableInteractiveSearch = false, EnableAutomaticSearch = true };
 
         var filter = TaskService.EventSearchIndexerFilter.Compile();
-        Assert.True(filter(interactive));
-        Assert.False(filter(automatic));
+        Assert.False(filter(interactive));
+        Assert.True(filter(automatic));
     }
 }

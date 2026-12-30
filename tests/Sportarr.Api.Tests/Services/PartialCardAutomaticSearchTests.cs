@@ -47,7 +47,7 @@ public class PartialCardAutomaticSearchTests
         var queryService = rig.Services.GetRequiredService<EventQueryService>();
         var indexerSearch = rig.Services.GetRequiredService<IndexerSearchService>();
         var queries = queryService.BuildEventQueries(rig.Event, null, rig.Event.League?.SearchQueryTemplate);
-        var fingerprint = await indexerSearch.GetSearchSourceFingerprintAsync(manual, rig.Event.League?.Tags);
+        var fingerprint = await indexerSearch.GetSearchSourceFingerprintAsync(false, rig.Event.League?.Tags);
         var key = SearchResultCache.RequestKey(queries, rig.Event.League?.Tags ?? new List<int>(),
             100, true, Sportarr.Api.Helpers.SportarrIdToken.Normalize(rig.Event.ExternalId), fingerprint);
         rig.Services.GetRequiredService<SearchResultCache>().Store(key, new[] { higherQuality, higherScore });
