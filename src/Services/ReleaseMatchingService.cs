@@ -2815,6 +2815,10 @@ public class ReleaseMatchingService
     {
         if (string.IsNullOrWhiteSpace(title) || league == null) return false;
         if (TitleNamesLeague(title, league)) return true;
+        // The Russian sport name is the league's name in the language these
+        // releases are titled in.
+        if (WinterSportsNames.ReleaseLeagueKey(title) is { } winterSport &&
+            LeagueReleaseNamePolicy.LeagueKey(league.Name) == winterSport) return true;
         if (string.IsNullOrWhiteSpace(eventTitle)) return false;
 
         var normalizedTitle = NormalizeTitle(title);

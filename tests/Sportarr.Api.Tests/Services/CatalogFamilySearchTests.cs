@@ -19,7 +19,7 @@ public class CatalogFamilySearchTests
 
     [Theory]
     [MemberData(nameof(QueryCases))]
-    public void ObservedCatalogFamiliesUseOneSpecificQuery(Event evt, string expected)
+    public void ObservedCatalogFamiliesUseTheirCatalogQueries(Event evt, string[] expected)
     {
         QueryService.BuildEventQueries(evt).Should().Equal(expected);
     }
@@ -35,7 +35,8 @@ public class CatalogFamilySearchTests
                 "2026",
                 new DateTime(2025, 11, 30),
                 location: "Copper Mountain CO"),
-            "FIS Alpine 2025 Copper Mountain CO"
+            // The Russian query finds the RuTracker copies of the same race.
+            new[] { "FIS Alpine 2025 Copper Mountain CO", "Горные лыжи Кубок мира" }
         };
         yield return new object[]
         {
@@ -45,7 +46,7 @@ public class CatalogFamilySearchTests
                 "Womens 200m Freestyle Semifinal 1",
                 "2024",
                 new DateTime(2024, 7, 28)),
-            "Olympics 2024 Swimming 07 28"
+            new[] { "Olympics 2024 Swimming 07 28" }
         };
         yield return new object[]
         {
@@ -55,7 +56,7 @@ public class CatalogFamilySearchTests
                 "Mens 100 metres Final at Meeting de Paris",
                 "2026",
                 new DateTime(2026, 6, 28)),
-            "Diamond League 2026 Paris"
+            new[] { "Diamond League 2026 Paris" }
         };
         yield return new object[]
         {
@@ -65,7 +66,7 @@ public class CatalogFamilySearchTests
                 "Womens Park Skateboarding Heat 3",
                 "2020",
                 new DateTime(2021, 8, 4)),
-            "Olympics 2020 Skateboarding Womens Park"
+            new[] { "Olympics 2020 Skateboarding Womens Park" }
         };
     }
 

@@ -335,6 +335,13 @@ public class EventQueryService
                 evt.Title, sport, leagueName ?? "(none)");
         }
 
+        // Russian trackers title these World Cup races in Russian, where the
+        // English query finds nothing, so ask a second time in Russian.
+        if (WinterSportsNames.SearchQuery(leagueName) is { } winterQuery)
+        {
+            queries.Add(winterQuery);
+        }
+
         // The builders above can emit the same string twice, for instance when
         // a title's location word matches the event's own location or when two
         // search-name forms collapse together. Each duplicate was a separate

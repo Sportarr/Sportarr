@@ -15,12 +15,17 @@ public class CatalogFamily32SearchTests
     private static readonly ReleaseMatchScorer Scorer = new();
 
     [Fact]
-    public void UnprovenFamilyQueriesRemainUnchanged()
+    public void WorldCupFamiliesAddTheRussianQuery()
     {
         QueryService.BuildEventQueries(BiathlonEvent(
             "Womens 4x6km Relay", new DateTime(2025, 11, 29), "1"))
-            .Should().Equal("Womens 4x6km Relay");
+            // The Russian query finds the RuTracker copies of the same race.
+            .Should().Equal("Womens 4x6km Relay", "Биатлон Кубок мира");
+    }
 
+    [Fact]
+    public void UnprovenFamilyQueriesRemainUnchanged()
+    {
         QueryService.BuildEventQueries(TeamEvent(
             "Blooming vs ABB", "Blooming", "ABB", new DateTime(2026, 9, 12)))
             .Should().Equal("Blooming vs ABB", "ABB vs Blooming");

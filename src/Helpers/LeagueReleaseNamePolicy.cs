@@ -438,7 +438,14 @@ public static class LeagueReleaseNamePolicy
         if (league == "Supercars") return HasSupercarsConflict(releaseTitle, evt);
         if (league == "FormulaE") return HasFormulaEConflict(releaseTitle, evt);
         if (league == "IMSA") return HasImsaConflict(releaseTitle, evt);
-        if (league == "FISAlpine") return HasAlpineConflict(releaseTitle, evt);
+        // Only a World Cup league takes the winter branch: the Championships
+        // league shares the alpine key and keeps the alpine path.
+        if (league == "FISAlpine")
+            return WinterSportsNames.IsRelease(releaseTitle) && WinterSportsNames.IsWorldCupLeague(evt.League?.Name)
+                ? HasWinterSportsConflict(releaseTitle, evt)
+                : HasAlpineConflict(releaseTitle, evt);
+        if (league is "BiathlonWorldCup" or "FISCrossCountry" or "FISSkiJumping")
+            return HasWinterSportsConflict(releaseTitle, evt);
         if (league == "OlympicsSwimming") return HasOlympicSwimmingConflict(releaseTitle, evt);
         if (league == "DiamondLeague") return HasDiamondLeagueConflict(releaseTitle, evt);
         if (league == "OlympicsSkateboarding") return HasOlympicSkateboardingConflict(releaseTitle, evt);
@@ -511,7 +518,14 @@ public static class LeagueReleaseNamePolicy
         if (league == "Supercars") return HasSupercarsIdentity(releaseTitle, evt);
         if (league == "FormulaE") return HasFormulaEIdentity(releaseTitle, evt);
         if (league == "IMSA") return HasImsaIdentity(releaseTitle, evt);
-        if (league == "FISAlpine") return HasAlpineIdentity(releaseTitle, evt);
+        // Only a World Cup league takes the winter branch: the Championships
+        // league shares the alpine key and keeps the alpine path.
+        if (league == "FISAlpine")
+            return WinterSportsNames.IsRelease(releaseTitle) && WinterSportsNames.IsWorldCupLeague(evt.League?.Name)
+                ? HasWinterSportsIdentity(releaseTitle, evt)
+                : HasAlpineIdentity(releaseTitle, evt);
+        if (league is "BiathlonWorldCup" or "FISCrossCountry" or "FISSkiJumping")
+            return HasWinterSportsIdentity(releaseTitle, evt);
         if (league == "OlympicsSwimming") return HasOlympicSwimmingIdentity(releaseTitle, evt);
         if (league == "DiamondLeague") return HasDiamondLeagueIdentity(releaseTitle, evt);
         if (league == "OlympicsSkateboarding") return HasOlympicSkateboardingIdentity(releaseTitle, evt);
@@ -669,6 +683,15 @@ public static class LeagueReleaseNamePolicy
         if (leagueName.Equals("Formula E", StringComparison.OrdinalIgnoreCase)) return "FormulaE";
         if (leagueName.Contains("IMSA SportsCar", StringComparison.OrdinalIgnoreCase)) return "IMSA";
         if (leagueName.Contains("FIS Alpine Ski", StringComparison.OrdinalIgnoreCase)) return "FISAlpine";
+        // The three newer leagues are keys only for the World Cup series:
+        // Championships, Continental Cup and Junior circuits share the sport
+        // prefix without being World Cup leagues.
+        if (WinterSportsNames.IsWorldCupLeague(leagueName))
+        {
+            if (leagueName.Contains("FIS Cross-Country Ski", StringComparison.OrdinalIgnoreCase)) return "FISCrossCountry";
+            if (leagueName.Contains("FIS Ski Jumping", StringComparison.OrdinalIgnoreCase)) return "FISSkiJumping";
+            if (leagueName.Contains("Biathlon World Cup", StringComparison.OrdinalIgnoreCase)) return "BiathlonWorldCup";
+        }
         if (leagueName.Equals("Olympics Swimming", StringComparison.OrdinalIgnoreCase)) return "OlympicsSwimming";
         if (leagueName.Contains("Diamond League", StringComparison.OrdinalIgnoreCase)) return "DiamondLeague";
         if (leagueName.Equals("Olympics Skateboarding", StringComparison.OrdinalIgnoreCase)) return "OlympicsSkateboarding";
@@ -778,6 +801,7 @@ public static class LeagueReleaseNamePolicy
 
     public static string? ReleaseLeagueKey(string title)
     {
+        if (WinterSportsNames.ReleaseLeagueKey(title) is { } winterSport) return winterSport;
         if (AfconReleaseLeague(title) is { } afcon) return afcon;
         if (Regex.IsMatch(title, @"\bAFLW\b|\bAFL[\s._-]+Women", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) return "AFLW";
         if (Regex.IsMatch(title, @"\bAFL\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) return "AFL";
@@ -829,7 +853,8 @@ public static class LeagueReleaseNamePolicy
     }
 
     public static bool UsesCompleteCatalogIdentity(Event evt) => LeagueKey(evt.League?.Name) is
-        "FISAlpine" or "OlympicsSwimming" or "DiamondLeague" or "OlympicsSkateboarding" or
+        "FISAlpine" or "BiathlonWorldCup" or "FISCrossCountry" or "FISSkiJumping" or
+        "OlympicsSwimming" or "DiamondLeague" or "OlympicsSkateboarding" or
         "GAAFootball" or "EHFChampionsLeague" or "WorldMensCurling" or "AMASupercross" or
         "AAF" or "ACA" or "ABALeague" or "WAFCON" or "AFCON" or "AFCONQualifying" or
         "AFCWomensAsianCup" or "BalticCup" or "BasketballAfricaLeague" or
@@ -3264,6 +3289,100 @@ public static class LeagueReleaseNamePolicy
             location != null && ContainsLocation(title, location);
     }
 
+    // Men and women race the same discipline on one day in the four World
+    // Cup leagues: a title names a different race whenever it misses the
+    // event's edition or stage, or names a different venue.
+    private static bool HasWinterSportsConflict(string title, Event evt)
+    {
+        if (WinterSportsNames.ReleaseLeagueKey(title) != LeagueKey(evt.League?.Name)) return false;
+        var eventGender = Gender(evt.Title);
+        var releaseGender = Gender(title);
+        if (eventGender != null && releaseGender != null && eventGender != releaseGender) return true;
+        var eventWords = WinterSportsNames.CanonicalWords(evt.Title);
+        var releaseWords = WinterSportsNames.CanonicalWords(title);
+        // The final round is the default: the hub titles a sprint final
+        // with no Final word, and a session name like "Final Climb" is not
+        // a final race. Final never decides a conflict; Qualification stays
+        // a token, so a qualification upload still differs from a final
+        // event, and the other way round.
+        eventWords.Remove("Final");
+        releaseWords.Remove("Final");
+        // A ski jumping title can carry no discipline word at all. When the
+        // event names the Individual race, that empty set is the race. A
+        // title naming a team is not.
+        if (LeagueKey(evt.League?.Name) == "FISSkiJumping" &&
+            releaseWords.Count == 0 &&
+            eventWords.Count == 1 && eventWords.Contains("Individual") &&
+            !Regex.IsMatch(title, @"\bКоманда\b|\bTeam\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+        {
+            releaseWords.Add("Individual");
+        }
+        // A discipline named on one side only is a different race.
+        if (eventWords.Count == 0 || releaseWords.Count == 0)
+        {
+            if (eventWords.Count != releaseWords.Count) return true;
+        }
+        else if (!releaseWords.SetEquals(eventWords))
+        {
+            return true;
+        }
+        var eventHill = WinterSportsNames.HillClass(evt.Title);
+        var releaseHill = WinterSportsNames.HillClass(title);
+        if (eventHill != null && releaseHill != null && eventHill != releaseHill) return true;
+        if (NumbersConflict(WinterSportsNames.Distances(evt.Title), WinterSportsNames.Distances(title))) return true;
+        if (NumbersConflict(WinterSportsNames.HillSizes(evt.Title), WinterSportsNames.HillSizes(title))) return true;
+        var eventDate = evt.BroadcastDate ?? evt.EventDate.Date;
+        var seasonYears = WinterSportsNames.SeasonYears(title);
+        if (seasonYears.Count > 0 && !seasonYears.Contains(eventDate.Year)) return true;
+        if (WinterSportsNames.SeasonSpanOfAnotherSeason(title, eventDate)) return true;
+        var location = SkiLocation(evt) ?? SessionFirstVenue(evt);
+        // A Location can carry a country suffix: "Davos, Switzerland".
+        var venue = location?.Split(',')[0].Trim();
+        if (!string.IsNullOrWhiteSpace(venue) && !ContainsLocation(title, venue))
+        {
+            // The title names none of the venue's forms. A spelling the
+            // table does not know proves nothing: only a different listed
+            // resort in the title, in Russian or in English, is a
+            // different race.
+            if (WinterSportsNames.NamesAnotherVenue(title, WinterSportsNames.VenueForm(location)))
+                return true;
+        }
+        // A different stage number is a different race, venue or not.
+        if (WinterSportsNames.StageOrdinal(title) is { } stage &&
+            int.TryParse(evt.Round, out var eventRound) &&
+            stage != eventRound)
+        {
+            return true;
+        }
+        return !HasCatalogDate(title, evt) && WinterSportsNames.NamesDayAndMonth(title);
+    }
+
+    private static bool NumbersConflict(HashSet<string> eventValues, HashSet<string> releaseValues) =>
+        eventValues.Count > 0 && releaseValues.Count > 0 && !eventValues.SetEquals(releaseValues);
+
+    private static bool HasWinterSportsIdentity(string title, Event evt)
+    {
+        if (WinterSportsNames.ReleaseLeagueKey(title) != LeagueKey(evt.League?.Name)) return false;
+        if (HasWinterSportsConflict(title, evt)) return false;
+        if (!WinterSportsNames.IsWorldCup(title)) return false;
+        // The sport, the series and a clean conflict check are the same
+        // everywhere in the circuit, so they prove nothing on their own.
+        // At least one positive tie is needed for the top grab score: the
+        // event's day and month, its venue in one of its accepted Russian
+        // spellings, or a stage number equal to the event round. Without
+        // one the release stays out of the top score, but is not
+        // hard-rejected.
+        if (HasCatalogDate(title, evt)) return true;
+        var location = SkiLocation(evt) ?? SessionFirstVenue(evt);
+        var venue = location?.Split(',')[0].Trim();
+        if (!string.IsNullOrWhiteSpace(venue) &&
+            (ContainsLocation(title, venue) ||
+             WinterSportsNames.NamesVenueForm(title, WinterSportsNames.VenueForm(location))))
+            return true;
+        return WinterSportsNames.StageOrdinal(title) is { } stage &&
+            int.TryParse(evt.Round, out var eventRound) && stage == eventRound;
+    }
+
     private static bool HasOlympicSwimmingConflict(string title, Event evt)
     {
         if (!IsOlympicSwimmingRelease(title)) return false;
@@ -3358,6 +3477,7 @@ public static class LeagueReleaseNamePolicy
     {
         if (string.IsNullOrWhiteSpace(title)) return null;
         if (Regex.IsMatch(title, @"\bMixed\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) return "Mixed";
+        if (WinterSportsNames.Gender(title) is { } winterGender) return winterGender;
         if (Regex.IsMatch(title, @"\bWomen(?:'s|s)?\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) return "Women";
         if (Regex.IsMatch(title, @"\bMen(?:'s|s)?\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) return "Men";
         return null;
@@ -3446,9 +3566,57 @@ public static class LeagueReleaseNamePolicy
     private static string? SkiLocation(Event evt)
     {
         if (!string.IsNullOrWhiteSpace(evt.Location)) return evt.Location.Trim();
-        var match = Regex.Match(evt.Title ?? string.Empty, @"\bat[\s._-]+(?<location>.+)$",
+        var title = evt.Title ?? string.Empty;
+        var match = Regex.Match(title, @"\bat[\s._-]+(?<location>.+)$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-        return match.Success ? match.Groups["location"].Value.Trim() : null;
+        if (match.Success) return match.Groups["location"].Value.Trim();
+        // A hub row can title a session "Venue - Session", so the venue can
+        // live in the title alone. A segment that reads as a series, session,
+        // discipline or hill-class word is not a place.
+        var session = Regex.Match(title, @"^(?<location>.+?)\s+[-–:]\s+(?<rest>.+)$");
+        if (!session.Success) return null;
+        var league = evt.League?.Name ?? string.Empty;
+        if (SharesWord(session.Groups["location"].Value, league) ||
+            SharesWord(session.Groups["rest"].Value, league)) return null;
+        var first = session.Groups["location"].Value;
+        if (WinterSportsNames.VenueForm(first).Length == 0 &&
+            (WinterSportsNames.NamesSessionOrFormatWord(first) ||
+             WinterSportsNames.HillClass(first) != null)) return null;
+        return first.Trim();
+    }
+
+    private static bool SharesWord(string left, string right)
+    {
+        if (string.IsNullOrWhiteSpace(right)) return false;
+        var rightWords = Normalize(right).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        return Normalize(left).Split(' ', StringSplitOptions.RemoveEmptyEntries).Any(rightWords.Contains);
+    }
+
+    // A hub row can also title a session "Session - Venue", the reverse of
+    // the form SkiLocation reads: the first segment names the race, the
+    // second the place. The venue guard and the identity tie both fall
+    // back to it, so a session-first row never skips the venue guard.
+    private static string? SessionFirstVenue(Event evt)
+    {
+        var title = evt.Title ?? string.Empty;
+        var session = Regex.Match(title, @"^(?<first>.+?)\s+[-–:]\s+(?<second>.+)$");
+        if (!session.Success) return null;
+        var first = session.Groups["first"].Value;
+        // A place first is SkiLocation's job; the first segment must read
+        // as a session, format or hill-class word here.
+        if (WinterSportsNames.VenueForm(first).Length > 0) return null;
+        if (!WinterSportsNames.NamesSessionOrFormatWord(first) &&
+            WinterSportsNames.HillClass(first) == null) return null;
+        var league = evt.League?.Name ?? string.Empty;
+        if (SharesWord(first, league) ||
+            SharesWord(session.Groups["second"].Value, league)) return null;
+        var second = session.Groups["second"].Value.Trim();
+        // The second segment must read as a place: a session or format word
+        // there, like "Final Climb", is not a venue.
+        if (WinterSportsNames.VenueForm(second).Length > 0) return second;
+        if (WinterSportsNames.NamesSessionOrFormatWord(second) ||
+            WinterSportsNames.HillClass(second) != null) return null;
+        return second;
     }
 
     private static string? DiamondLeagueMeeting(string? title)
