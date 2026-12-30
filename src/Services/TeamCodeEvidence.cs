@@ -236,9 +236,10 @@ public static class TeamCodeEvidence
             Expand(releaseTitle, homeHits, homeName, awayHits, awayName));
     }
 
-    // Some posts write the two codes as one word ("TORDET"). Only the two
-    // teams of this event are split, so no other word changes. Two-letter
-    // codes stay joined, because such short words are too easy to hit by chance.
+    // Some posts write the two codes as one word ("TORDET"). The split
+    // touches only the two teams of this event, so no other word changes.
+    // Two-letter codes stay joined, because such short words are too easy
+    // to hit by chance.
     private static string SplitJoinedPair(string title, HashSet<string> home, HashSet<string> away) =>
         TokenRegex.Replace(title, match =>
         {
