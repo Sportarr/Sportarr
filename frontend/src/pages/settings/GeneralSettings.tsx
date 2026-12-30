@@ -6,7 +6,9 @@ import { apiGet, apiPost, apiPut, apiDelete } from '../../utils/api';
 import { runSettingsSave } from '../../hooks/useSettings';
 import SettingsHeader from '../../components/SettingsHeader';
 import SingleSignOnSettings from '../../components/SingleSignOnSettings';
+import LdapSettings from '../../components/LdapSettings';
 import { EMPTY_SSO_SETTINGS, withoutHiddenCredentials, withoutTest, type SsoSettings } from '../../utils/singleSignOn';
+import { EMPTY_LDAP_SETTINGS, withoutLdapTest, type LdapSettings as LdapSettingsBlock } from '../../utils/ldap';
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
 import {
   DOCKER_UPDATE_TEXT,
@@ -44,6 +46,7 @@ interface SecuritySettings {
   trustedProxies?: string;
   // An older server sends no block.
   sso?: SsoSettings;
+  ldap?: LdapSettingsBlock;
 }
 
 // No control on this page. See the note on the SSL values.
@@ -350,13 +353,15 @@ export default function GeneralSettings() {
     // Validate credentials when enabling Forms or Basic authentication
     if (securitySettings.authenticationMethod === 'forms' || securitySettings.authenticationMethod === 'basic') {
       // Check if this is a new auth setup (no existing credentials) or user is changing password
-      // After single sign-on, the stored password counts only when it was
-      // the second way in. The server refuses the save in the same case.
+      // After single sign-on or LDAP, the stored password counts only when it
+      // was the second way in. The server refuses the save in the same case.
       const needsCredentials = !initialValues.current?.security?.username ||
                                initialValues.current?.security?.authenticationMethod === 'none' ||
                                initialValues.current?.security?.authenticationMethod === 'external' ||
                                (initialValues.current?.security?.authenticationMethod === 'sso' &&
-                                 !initialValues.current?.security?.sso?.passwordSet);
+                                 !initialValues.current?.security?.sso?.passwordSet) ||
+                               (initialValues.current?.security?.authenticationMethod === 'ldap' &&
+                                 !initialValues.current?.security?.ldap?.passwordSet);
 
       if (needsCredentials) {
         // First time enabling auth - require both username and password
@@ -446,9 +451,10 @@ export default function GeneralSettings() {
       setHasUnsavedChanges(false);
       loadUpdateStatus();
 
-      // The server masks the client secret and names the accounts. Read the
-      // saved values, so the page does not keep the secret that was typed.
-      if (securitySettings.authenticationMethod === 'sso') {
+      // The server masks the client secret and the bind password, and names
+      // the accounts. Read the saved values, so the page does not keep the
+      // secret that was typed.
+      if (securitySettings.authenticationMethod === 'sso' || securitySettings.authenticationMethod === 'ldap') {
         await loadSettings();
       }
 
@@ -731,6 +737,12 @@ export default function GeneralSettings() {
                 <strong>Single sign-on.</strong> People sign in at your identity provider. Only the accounts on the list below get in.
               </p>
             </div>
+          ) : securitySettings.authenticationMethod === 'ldap' ? (
+            <div className="p-4 bg-blue-900/20 border border-blue-900/30 rounded-lg">
+              <p className="text-blue-300 text-sm">
+                <strong>LDAP.</strong> People sign in with their directory account. Only the accounts on the list below get in.
+              </p>
+            </div>
           ) : (
             <div className="p-4 bg-blue-900/20 border border-blue-900/30 rounded-lg">
               <p className="text-blue-300 text-sm">
@@ -823,6 +835,7 @@ export default function GeneralSettings() {
               <option value="basic">Basic (Browser Popup)</option>
               <option value="external">External (Authelia/Authentik/oauth-proxy)</option>
               <option value="sso">Single sign-on</option>
+              <option value="ldap">LDAP</option>
               <option value="none">None (Disabled)</option>
             </select>
             <p className="text-xs text-gray-500 mt-1">
@@ -832,6 +845,8 @@ export default function GeneralSettings() {
                 ? 'Warning: No authentication required. Only use on trusted networks.'
                 : securitySettings.authenticationMethod === 'sso'
                 ? 'Sportarr sends the browser to your identity provider for the sign-in. It works with OpenID Connect and OAuth2.'
+                : securitySettings.authenticationMethod === 'ldap'
+                ? 'Sportarr checks the username and the password against your directory server.'
                 : 'Username and password are required for Forms and Basic authentication.'}
             </p>
           </div>
@@ -844,6 +859,22 @@ export default function GeneralSettings() {
               key={securitySettings.certificateValidation}
               value={securitySettings.sso ?? EMPTY_SSO_SETTINGS}
               onChange={sso => setSecuritySettings(prev => ({ ...prev, sso }))}
+              certificateValidation={securitySettings.certificateValidation}
+              username={securitySettings.username}
+              password={securitySettings.password}
+              onUsernameChange={username => setSecuritySettings(prev => ({ ...prev, username }))}
+              onPasswordChange={password => setSecuritySettings(prev => ({ ...prev, password }))}
+            />
+          )}
+
+          {securitySettings.authenticationMethod === 'ldap' && (
+            <LdapSettings
+              // A test sign-in runs with the Certificate Validation value of
+              // its time. A new value gives the section a new start, so a
+              // test that still runs cannot count for it.
+              key={securitySettings.certificateValidation}
+              value={securitySettings.ldap ?? EMPTY_LDAP_SETTINGS}
+              onChange={ldap => setSecuritySettings(prev => ({ ...prev, ldap }))}
               certificateValidation={securitySettings.certificateValidation}
               username={securitySettings.username}
               password={securitySettings.password}
@@ -914,6 +945,7 @@ export default function GeneralSettings() {
                     // The server refuses a save whose test ran with another
                     // value, so a passed test does not count any more.
                     sso: prev.sso ? withoutTest(prev.sso) : prev.sso,
+                    ldap: prev.ldap ? withoutLdapTest(prev.ldap) : prev.ldap,
                   }))
                 }
                 className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-red-600"

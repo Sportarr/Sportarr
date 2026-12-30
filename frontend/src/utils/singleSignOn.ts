@@ -66,15 +66,23 @@ export function withoutTest(value: SsoSettings): SsoSettings {
   };
 }
 
-// The security settings as a save sends them. While single sign-on is the
-// method and "Also allow the username and password" is off, the page does
-// not show the username and password fields. A value that the person typed
-// before the fields went away must not be saved out of sight. So the save
-// sends the stored username and no password.
+// The security settings as a save sends them. While single sign-on or LDAP is
+// the method and the box that allows the username and password is off, the
+// page does not show those fields. A value that the person typed before the
+// fields went away must not be saved out of sight. So the save sends the
+// stored username and no password.
 export function withoutHiddenCredentials<
-  T extends { authenticationMethod: string; username: string; password: string; sso?: SsoSettings },
+  T extends {
+    authenticationMethod: string;
+    username: string;
+    password: string;
+    sso?: { allowPassword?: boolean };
+    ldap?: { allowPassword?: boolean };
+  },
 >(security: T, storedUsername: string): T {
-  if (security.authenticationMethod !== 'sso' || security.sso?.allowPassword) return security;
+  if (security.authenticationMethod !== 'sso' && security.authenticationMethod !== 'ldap') return security;
+  const block = security.authenticationMethod === 'sso' ? security.sso : security.ldap;
+  if (block?.allowPassword) return security;
   return { ...security, username: storedUsername, password: '' };
 }
 

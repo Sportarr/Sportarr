@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
@@ -360,5 +361,95 @@ describe('sign-in state from the auth check', () => {
     // The app takes an install with no answer for one with no sign-in, as it did before.
     expect(await screen.findByText('disabled=true external=false')).toBeInTheDocument();
     expect(screen.getByText('in=true sso=false name= password=false')).toBeInTheDocument();
+  });
+});
+
+describe('the sign-in with the message of the server', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  function LdapProbe() {
+    const { loginWithMessage, isLdap } = useAuth();
+    const [answer, setAnswer] = useState('none');
+    return (
+      <div>
+        <p>{`ldap=${isLdap}`}</p>
+        <button
+          type="button"
+          onClick={() => {
+            void loginWithMessage('owner', 'secret', false).then(result => setAnswer(JSON.stringify(result)));
+          }}
+        >
+          Sign in
+        </button>
+        <p>{answer}</p>
+      </div>
+    );
+  }
+
+  function renderProbe(check: Record<string, unknown>, login: () => Response) {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (String(url).includes('/api/auth/check')) return { ok: true, json: async () => check };
+        return login();
+      }),
+    );
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    render(
+      <MemoryRouter initialEntries={['/leagues']}>
+        <AuthProvider>
+          <LdapProbe />
+        </AuthProvider>
+      </MemoryRouter>,
+    );
+  }
+
+  it('knows the ldap method from the check and takes a good sign-in', async () => {
+    const user = userEvent.setup();
+    renderProbe(
+      { authenticated: false, authMethod: 'ldap' },
+      () => ({ ok: true, json: async () => ({ success: true }) }) as Response,
+    );
+
+    expect(await screen.findByText('ldap=true')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Sign in' }));
+
+    expect(await screen.findByText('{"success":true}')).toBeInTheDocument();
+  });
+
+  it('has no message for a wrong password', async () => {
+    const user = userEvent.setup();
+    renderProbe(
+      { authenticated: false, authMethod: 'ldap' },
+      () => ({ ok: false, status: 401, json: async () => ({}) }) as Response,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Sign in' }));
+
+    expect(await screen.findByText('{"success":false}')).toBeInTheDocument();
+  });
+
+  it('takes the error text of a 503 as the message', async () => {
+    const user = userEvent.setup();
+    renderProbe(
+      { authenticated: false, authMethod: 'ldap' },
+      () =>
+        ({
+          ok: false,
+          status: 503,
+          json: async () => ({ error: 'The directory server did not answer. Try again in a moment.' }),
+        }) as Response,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Sign in' }));
+
+    expect(
+      await screen.findByText(
+        '{"success":false,"message":"The directory server did not answer. Try again in a moment."}',
+      ),
+    ).toBeInTheDocument();
   });
 });

@@ -20,6 +20,9 @@ interface AuthState {
   ssoProviderName: string;
   // The username and password also sign in beside single sign-on.
   ssoPasswordAllowed: boolean;
+  // LDAP is the method. The login page then shows the password form, and
+  // the directory accounts sign in with it.
+  isLdap: boolean;
   // Why the login page holds its sign-in controls back and offers a new try.
   //   method-unknown   the server could not say how this install signs in
   //   sign-out-failed  the sign-out did not reach the server, so the
@@ -30,6 +33,9 @@ interface AuthState {
 
 interface AuthContextType extends AuthState {
   login: (username: string, password: string, rememberMe: boolean) => Promise<boolean>;
+  // The sign-in with the answer of the server. The message holds the error
+  // text of a 503 answer, for a directory server that did not answer.
+  loginWithMessage: (username: string, password: string, rememberMe: boolean) => Promise<{ success: boolean; message?: string }>;
   logout: () => Promise<void>;
   // Asks the server for the sign-in method again, for a browser that is signed out.
   retrySignInMethod: () => Promise<void>;
@@ -48,6 +54,7 @@ const initialAuthState: AuthState = {
   isSingleSignOn: false,
   ssoProviderName: '',
   ssoPasswordAllowed: false,
+  isLdap: false,
   signInHold: 'none',
   isLoading: true,
 };
@@ -133,6 +140,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             isSingleSignOn: false,
             ssoProviderName: '',
             ssoPasswordAllowed: false,
+            isLdap: false,
             signInHold: 'method-unknown',
             isLoading: false,
           });
@@ -174,6 +182,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           isSingleSignOn: data.authMethod === 'sso',
           ssoProviderName: typeof data.ssoProviderName === 'string' ? data.ssoProviderName : '',
           ssoPasswordAllowed: data.ssoPasswordAllowed === true,
+          isLdap: data.authMethod === 'ldap',
           signInHold: 'none',
           isLoading: false,
         });
@@ -206,6 +215,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           isSingleSignOn: false,
           ssoProviderName: '',
           ssoPasswordAllowed: false,
+          isLdap: false,
           signInHold: 'method-unknown',
           isLoading: false,
         });
@@ -227,6 +237,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         isSingleSignOn: false,
         ssoProviderName: '',
         ssoPasswordAllowed: false,
+        isLdap: false,
         signInHold: 'method-unknown',
         isLoading: false,
       });
@@ -257,7 +268,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [location.pathname, checkAuth]);
 
-  const login = async (username: string, password: string, rememberMe: boolean): Promise<boolean> => {
+  // The sign-in of the login page. The message holds the error text of the
+  // server when it answers 503, for a directory server that did not answer.
+  const loginWithMessage = async (
+    username: string,
+    password: string,
+    rememberMe: boolean,
+  ): Promise<{ success: boolean; message?: string }> => {
     try {
       const response = await fetch(createRequestUrl('/api/login'), {
         method: 'POST',
@@ -282,15 +299,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             console.error('[AUTH] Failed to read the API key:', error);
           }
           setAuthState(prev => ({ ...prev, isAuthenticated: true }));
-          return true;
+          return { success: true };
+        }
+      } else if (response.status === 503) {
+        // The directory server did not answer. The server sends its one
+        // sentence, and the login page shows it.
+        const data = await response.json().catch(() => ({}));
+        if (typeof data.error === 'string' && data.error !== '') {
+          return { success: false, message: data.error };
         }
       }
-      return false;
+      return { success: false };
     } catch (error) {
       console.error('Login failed:', error);
-      return false;
+      return { success: false };
     }
   };
+
+  const login = async (username: string, password: string, rememberMe: boolean): Promise<boolean> =>
+    (await loginWithMessage(username, password, rememberMe)).success;
 
   // Asks the server how a signed-out browser signs in. The method can have
   // changed since the last check, for example by a save on the settings
@@ -353,6 +380,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       value={{
         ...authState,
         login,
+        loginWithMessage,
         logout,
         retrySignInMethod,
         checkAuth,

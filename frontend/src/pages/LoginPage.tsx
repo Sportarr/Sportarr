@@ -48,8 +48,8 @@ export default function LoginPage() {
   const [retrying, setRetrying] = useState(false);
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const { login, logout, isLoading, signInHold, retrySignInMethod, isSingleSignOn, ssoProviderName, ssoPasswordAllowed } =
-    useAuth();
+  const { loginWithMessage, logout, isLoading, signInHold, retrySignInMethod, isSingleSignOn, isLdap, ssoProviderName,
+    ssoPasswordAllowed } = useAuth();
   const returnUrl = searchParams.get('returnUrl') || '/leagues';
   const ssoErrorCode = searchParams.get('error');
   // The code comes from the address bar. Only a code of the list gets a
@@ -90,12 +90,14 @@ export default function LoginPage() {
     setLoading(true);
 
     try {
-      const success = await login(username, password, rememberMe);
-      if (success) {
+      const result = await loginWithMessage(username, password, rememberMe);
+      if (result.success) {
         // Login successful, redirect with router-aware path so basename/urlBase is preserved.
         navigate(normalizeAppPath(returnUrl), { replace: true });
       } else {
-        setError('Invalid username or password');
+        // The server sent its one sentence with a 503, for a directory
+        // server that did not answer. Else the answer is a wrong password.
+        setError(result.message || 'Invalid username or password');
       }
     } catch (error) {
       setError('An error occurred. Please try again.');
@@ -229,7 +231,13 @@ export default function LoginPage() {
               config.xml and start it again.
             </p>
           )}
-          {methodKnown && !isSingleSignOn && (
+          {methodKnown && isLdap && (
+            <p className="text-sm text-gray-400">
+              If the directory server is down and no password works, stop Sportarr, set AuthenticationMethod to None
+              in config.xml and start it again.
+            </p>
+          )}
+          {methodKnown && !isSingleSignOn && !isLdap && (
             <p className="text-sm text-gray-400">
               Default credentials can be configured in Settings → General → Security
             </p>
