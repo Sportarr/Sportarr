@@ -1,6 +1,7 @@
 using Sportarr.Api.Data;
 using Sportarr.Api.Helpers;
 using Sportarr.Api.Models;
+using Sportarr.Api.Services.Import;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -275,6 +276,8 @@ public class HealthCheckService
         var settings = await _db.MediaManagementSettings.FirstOrDefaultAsync();
         if (settings is null || !settings.CreateLeagueFolders) return results;
 
+        var rootPaths = await _db.RootFolders.AsNoTracking().Select(r => r.Path).ToListAsync();
+
         // Every league with files, monitored or not: the files sit in the old
         // folder either way.
         var leagues = await _db.Leagues.AsNoTracking()
@@ -294,7 +297,7 @@ public class HealthCheckService
                 .ToListAsync();
 
             var stale = folders
-                .Select(LeagueFolderOf)
+                .Select(path => LeagueFolderOf(path, rootPaths))
                 .Where(name => name != null && !string.Equals(name, expected, StringComparison.OrdinalIgnoreCase))
                 .GroupBy(name => name!, StringComparer.OrdinalIgnoreCase)
                 .OrderByDescending(g => g.Count())
@@ -352,8 +355,16 @@ public class HealthCheckService
     /// The league folder a file sits in: the folder above its season folder
     /// when there is one, otherwise the folder holding the file.
     /// </summary>
-    private static string? LeagueFolderOf(string filePath)
+    private static string? LeagueFolderOf(string filePath, IReadOnlyCollection<string> rootPaths)
     {
+        var root = RootFolderReachability.RootOf(filePath, rootPaths);
+        if (root != null)
+        {
+            var (leagueFolder, seasonFolder) = LibraryFolderResolver.SplitPath(root, filePath);
+            if (seasonFolder != null)
+                return string.IsNullOrWhiteSpace(leagueFolder) ? null : leagueFolder;
+        }
+
         var dir = Path.GetDirectoryName(filePath);
         if (string.IsNullOrEmpty(dir)) return null;
         var name = Path.GetFileName(dir);

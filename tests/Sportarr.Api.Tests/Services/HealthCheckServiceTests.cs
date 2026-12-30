@@ -971,4 +971,103 @@ public class HealthCheckServiceTests : IDisposable
         warning.Message.Should().Contain("has not synced since");
         warning.Details.Should().Contain("Check the source under IPTV > Options.");
     }
+
+    // Issue #525. With event folders on, the file's direct parent is the
+    // event folder. The league folder check must look past it to the folder
+    // that holds the league, not name the event folder as the league folder.
+    private const string EventFolder = "Memphis Grizzlies vs Phoenix Suns (2026-12-20) E476";
+
+    private static async Task SeedLeagueFolderCaseAsync(
+        SportarrDbContext db,
+        string filePath,
+        bool createSeasonFolders = true,
+        bool createEventFolders = true)
+    {
+        db.RootFolders.Add(new RootFolder { Path = "/data/Sports" });
+        var league = new League { Name = "NBA", Sport = "Basketball" };
+        db.Leagues.Add(league);
+        db.MediaManagementSettings.Add(new MediaManagementSettings
+        {
+            CreateLeagueFolders = true,
+            CreateSeasonFolders = createSeasonFolders,
+            CreateEventFolders = createEventFolders,
+            LeagueFolderFormat = "{Series}",
+            EventFolderFormat = "{Event Title} ({Year}-{Month}-{Day}) E{Episode}",
+        });
+        // The save sets league.Id. The event reads it after.
+        await db.SaveChangesAsync();
+
+        var evt = new Event
+        {
+            Title = "Memphis Grizzlies vs Phoenix Suns",
+            Sport = "Basketball",
+            LeagueId = league.Id,
+            EventDate = new DateTime(2026, 12, 20, 0, 0, 0, DateTimeKind.Utc),
+            EpisodeNumber = 476,
+        };
+        db.Events.Add(evt);
+        await db.SaveChangesAsync();
+        db.EventFiles.Add(new EventFile { EventId = evt.Id, FilePath = filePath, Exists = true });
+        await db.SaveChangesAsync();
+    }
+
+    [Fact]
+    public async Task PerformAllChecksAsync_EventFolderUnderSeasonFolder_IsNotTheLeagueFolder()
+    {
+        using var db = CreateDb();
+        await SeedLeagueFolderCaseAsync(db, "/data/Sports/NBA/Season 2026/" + EventFolder + "/game.mkv");
+
+        var results = await CreateService(db).PerformAllChecksAsync();
+
+        results.Should().NotContain(r => r.Type == HealthCheckType.HealthCheckFailed,
+            "the rename check must have run for the assertion below to mean anything");
+        results.Should().NotContain(r => r.Type == HealthCheckType.LeagueFolderRenamed,
+            "the league folder is NBA, the event folder sits below the season folder");
+    }
+
+    [Fact]
+    public async Task PerformAllChecksAsync_StaleLeagueFolderUnderSeasonFolderWithEventFolder_NamesTheLeagueFolder()
+    {
+        using var db = CreateDb();
+        // The file's parent is the event folder, so the check names the
+        // folder above the season folder, not the event folder.
+        await SeedLeagueFolderCaseAsync(db, "/data/Sports/Old NBA/Season 2026/" + EventFolder + "/game.mkv");
+
+        var results = await CreateService(db).PerformAllChecksAsync();
+
+        var warning = results.Should()
+            .ContainSingle(r => r.Type == HealthCheckType.LeagueFolderRenamed).Subject;
+        warning.Message.Should().Be("NBA is now named differently from its folder 'Old NBA'");
+    }
+
+    [Fact]
+    public async Task PerformAllChecksAsync_StaleLeagueFolderUnderSeasonSpanWithEventFolder_NamesTheLeagueFolder()
+    {
+        using var db = CreateDb();
+        // A season span such as "Season 2024-25" is a season folder too.
+        await SeedLeagueFolderCaseAsync(db, "/data/Sports/Old NBA/Season 2024-25/" + EventFolder + "/game.mkv");
+
+        var results = await CreateService(db).PerformAllChecksAsync();
+
+        var warning = results.Should()
+            .ContainSingle(r => r.Type == HealthCheckType.LeagueFolderRenamed).Subject;
+        warning.Message.Should().Be("NBA is now named differently from its folder 'Old NBA'");
+    }
+
+    [Fact]
+    public async Task PerformAllChecksAsync_LeagueFolderBelowGroupingFolder_WithoutSeasonOrEventFolders_DoesNotWarn()
+    {
+        using var db = CreateDb();
+        // Season and event folders are off, so the file's direct parent is
+        // the league folder below the grouping folder.
+        await SeedLeagueFolderCaseAsync(db, "/data/Sports/Basketball/NBA/game.mkv",
+            createSeasonFolders: false, createEventFolders: false);
+
+        var results = await CreateService(db).PerformAllChecksAsync();
+
+        results.Should().NotContain(r => r.Type == HealthCheckType.HealthCheckFailed,
+            "the rename check must have run for the assertion below to mean anything");
+        results.Should().NotContain(r => r.Type == HealthCheckType.LeagueFolderRenamed,
+            "the file sits in the league folder NBA below the grouping folder");
+    }
 }
